@@ -693,6 +693,88 @@ if typing.TYPE_CHECKING:
     )
     from .input_kling_v3start_image_asset import InputKlingV3StartImageAsset
     from .input_kling_v3start_image_url import InputKlingV3StartImageUrl
+    from .input_kling_v4 import InputKlingV4
+    from .input_kling_v4aspect_ratio import InputKlingV4AspectRatio
+    from .input_kling_v4edit import InputKlingV4Edit
+    from .input_kling_v4edit_images_item import (
+        InputKlingV4EditImagesItem,
+        InputKlingV4EditImagesItem_Asset,
+        InputKlingV4EditImagesItem_Url,
+    )
+    from .input_kling_v4edit_images_item_asset import InputKlingV4EditImagesItemAsset
+    from .input_kling_v4edit_images_item_url import InputKlingV4EditImagesItemUrl
+    from .input_kling_v4edit_resolution import InputKlingV4EditResolution
+    from .input_kling_v4edit_source_video import (
+        InputKlingV4EditSourceVideo,
+        InputKlingV4EditSourceVideo_Asset,
+        InputKlingV4EditSourceVideo_Url,
+    )
+    from .input_kling_v4edit_source_video_asset import InputKlingV4EditSourceVideoAsset
+    from .input_kling_v4edit_source_video_url import InputKlingV4EditSourceVideoUrl
+    from .input_kling_v4end_image import InputKlingV4EndImage, InputKlingV4EndImage_Asset, InputKlingV4EndImage_Url
+    from .input_kling_v4end_image_asset import InputKlingV4EndImageAsset
+    from .input_kling_v4end_image_url import InputKlingV4EndImageUrl
+    from .input_kling_v4flash import InputKlingV4Flash
+    from .input_kling_v4flash_aspect_ratio import InputKlingV4FlashAspectRatio
+    from .input_kling_v4flash_edit import InputKlingV4FlashEdit
+    from .input_kling_v4flash_edit_images_item import (
+        InputKlingV4FlashEditImagesItem,
+        InputKlingV4FlashEditImagesItem_Asset,
+        InputKlingV4FlashEditImagesItem_Url,
+    )
+    from .input_kling_v4flash_edit_images_item_asset import InputKlingV4FlashEditImagesItemAsset
+    from .input_kling_v4flash_edit_images_item_url import InputKlingV4FlashEditImagesItemUrl
+    from .input_kling_v4flash_edit_source_video import (
+        InputKlingV4FlashEditSourceVideo,
+        InputKlingV4FlashEditSourceVideo_Asset,
+        InputKlingV4FlashEditSourceVideo_Url,
+    )
+    from .input_kling_v4flash_edit_source_video_asset import InputKlingV4FlashEditSourceVideoAsset
+    from .input_kling_v4flash_edit_source_video_url import InputKlingV4FlashEditSourceVideoUrl
+    from .input_kling_v4flash_images_item import (
+        InputKlingV4FlashImagesItem,
+        InputKlingV4FlashImagesItem_Asset,
+        InputKlingV4FlashImagesItem_Url,
+    )
+    from .input_kling_v4flash_images_item_asset import InputKlingV4FlashImagesItemAsset
+    from .input_kling_v4flash_images_item_url import InputKlingV4FlashImagesItemUrl
+    from .input_kling_v4flash_resolution import InputKlingV4FlashResolution
+    from .input_kling_v4flash_start_image import (
+        InputKlingV4FlashStartImage,
+        InputKlingV4FlashStartImage_Asset,
+        InputKlingV4FlashStartImage_Url,
+    )
+    from .input_kling_v4flash_start_image_asset import InputKlingV4FlashStartImageAsset
+    from .input_kling_v4flash_start_image_url import InputKlingV4FlashStartImageUrl
+    from .input_kling_v4flash_videos_item import (
+        InputKlingV4FlashVideosItem,
+        InputKlingV4FlashVideosItem_Asset,
+        InputKlingV4FlashVideosItem_Url,
+    )
+    from .input_kling_v4flash_videos_item_asset import InputKlingV4FlashVideosItemAsset
+    from .input_kling_v4flash_videos_item_url import InputKlingV4FlashVideosItemUrl
+    from .input_kling_v4images_item import (
+        InputKlingV4ImagesItem,
+        InputKlingV4ImagesItem_Asset,
+        InputKlingV4ImagesItem_Url,
+    )
+    from .input_kling_v4images_item_asset import InputKlingV4ImagesItemAsset
+    from .input_kling_v4images_item_url import InputKlingV4ImagesItemUrl
+    from .input_kling_v4resolution import InputKlingV4Resolution
+    from .input_kling_v4start_image import (
+        InputKlingV4StartImage,
+        InputKlingV4StartImage_Asset,
+        InputKlingV4StartImage_Url,
+    )
+    from .input_kling_v4start_image_asset import InputKlingV4StartImageAsset
+    from .input_kling_v4start_image_url import InputKlingV4StartImageUrl
+    from .input_kling_v4videos_item import (
+        InputKlingV4VideosItem,
+        InputKlingV4VideosItem_Asset,
+        InputKlingV4VideosItem_Url,
+    )
+    from .input_kling_v4videos_item_asset import InputKlingV4VideosItemAsset
+    from .input_kling_v4videos_item_url import InputKlingV4VideosItemUrl
     from .input_krea2 import InputKrea2
     from .input_krea2aspect_ratio import InputKrea2AspectRatio
     from .input_krea2creativity import InputKrea2Creativity
@@ -732,6 +814,24 @@ if typing.TYPE_CHECKING:
     from .input_luma_ray32 import InputLumaRay32
     from .input_luma_ray32aspect_ratio import InputLumaRay32AspectRatio
     from .input_luma_ray32resolution import InputLumaRay32Resolution
+    from .input_magi2 import InputMagi2
+    from .input_magi2aspect_ratio import InputMagi2AspectRatio
+    from .input_magi2audios_item import InputMagi2AudiosItem, InputMagi2AudiosItem_Asset, InputMagi2AudiosItem_Url
+    from .input_magi2audios_item_asset import InputMagi2AudiosItemAsset
+    from .input_magi2audios_item_url import InputMagi2AudiosItemUrl
+    from .input_magi2end_image import InputMagi2EndImage, InputMagi2EndImage_Asset, InputMagi2EndImage_Url
+    from .input_magi2end_image_asset import InputMagi2EndImageAsset
+    from .input_magi2end_image_url import InputMagi2EndImageUrl
+    from .input_magi2images_item import InputMagi2ImagesItem, InputMagi2ImagesItem_Asset, InputMagi2ImagesItem_Url
+    from .input_magi2images_item_asset import InputMagi2ImagesItemAsset
+    from .input_magi2images_item_url import InputMagi2ImagesItemUrl
+    from .input_magi2resolution import InputMagi2Resolution
+    from .input_magi2start_image import InputMagi2StartImage, InputMagi2StartImage_Asset, InputMagi2StartImage_Url
+    from .input_magi2start_image_asset import InputMagi2StartImageAsset
+    from .input_magi2start_image_url import InputMagi2StartImageUrl
+    from .input_magi2videos_item import InputMagi2VideosItem, InputMagi2VideosItem_Asset, InputMagi2VideosItem_Url
+    from .input_magi2videos_item_asset import InputMagi2VideosItemAsset
+    from .input_magi2videos_item_url import InputMagi2VideosItemUrl
     from .input_mai_image25 import InputMaiImage25
     from .input_mai_image25aspect_ratio import InputMaiImage25AspectRatio
     from .input_mai_image25images_item import (
@@ -2010,6 +2110,70 @@ _dynamic_imports: typing.Dict[str, str] = {
     "InputKlingV3StartImageUrl": ".input_kling_v3start_image_url",
     "InputKlingV3StartImage_Asset": ".input_kling_v3start_image",
     "InputKlingV3StartImage_Url": ".input_kling_v3start_image",
+    "InputKlingV4": ".input_kling_v4",
+    "InputKlingV4AspectRatio": ".input_kling_v4aspect_ratio",
+    "InputKlingV4Edit": ".input_kling_v4edit",
+    "InputKlingV4EditImagesItem": ".input_kling_v4edit_images_item",
+    "InputKlingV4EditImagesItemAsset": ".input_kling_v4edit_images_item_asset",
+    "InputKlingV4EditImagesItemUrl": ".input_kling_v4edit_images_item_url",
+    "InputKlingV4EditImagesItem_Asset": ".input_kling_v4edit_images_item",
+    "InputKlingV4EditImagesItem_Url": ".input_kling_v4edit_images_item",
+    "InputKlingV4EditResolution": ".input_kling_v4edit_resolution",
+    "InputKlingV4EditSourceVideo": ".input_kling_v4edit_source_video",
+    "InputKlingV4EditSourceVideoAsset": ".input_kling_v4edit_source_video_asset",
+    "InputKlingV4EditSourceVideoUrl": ".input_kling_v4edit_source_video_url",
+    "InputKlingV4EditSourceVideo_Asset": ".input_kling_v4edit_source_video",
+    "InputKlingV4EditSourceVideo_Url": ".input_kling_v4edit_source_video",
+    "InputKlingV4EndImage": ".input_kling_v4end_image",
+    "InputKlingV4EndImageAsset": ".input_kling_v4end_image_asset",
+    "InputKlingV4EndImageUrl": ".input_kling_v4end_image_url",
+    "InputKlingV4EndImage_Asset": ".input_kling_v4end_image",
+    "InputKlingV4EndImage_Url": ".input_kling_v4end_image",
+    "InputKlingV4Flash": ".input_kling_v4flash",
+    "InputKlingV4FlashAspectRatio": ".input_kling_v4flash_aspect_ratio",
+    "InputKlingV4FlashEdit": ".input_kling_v4flash_edit",
+    "InputKlingV4FlashEditImagesItem": ".input_kling_v4flash_edit_images_item",
+    "InputKlingV4FlashEditImagesItemAsset": ".input_kling_v4flash_edit_images_item_asset",
+    "InputKlingV4FlashEditImagesItemUrl": ".input_kling_v4flash_edit_images_item_url",
+    "InputKlingV4FlashEditImagesItem_Asset": ".input_kling_v4flash_edit_images_item",
+    "InputKlingV4FlashEditImagesItem_Url": ".input_kling_v4flash_edit_images_item",
+    "InputKlingV4FlashEditSourceVideo": ".input_kling_v4flash_edit_source_video",
+    "InputKlingV4FlashEditSourceVideoAsset": ".input_kling_v4flash_edit_source_video_asset",
+    "InputKlingV4FlashEditSourceVideoUrl": ".input_kling_v4flash_edit_source_video_url",
+    "InputKlingV4FlashEditSourceVideo_Asset": ".input_kling_v4flash_edit_source_video",
+    "InputKlingV4FlashEditSourceVideo_Url": ".input_kling_v4flash_edit_source_video",
+    "InputKlingV4FlashImagesItem": ".input_kling_v4flash_images_item",
+    "InputKlingV4FlashImagesItemAsset": ".input_kling_v4flash_images_item_asset",
+    "InputKlingV4FlashImagesItemUrl": ".input_kling_v4flash_images_item_url",
+    "InputKlingV4FlashImagesItem_Asset": ".input_kling_v4flash_images_item",
+    "InputKlingV4FlashImagesItem_Url": ".input_kling_v4flash_images_item",
+    "InputKlingV4FlashResolution": ".input_kling_v4flash_resolution",
+    "InputKlingV4FlashStartImage": ".input_kling_v4flash_start_image",
+    "InputKlingV4FlashStartImageAsset": ".input_kling_v4flash_start_image_asset",
+    "InputKlingV4FlashStartImageUrl": ".input_kling_v4flash_start_image_url",
+    "InputKlingV4FlashStartImage_Asset": ".input_kling_v4flash_start_image",
+    "InputKlingV4FlashStartImage_Url": ".input_kling_v4flash_start_image",
+    "InputKlingV4FlashVideosItem": ".input_kling_v4flash_videos_item",
+    "InputKlingV4FlashVideosItemAsset": ".input_kling_v4flash_videos_item_asset",
+    "InputKlingV4FlashVideosItemUrl": ".input_kling_v4flash_videos_item_url",
+    "InputKlingV4FlashVideosItem_Asset": ".input_kling_v4flash_videos_item",
+    "InputKlingV4FlashVideosItem_Url": ".input_kling_v4flash_videos_item",
+    "InputKlingV4ImagesItem": ".input_kling_v4images_item",
+    "InputKlingV4ImagesItemAsset": ".input_kling_v4images_item_asset",
+    "InputKlingV4ImagesItemUrl": ".input_kling_v4images_item_url",
+    "InputKlingV4ImagesItem_Asset": ".input_kling_v4images_item",
+    "InputKlingV4ImagesItem_Url": ".input_kling_v4images_item",
+    "InputKlingV4Resolution": ".input_kling_v4resolution",
+    "InputKlingV4StartImage": ".input_kling_v4start_image",
+    "InputKlingV4StartImageAsset": ".input_kling_v4start_image_asset",
+    "InputKlingV4StartImageUrl": ".input_kling_v4start_image_url",
+    "InputKlingV4StartImage_Asset": ".input_kling_v4start_image",
+    "InputKlingV4StartImage_Url": ".input_kling_v4start_image",
+    "InputKlingV4VideosItem": ".input_kling_v4videos_item",
+    "InputKlingV4VideosItemAsset": ".input_kling_v4videos_item_asset",
+    "InputKlingV4VideosItemUrl": ".input_kling_v4videos_item_url",
+    "InputKlingV4VideosItem_Asset": ".input_kling_v4videos_item",
+    "InputKlingV4VideosItem_Url": ".input_kling_v4videos_item",
     "InputKrea2": ".input_krea2",
     "InputKrea2AspectRatio": ".input_krea2aspect_ratio",
     "InputKrea2Creativity": ".input_krea2creativity",
@@ -2063,6 +2227,34 @@ _dynamic_imports: typing.Dict[str, str] = {
     "InputLumaRay32": ".input_luma_ray32",
     "InputLumaRay32AspectRatio": ".input_luma_ray32aspect_ratio",
     "InputLumaRay32Resolution": ".input_luma_ray32resolution",
+    "InputMagi2": ".input_magi2",
+    "InputMagi2AspectRatio": ".input_magi2aspect_ratio",
+    "InputMagi2AudiosItem": ".input_magi2audios_item",
+    "InputMagi2AudiosItemAsset": ".input_magi2audios_item_asset",
+    "InputMagi2AudiosItemUrl": ".input_magi2audios_item_url",
+    "InputMagi2AudiosItem_Asset": ".input_magi2audios_item",
+    "InputMagi2AudiosItem_Url": ".input_magi2audios_item",
+    "InputMagi2EndImage": ".input_magi2end_image",
+    "InputMagi2EndImageAsset": ".input_magi2end_image_asset",
+    "InputMagi2EndImageUrl": ".input_magi2end_image_url",
+    "InputMagi2EndImage_Asset": ".input_magi2end_image",
+    "InputMagi2EndImage_Url": ".input_magi2end_image",
+    "InputMagi2ImagesItem": ".input_magi2images_item",
+    "InputMagi2ImagesItemAsset": ".input_magi2images_item_asset",
+    "InputMagi2ImagesItemUrl": ".input_magi2images_item_url",
+    "InputMagi2ImagesItem_Asset": ".input_magi2images_item",
+    "InputMagi2ImagesItem_Url": ".input_magi2images_item",
+    "InputMagi2Resolution": ".input_magi2resolution",
+    "InputMagi2StartImage": ".input_magi2start_image",
+    "InputMagi2StartImageAsset": ".input_magi2start_image_asset",
+    "InputMagi2StartImageUrl": ".input_magi2start_image_url",
+    "InputMagi2StartImage_Asset": ".input_magi2start_image",
+    "InputMagi2StartImage_Url": ".input_magi2start_image",
+    "InputMagi2VideosItem": ".input_magi2videos_item",
+    "InputMagi2VideosItemAsset": ".input_magi2videos_item_asset",
+    "InputMagi2VideosItemUrl": ".input_magi2videos_item_url",
+    "InputMagi2VideosItem_Asset": ".input_magi2videos_item",
+    "InputMagi2VideosItem_Url": ".input_magi2videos_item",
     "InputMaiImage25": ".input_mai_image25",
     "InputMaiImage25AspectRatio": ".input_mai_image25aspect_ratio",
     "InputMaiImage25ImagesItem": ".input_mai_image25images_item",
@@ -3249,6 +3441,70 @@ __all__ = [
     "InputKlingV3StartImageUrl",
     "InputKlingV3StartImage_Asset",
     "InputKlingV3StartImage_Url",
+    "InputKlingV4",
+    "InputKlingV4AspectRatio",
+    "InputKlingV4Edit",
+    "InputKlingV4EditImagesItem",
+    "InputKlingV4EditImagesItemAsset",
+    "InputKlingV4EditImagesItemUrl",
+    "InputKlingV4EditImagesItem_Asset",
+    "InputKlingV4EditImagesItem_Url",
+    "InputKlingV4EditResolution",
+    "InputKlingV4EditSourceVideo",
+    "InputKlingV4EditSourceVideoAsset",
+    "InputKlingV4EditSourceVideoUrl",
+    "InputKlingV4EditSourceVideo_Asset",
+    "InputKlingV4EditSourceVideo_Url",
+    "InputKlingV4EndImage",
+    "InputKlingV4EndImageAsset",
+    "InputKlingV4EndImageUrl",
+    "InputKlingV4EndImage_Asset",
+    "InputKlingV4EndImage_Url",
+    "InputKlingV4Flash",
+    "InputKlingV4FlashAspectRatio",
+    "InputKlingV4FlashEdit",
+    "InputKlingV4FlashEditImagesItem",
+    "InputKlingV4FlashEditImagesItemAsset",
+    "InputKlingV4FlashEditImagesItemUrl",
+    "InputKlingV4FlashEditImagesItem_Asset",
+    "InputKlingV4FlashEditImagesItem_Url",
+    "InputKlingV4FlashEditSourceVideo",
+    "InputKlingV4FlashEditSourceVideoAsset",
+    "InputKlingV4FlashEditSourceVideoUrl",
+    "InputKlingV4FlashEditSourceVideo_Asset",
+    "InputKlingV4FlashEditSourceVideo_Url",
+    "InputKlingV4FlashImagesItem",
+    "InputKlingV4FlashImagesItemAsset",
+    "InputKlingV4FlashImagesItemUrl",
+    "InputKlingV4FlashImagesItem_Asset",
+    "InputKlingV4FlashImagesItem_Url",
+    "InputKlingV4FlashResolution",
+    "InputKlingV4FlashStartImage",
+    "InputKlingV4FlashStartImageAsset",
+    "InputKlingV4FlashStartImageUrl",
+    "InputKlingV4FlashStartImage_Asset",
+    "InputKlingV4FlashStartImage_Url",
+    "InputKlingV4FlashVideosItem",
+    "InputKlingV4FlashVideosItemAsset",
+    "InputKlingV4FlashVideosItemUrl",
+    "InputKlingV4FlashVideosItem_Asset",
+    "InputKlingV4FlashVideosItem_Url",
+    "InputKlingV4ImagesItem",
+    "InputKlingV4ImagesItemAsset",
+    "InputKlingV4ImagesItemUrl",
+    "InputKlingV4ImagesItem_Asset",
+    "InputKlingV4ImagesItem_Url",
+    "InputKlingV4Resolution",
+    "InputKlingV4StartImage",
+    "InputKlingV4StartImageAsset",
+    "InputKlingV4StartImageUrl",
+    "InputKlingV4StartImage_Asset",
+    "InputKlingV4StartImage_Url",
+    "InputKlingV4VideosItem",
+    "InputKlingV4VideosItemAsset",
+    "InputKlingV4VideosItemUrl",
+    "InputKlingV4VideosItem_Asset",
+    "InputKlingV4VideosItem_Url",
     "InputKrea2",
     "InputKrea2AspectRatio",
     "InputKrea2Creativity",
@@ -3302,6 +3558,34 @@ __all__ = [
     "InputLumaRay32",
     "InputLumaRay32AspectRatio",
     "InputLumaRay32Resolution",
+    "InputMagi2",
+    "InputMagi2AspectRatio",
+    "InputMagi2AudiosItem",
+    "InputMagi2AudiosItemAsset",
+    "InputMagi2AudiosItemUrl",
+    "InputMagi2AudiosItem_Asset",
+    "InputMagi2AudiosItem_Url",
+    "InputMagi2EndImage",
+    "InputMagi2EndImageAsset",
+    "InputMagi2EndImageUrl",
+    "InputMagi2EndImage_Asset",
+    "InputMagi2EndImage_Url",
+    "InputMagi2ImagesItem",
+    "InputMagi2ImagesItemAsset",
+    "InputMagi2ImagesItemUrl",
+    "InputMagi2ImagesItem_Asset",
+    "InputMagi2ImagesItem_Url",
+    "InputMagi2Resolution",
+    "InputMagi2StartImage",
+    "InputMagi2StartImageAsset",
+    "InputMagi2StartImageUrl",
+    "InputMagi2StartImage_Asset",
+    "InputMagi2StartImage_Url",
+    "InputMagi2VideosItem",
+    "InputMagi2VideosItemAsset",
+    "InputMagi2VideosItemUrl",
+    "InputMagi2VideosItem_Asset",
+    "InputMagi2VideosItem_Url",
     "InputMaiImage25",
     "InputMaiImage25AspectRatio",
     "InputMaiImage25ImagesItem",

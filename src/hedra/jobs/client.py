@@ -60,11 +60,16 @@ from ..types.input_kling_o3edit import InputKlingO3Edit
 from ..types.input_kling_o3reference import InputKlingO3Reference
 from ..types.input_kling_v3 import InputKlingV3
 from ..types.input_kling_v3motion_control import InputKlingV3MotionControl
+from ..types.input_kling_v4 import InputKlingV4
+from ..types.input_kling_v4edit import InputKlingV4Edit
+from ..types.input_kling_v4flash import InputKlingV4Flash
+from ..types.input_kling_v4flash_edit import InputKlingV4FlashEdit
 from ..types.input_krea2 import InputKrea2
 from ..types.input_krea3 import InputKrea3
 from ..types.input_ltx23 import InputLtx23
 from ..types.input_ltx25 import InputLtx25
 from ..types.input_luma_ray32 import InputLumaRay32
+from ..types.input_magi2 import InputMagi2
 from ..types.input_mai_image25 import InputMaiImage25
 from ..types.input_minimax_h3 import InputMinimaxH3
 from ..types.input_minimax_h3max import InputMinimaxH3Max
@@ -149,11 +154,12 @@ class JobsClient:
         request_options: typing.Optional[RequestOptions] = None,
     ) -> SyncPager[JobSummary, JobListResponse]:
         """
-        Your jobs, or with `members=true` every job in your workspace, each
-        with its `created_by`, newest first. Each `POST /v3/chat/completions`
-        request is a job too, whose id is the completion's `id`. A chat job has
-        no outputs, and it sends no `job.completed` or `job.failed` webhook.
-        Any member can read a teammate's job by id, and delete it.
+        Every job in your workspace, whoever submitted it, or with
+        `members=false` only yours, each with its `created_by`, newest first.
+        Each `POST /v3/chat/completions` request is a job too, whose id is the
+        completion's `id`. A chat job has no outputs, and it sends no
+        `job.completed` or `job.failed` webhook. Any member can read a
+        teammate's job by id, and delete it.
 
         Parameters
         ----------
@@ -164,7 +170,7 @@ class JobsClient:
             Opaque cursor from the previous page's `next_cursor`; omit for the first page.
 
         members : typing.Optional[bool]
-            With `true`, every job in your workspace, whoever submitted it; with `false`, the default, only the jobs you submitted. Any member of the workspace may pass `true`.
+            With `true`, the default, every job in your workspace, whoever submitted it; with `false`, only the jobs you submitted. Any member of the workspace may pass either.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -2964,6 +2970,212 @@ class JobsClient:
         )
         return _response.data
 
+    def submit_kling_v4(
+        self,
+        *,
+        input: InputKlingV4,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        Clips up to 30 seconds with native audio, at up to 4K.
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputKlingV4
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        from hedra import Hedra, InputKlingV4
+
+        client = Hedra(
+            api_key="YOUR_API_KEY",
+        )
+        client.jobs.submit_kling_v4(
+            input=InputKlingV4(
+                prompt="prompt",
+                resolution="720p",
+                duration_ms=1,
+            ),
+        )
+        """
+        _response = self._raw_client.submit_kling_v4(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
+    def submit_kling_v4edit(
+        self,
+        *,
+        input: InputKlingV4Edit,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        Edit videos up to 30 seconds using natural language.
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputKlingV4Edit
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        from hedra import Hedra, InputKlingV4Edit, InputKlingV4EditSourceVideo_Url
+
+        client = Hedra(
+            api_key="YOUR_API_KEY",
+        )
+        client.jobs.submit_kling_v4edit(
+            input=InputKlingV4Edit(
+                prompt="prompt",
+                source_video=InputKlingV4EditSourceVideo_Url(
+                    url="url",
+                ),
+                resolution="720p",
+            ),
+        )
+        """
+        _response = self._raw_client.submit_kling_v4edit(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
+    def submit_kling_v4flash(
+        self,
+        *,
+        input: InputKlingV4Flash,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        Fast 720p clips up to 20 seconds with native audio.
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputKlingV4Flash
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        from hedra import Hedra, InputKlingV4Flash
+
+        client = Hedra(
+            api_key="YOUR_API_KEY",
+        )
+        client.jobs.submit_kling_v4flash(
+            input=InputKlingV4Flash(
+                prompt="prompt",
+                duration_ms=1,
+            ),
+        )
+        """
+        _response = self._raw_client.submit_kling_v4flash(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
+    def submit_kling_v4flash_edit(
+        self,
+        *,
+        input: InputKlingV4FlashEdit,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        Fast 720p edits of videos up to 20 seconds.
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputKlingV4FlashEdit
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        from hedra import (
+            Hedra,
+            InputKlingV4FlashEdit,
+            InputKlingV4FlashEditSourceVideo_Url,
+        )
+
+        client = Hedra(
+            api_key="YOUR_API_KEY",
+        )
+        client.jobs.submit_kling_v4flash_edit(
+            input=InputKlingV4FlashEdit(
+                prompt="prompt",
+                source_video=InputKlingV4FlashEditSourceVideo_Url(
+                    url="url",
+                ),
+            ),
+        )
+        """
+        _response = self._raw_client.submit_kling_v4flash_edit(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
     def submit_krea2(
         self,
         *,
@@ -3203,13 +3415,63 @@ class JobsClient:
         client.jobs.submit_luma_ray32(
             input=InputLumaRay32(
                 prompt="prompt",
-                aspect_ratio="3:4",
+                aspect_ratio="16:9",
                 resolution="540p",
                 duration_ms=1,
             ),
         )
         """
         _response = self._raw_client.submit_luma_ray32(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
+    def submit_magi2(
+        self,
+        *,
+        input: InputMagi2,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        Magi 2 video with native audio at 1080p, up to 30 seconds in one shot — from a text prompt, from a first frame with an optional last frame, or from reference images that keep subjects consistent
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputMagi2
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        from hedra import Hedra, InputMagi2
+
+        client = Hedra(
+            api_key="YOUR_API_KEY",
+        )
+        client.jobs.submit_magi2(
+            input=InputMagi2(
+                prompt="prompt",
+                aspect_ratio="16:9",
+                duration_ms=1,
+            ),
+        )
+        """
+        _response = self._raw_client.submit_magi2(
             input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
         )
         return _response.data
@@ -5942,11 +6204,12 @@ class AsyncJobsClient:
         request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncPager[JobSummary, JobListResponse]:
         """
-        Your jobs, or with `members=true` every job in your workspace, each
-        with its `created_by`, newest first. Each `POST /v3/chat/completions`
-        request is a job too, whose id is the completion's `id`. A chat job has
-        no outputs, and it sends no `job.completed` or `job.failed` webhook.
-        Any member can read a teammate's job by id, and delete it.
+        Every job in your workspace, whoever submitted it, or with
+        `members=false` only yours, each with its `created_by`, newest first.
+        Each `POST /v3/chat/completions` request is a job too, whose id is the
+        completion's `id`. A chat job has no outputs, and it sends no
+        `job.completed` or `job.failed` webhook. Any member can read a
+        teammate's job by id, and delete it.
 
         Parameters
         ----------
@@ -5957,7 +6220,7 @@ class AsyncJobsClient:
             Opaque cursor from the previous page's `next_cursor`; omit for the first page.
 
         members : typing.Optional[bool]
-            With `true`, every job in your workspace, whoever submitted it; with `false`, the default, only the jobs you submitted. Any member of the workspace may pass `true`.
+            With `true`, the default, every job in your workspace, whoever submitted it; with `false`, only the jobs you submitted. Any member of the workspace may pass either.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -9208,6 +9471,244 @@ class AsyncJobsClient:
         )
         return _response.data
 
+    async def submit_kling_v4(
+        self,
+        *,
+        input: InputKlingV4,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        Clips up to 30 seconds with native audio, at up to 4K.
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputKlingV4
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        import asyncio
+
+        from hedra import AsyncHedra, InputKlingV4
+
+        client = AsyncHedra(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.jobs.submit_kling_v4(
+                input=InputKlingV4(
+                    prompt="prompt",
+                    resolution="720p",
+                    duration_ms=1,
+                ),
+            )
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.submit_kling_v4(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
+    async def submit_kling_v4edit(
+        self,
+        *,
+        input: InputKlingV4Edit,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        Edit videos up to 30 seconds using natural language.
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputKlingV4Edit
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        import asyncio
+
+        from hedra import AsyncHedra, InputKlingV4Edit, InputKlingV4EditSourceVideo_Url
+
+        client = AsyncHedra(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.jobs.submit_kling_v4edit(
+                input=InputKlingV4Edit(
+                    prompt="prompt",
+                    source_video=InputKlingV4EditSourceVideo_Url(
+                        url="url",
+                    ),
+                    resolution="720p",
+                ),
+            )
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.submit_kling_v4edit(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
+    async def submit_kling_v4flash(
+        self,
+        *,
+        input: InputKlingV4Flash,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        Fast 720p clips up to 20 seconds with native audio.
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputKlingV4Flash
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        import asyncio
+
+        from hedra import AsyncHedra, InputKlingV4Flash
+
+        client = AsyncHedra(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.jobs.submit_kling_v4flash(
+                input=InputKlingV4Flash(
+                    prompt="prompt",
+                    duration_ms=1,
+                ),
+            )
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.submit_kling_v4flash(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
+    async def submit_kling_v4flash_edit(
+        self,
+        *,
+        input: InputKlingV4FlashEdit,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        Fast 720p edits of videos up to 20 seconds.
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputKlingV4FlashEdit
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        import asyncio
+
+        from hedra import (
+            AsyncHedra,
+            InputKlingV4FlashEdit,
+            InputKlingV4FlashEditSourceVideo_Url,
+        )
+
+        client = AsyncHedra(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.jobs.submit_kling_v4flash_edit(
+                input=InputKlingV4FlashEdit(
+                    prompt="prompt",
+                    source_video=InputKlingV4FlashEditSourceVideo_Url(
+                        url="url",
+                    ),
+                ),
+            )
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.submit_kling_v4flash_edit(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
     async def submit_krea2(
         self,
         *,
@@ -9484,7 +9985,7 @@ class AsyncJobsClient:
             await client.jobs.submit_luma_ray32(
                 input=InputLumaRay32(
                     prompt="prompt",
-                    aspect_ratio="3:4",
+                    aspect_ratio="16:9",
                     resolution="540p",
                     duration_ms=1,
                 ),
@@ -9494,6 +9995,64 @@ class AsyncJobsClient:
         asyncio.run(main())
         """
         _response = await self._raw_client.submit_luma_ray32(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
+    async def submit_magi2(
+        self,
+        *,
+        input: InputMagi2,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        Magi 2 video with native audio at 1080p, up to 30 seconds in one shot — from a text prompt, from a first frame with an optional last frame, or from reference images that keep subjects consistent
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputMagi2
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        import asyncio
+
+        from hedra import AsyncHedra, InputMagi2
+
+        client = AsyncHedra(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.jobs.submit_magi2(
+                input=InputMagi2(
+                    prompt="prompt",
+                    aspect_ratio="16:9",
+                    duration_ms=1,
+                ),
+            )
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.submit_magi2(
             input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
         )
         return _response.data

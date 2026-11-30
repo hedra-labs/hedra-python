@@ -240,8 +240,9 @@ class RawModelsClient:
         request_options: typing.Optional[RequestOptions] = None,
     ) -> SyncPager[JobSummary, JobListResponse]:
         """
-        Your jobs for this model, or with `members=true` every job for it in
-        your workspace, each with its `created_by`, newest first.
+        Every job for this model in your workspace, whoever submitted it, or
+        with `members=false` only yours, each with its `created_by`, newest
+        first.
 
         Parameters
         ----------
@@ -255,7 +256,7 @@ class RawModelsClient:
             Opaque cursor from the previous page's `next_cursor`; omit for the first page.
 
         members : typing.Optional[bool]
-            With `true`, every job for this model in your workspace, whoever submitted it; with `false`, the default, only the jobs you submitted. Any member of the workspace may pass `true`.
+            With `true`, the default, every job for this model in your workspace, whoever submitted it; with `false`, only the jobs you submitted. Any member of the workspace may pass either.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -1051,8 +1052,9 @@ class AsyncRawModelsClient:
         request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncPager[JobSummary, JobListResponse]:
         """
-        Your jobs for this model, or with `members=true` every job for it in
-        your workspace, each with its `created_by`, newest first.
+        Every job for this model in your workspace, whoever submitted it, or
+        with `members=false` only yours, each with its `created_by`, newest
+        first.
 
         Parameters
         ----------
@@ -1066,7 +1068,7 @@ class AsyncRawModelsClient:
             Opaque cursor from the previous page's `next_cursor`; omit for the first page.
 
         members : typing.Optional[bool]
-            With `true`, every job for this model in your workspace, whoever submitted it; with `false`, the default, only the jobs you submitted. Any member of the workspace may pass `true`.
+            With `true`, the default, every job for this model in your workspace, whoever submitted it; with `false`, only the jobs you submitted. Any member of the workspace may pass either.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
