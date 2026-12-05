@@ -1412,6 +1412,22 @@ if typing.TYPE_CHECKING:
     )
     from .input_veed_fabric10start_image_asset import InputVeedFabric10StartImageAsset
     from .input_veed_fabric10start_image_url import InputVeedFabric10StartImageUrl
+    from .input_veed_fabric_h3 import InputVeedFabricH3
+    from .input_veed_fabric_h3audio import (
+        InputVeedFabricH3Audio,
+        InputVeedFabricH3Audio_Asset,
+        InputVeedFabricH3Audio_Url,
+    )
+    from .input_veed_fabric_h3audio_asset import InputVeedFabricH3AudioAsset
+    from .input_veed_fabric_h3audio_url import InputVeedFabricH3AudioUrl
+    from .input_veed_fabric_h3resolution import InputVeedFabricH3Resolution
+    from .input_veed_fabric_h3start_image import (
+        InputVeedFabricH3StartImage,
+        InputVeedFabricH3StartImage_Asset,
+        InputVeedFabricH3StartImage_Url,
+    )
+    from .input_veed_fabric_h3start_image_asset import InputVeedFabricH3StartImageAsset
+    from .input_veed_fabric_h3start_image_url import InputVeedFabricH3StartImageUrl
     from .input_veed_video_background_removal import InputVeedVideoBackgroundRemoval
     from .input_veed_video_background_removal_source_video import (
         InputVeedVideoBackgroundRemovalSourceVideo,
@@ -2693,6 +2709,18 @@ _dynamic_imports: typing.Dict[str, str] = {
     "InputVeedFabric10StartImageUrl": ".input_veed_fabric10start_image_url",
     "InputVeedFabric10StartImage_Asset": ".input_veed_fabric10start_image",
     "InputVeedFabric10StartImage_Url": ".input_veed_fabric10start_image",
+    "InputVeedFabricH3": ".input_veed_fabric_h3",
+    "InputVeedFabricH3Audio": ".input_veed_fabric_h3audio",
+    "InputVeedFabricH3AudioAsset": ".input_veed_fabric_h3audio_asset",
+    "InputVeedFabricH3AudioUrl": ".input_veed_fabric_h3audio_url",
+    "InputVeedFabricH3Audio_Asset": ".input_veed_fabric_h3audio",
+    "InputVeedFabricH3Audio_Url": ".input_veed_fabric_h3audio",
+    "InputVeedFabricH3Resolution": ".input_veed_fabric_h3resolution",
+    "InputVeedFabricH3StartImage": ".input_veed_fabric_h3start_image",
+    "InputVeedFabricH3StartImageAsset": ".input_veed_fabric_h3start_image_asset",
+    "InputVeedFabricH3StartImageUrl": ".input_veed_fabric_h3start_image_url",
+    "InputVeedFabricH3StartImage_Asset": ".input_veed_fabric_h3start_image",
+    "InputVeedFabricH3StartImage_Url": ".input_veed_fabric_h3start_image",
     "InputVeedVideoBackgroundRemoval": ".input_veed_video_background_removal",
     "InputVeedVideoBackgroundRemovalSourceVideo": ".input_veed_video_background_removal_source_video",
     "InputVeedVideoBackgroundRemovalSourceVideoAsset": ".input_veed_video_background_removal_source_video_asset",
@@ -4024,6 +4052,18 @@ __all__ = [
     "InputVeedFabric10StartImageUrl",
     "InputVeedFabric10StartImage_Asset",
     "InputVeedFabric10StartImage_Url",
+    "InputVeedFabricH3",
+    "InputVeedFabricH3Audio",
+    "InputVeedFabricH3AudioAsset",
+    "InputVeedFabricH3AudioUrl",
+    "InputVeedFabricH3Audio_Asset",
+    "InputVeedFabricH3Audio_Url",
+    "InputVeedFabricH3Resolution",
+    "InputVeedFabricH3StartImage",
+    "InputVeedFabricH3StartImageAsset",
+    "InputVeedFabricH3StartImageUrl",
+    "InputVeedFabricH3StartImage_Asset",
+    "InputVeedFabricH3StartImage_Url",
     "InputVeedVideoBackgroundRemoval",
     "InputVeedVideoBackgroundRemovalSourceVideo",
     "InputVeedVideoBackgroundRemovalSourceVideoAsset",
