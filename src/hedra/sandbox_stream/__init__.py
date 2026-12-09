@@ -20,6 +20,7 @@ from .stream import (
     ExecResult,
     OutputCallback,
 )
+from .sync import SyncPortForward, SyncSandbox
 
 __all__ = [
     "AsyncPortForward",
@@ -37,4 +38,6 @@ __all__ = [
     "SandboxUnreachableError",
     "SessionCredentials",
     "SessionMinter",
+    "SyncPortForward",
+    "SyncSandbox",
 ]

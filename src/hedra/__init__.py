@@ -1342,7 +1342,7 @@ if typing.TYPE_CHECKING:
     from . import billing, files, jobs, keys, log_drains, models, run_a_model, tokens, webhooks
     from ._default_clients import DefaultAioHttpClient, DefaultAsyncHttpxClient
     from .client import AsyncHedra, Hedra
-    from .sandbox_stream import AsyncSandbox, Image, SandboxBuildError
+    from .sandbox_stream import AsyncSandbox, Image, SandboxBuildError, SyncPortForward, SyncSandbox
     from .environment import HedraEnvironment
     from .jobs import JobsStreamResponse
     from .version import __version__
@@ -2666,6 +2666,8 @@ _dynamic_imports: typing.Dict[str, str] = {
     "ServiceUnavailableError": ".errors",
     "StatusResponse": ".types",
     "SubmitResponse": ".types",
+    "SyncPortForward": ".sandbox_stream",
+    "SyncSandbox": ".sandbox_stream",
     "TokenCreateResponse": ".types",
     "TooManyRequestsError": ".errors",
     "TopOffFailedEvent": ".types",
@@ -4045,6 +4047,8 @@ __all__ = [
     "ServiceUnavailableError",
     "StatusResponse",
     "SubmitResponse",
+    "SyncPortForward",
+    "SyncSandbox",
     "TokenCreateResponse",
     "TooManyRequestsError",
     "TopOffFailedEvent",

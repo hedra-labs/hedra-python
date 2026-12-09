@@ -27,7 +27,7 @@ import shlex
 import tarfile
 import time
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -49,6 +49,7 @@ _RUN_FLAG_RE = re.compile(r"^--?(?:mount|network|security|chmod|chown|link)(?:$|
 _URL_CREDENTIAL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/@\s]*:[^/@\s]*@")
 _CONTROL_OR_LINE_BREAK_RE = re.compile(r"[\x00-\x1f\x7f\u0085\u2028\u2029]")
 _SUPPORTED_PLATFORMS = frozenset({"linux/amd64", "linux/arm64"})
+_STAGING_ROOT = ".hedra_ctx"
 
 
 def _check_no_url_credentials(value: str, what: str) -> None:
@@ -146,15 +147,25 @@ def _check_target(target: str | None) -> str | None:
     return cleaned
 
 
-# ------------------------------------------------------------------ .dockerignore & context tar
+def _check_remote_path(remote_path: Any) -> str:
+    cleaned = _check_text(remote_path, "remote_path").strip()
+    if not cleaned:
+        raise ValueError("remote_path must be a non-empty string")
+    return cleaned
 
 
-def _parse_dockerignore(root: Path) -> list[tuple[bool, str]]:
-    ignore_path = root / ".dockerignore"
-    if not ignore_path.is_file():
-        return []
+def _check_local_path(local_path: str | os.PathLike[str], what: str) -> str:
+    raw = os.fspath(local_path)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{what} must be a non-empty path")
+    if "\x00" in raw:
+        raise ValueError(f"{what} must not contain NUL bytes")
+    return raw
+
+
+def _parse_ignore_patterns(patterns: Sequence[str]) -> list[tuple[bool, str]]:
     rules: list[tuple[bool, str]] = []
-    for raw_line in ignore_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw_line in patterns:
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -165,6 +176,18 @@ def _parse_dockerignore(root: Path) -> list[tuple[bool, str]]:
             continue
         rules.append((negated, pattern))
     return rules
+
+
+# ------------------------------------------------------------------ .dockerignore & context tar
+
+
+def _parse_dockerignore(root: Path) -> list[tuple[bool, str]]:
+    ignore_path = root / ".dockerignore"
+    if not ignore_path.is_file():
+        return []
+    return _parse_ignore_patterns(
+        ignore_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    )
 
 
 def _pattern_matches(rel_posix: str, pattern: str) -> bool:
@@ -201,16 +224,16 @@ def _is_ignored(rel_posix: str, rules: list[tuple[bool, str]], *, has_dockerigno
     return ignored
 
 
-def _pack_build_context(context_dir: str) -> tuple[bytes, str]:
-    """Pack ``context_dir`` into a deterministic gzipped tar archive and its SHA-256 hex digest."""
-    root = Path(context_dir).resolve()
-    if not root.is_dir():
-        raise ValueError(f"context_dir {context_dir!r} is not an existing directory")
-
-    has_dockerignore = (root / ".dockerignore").is_file()
-    rules = _parse_dockerignore(root)
-
+def _walk_directory_entries(
+    root: Path,
+    rules: list[tuple[bool, str]],
+    *,
+    has_rules: bool,
+    arc_prefix: str = "",
+) -> list[tuple[str, Path]]:
     entries: list[tuple[str, Path]] = []
+    has_negation = any(neg for neg, _ in rules)
+
     for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
         dirnames.sort()
         filenames.sort()
@@ -220,22 +243,74 @@ def _pack_build_context(context_dir: str) -> tuple[bytes, str]:
         kept_dirs: list[str] = []
         for d in dirnames:
             rel_posix = f"{rel_dir_posix}/{d}" if rel_dir_posix else d
-            if not has_dockerignore and d == ".git":
+            if not has_rules and d == ".git":
                 continue
-            # If there are no negation rules, prune ignored directories early.
-            has_negation = any(neg for neg, _ in rules)
-            if has_dockerignore and not has_negation and _is_ignored(rel_posix, rules, has_dockerignore=True):
+            if has_rules and not has_negation and _is_ignored(rel_posix, rules, has_dockerignore=True):
                 continue
             kept_dirs.append(d)
-            if not _is_ignored(rel_posix, rules, has_dockerignore=has_dockerignore):
-                entries.append((rel_posix, Path(dirpath) / d))
+            if not _is_ignored(rel_posix, rules, has_dockerignore=has_rules):
+                arcname = f"{arc_prefix}/{rel_posix}" if arc_prefix else rel_posix
+                entries.append((arcname, Path(dirpath) / d))
         dirnames[:] = kept_dirs
 
         for f in filenames:
             rel_posix = f"{rel_dir_posix}/{f}" if rel_dir_posix else f
-            if _is_ignored(rel_posix, rules, has_dockerignore=has_dockerignore):
+            if _is_ignored(rel_posix, rules, has_dockerignore=has_rules):
                 continue
-            entries.append((rel_posix, Path(dirpath) / f))
+            arcname = f"{arc_prefix}/{rel_posix}" if arc_prefix else rel_posix
+            entries.append((arcname, Path(dirpath) / f))
+
+    return entries
+
+
+def _pack_build_context(
+    context_dir: str | None,
+    staged_sources: Sequence[tuple[str, str, str, tuple[str, ...]]] = (),
+) -> tuple[bytes, str]:
+    """Pack ``context_dir`` and any staged ``add_local_file``/``add_local_dir`` entries
+    into one deterministic gzipped tar archive and return ``(tar_bytes, sha256_hex)``.
+    """
+    # Each entry is (arcname, full_path_or_None_for_synthetic_dir).
+    entries: list[tuple[str, Path | None]] = []
+
+    if context_dir is not None:
+        root = Path(context_dir).resolve()
+        if not root.is_dir():
+            raise ValueError(f"context_dir {context_dir!r} is not an existing directory")
+        has_dockerignore = (root / ".dockerignore").is_file()
+        rules = _parse_dockerignore(root)
+        ctx_entries = _walk_directory_entries(root, rules, has_rules=has_dockerignore)
+        if staged_sources:
+            for arcname, _ in ctx_entries:
+                if arcname == _STAGING_ROOT or arcname.startswith(f"{_STAGING_ROOT}/"):
+                    raise ValueError(
+                        f"context_dir {context_dir!r} must not contain '{_STAGING_ROOT}' "
+                        "when using add_local_file() or add_local_dir()"
+                    )
+        entries.extend(ctx_entries)
+
+    for kind, stage_prefix, local_path, ignore_patterns in staged_sources:
+        src = Path(local_path).resolve()
+        if kind == "file":
+            if not src.exists():
+                raise FileNotFoundError(f"add_local_file: {local_path!r} does not exist")
+            if not src.is_file():
+                raise ValueError(f"add_local_file: {local_path!r} is not a regular file")
+            entries.append((stage_prefix, src))
+        elif kind == "dir":
+            if not src.exists():
+                raise FileNotFoundError(f"add_local_dir: {local_path!r} does not exist")
+            if not src.is_dir():
+                raise ValueError(f"add_local_dir: {local_path!r} is not a directory")
+            prefix_clean = stage_prefix.rstrip("/")
+            # Include synthetic staging directory entry so even empty directories COPY cleanly.
+            entries.append((prefix_clean, None))
+            dir_rules = [(False, ".git"), *_parse_ignore_patterns(ignore_patterns)]
+            entries.extend(
+                _walk_directory_entries(src, dir_rules, has_rules=True, arc_prefix=prefix_clean)
+            )
+        else:  # pragma: no cover - defensive
+            raise ValueError(f"unknown staged source kind {kind!r}")
 
     entries.sort(key=lambda item: item[0])
 
@@ -244,6 +319,17 @@ def _pack_build_context(context_dir: str) -> tuple[bytes, str]:
         with tarfile.open(fileobj=gz, mode="w", format=tarfile.GNU_FORMAT, dereference=False) as tf:
             for rel_posix, full_path in entries:
                 arcname = posixpath.normpath(rel_posix)
+                if full_path is None:
+                    ti = tarfile.TarInfo(name=arcname)
+                    ti.type = tarfile.DIRTYPE
+                    ti.mode = 0o755
+                    ti.uid = 0
+                    ti.gid = 0
+                    ti.uname = ""
+                    ti.gname = ""
+                    ti.mtime = 0
+                    tf.addfile(ti)
+                    continue
                 ti = tf.gettarinfo(str(full_path), arcname=arcname)
                 if not (ti.isfile() or ti.isdir() or ti.issym() or ti.islnk()):
                     continue
@@ -453,6 +539,55 @@ class Image:
             _check_no_url_credentials(arg, "cmd arg")
         return self._append("cmd", cleaned)
 
+    def add_local_file(
+        self,
+        local_path: str | os.PathLike[str],
+        remote_path: str,
+    ) -> Image:
+        """Stage a local file into the build context and ``COPY`` it to ``remote_path``."""
+        local_str = _check_local_path(local_path, "local_path")
+        remote_clean = _check_remote_path(remote_path)
+        basename = os.path.basename(os.path.abspath(local_str))
+        if not basename or basename in (".", ".."):
+            raise ValueError(f"local_path {local_str!r} must name a file")
+        _check_text(basename, "local_path filename")
+        return self._append("add_local_file", (local_str, remote_clean, basename))
+
+    def add_local_dir(
+        self,
+        local_path: str | os.PathLike[str],
+        remote_path: str,
+        *,
+        ignore: Sequence[str] | None = None,
+    ) -> Image:
+        """Stage a local directory into the build context and ``COPY`` its contents to ``remote_path``."""
+        local_str = _check_local_path(local_path, "local_path")
+        remote_clean = _check_remote_path(remote_path)
+        ignore_tuple = tuple(
+            _check_text(pat, "ignore pattern").strip()
+            for pat in (ignore or ())
+            if isinstance(pat, str) and pat.strip()
+        )
+        if ignore is not None:
+            for pat in ignore:
+                if not isinstance(pat, str):
+                    raise ValueError("ignore patterns must be strings")
+        return self._append("add_local_dir", (local_str, remote_clean, ignore_tuple))
+
+    def _collect_staged_sources(self) -> list[tuple[str, str, str, tuple[str, ...]]]:
+        staged: list[tuple[str, str, str, tuple[str, ...]]] = []
+        stage_idx = 0
+        for kind, payload in self._steps:
+            if kind == "add_local_file":
+                local_str, _remote, basename = payload
+                staged.append(("file", f"{_STAGING_ROOT}/f{stage_idx}/{basename}", local_str, ()))
+                stage_idx += 1
+            elif kind == "add_local_dir":
+                local_str, _remote, ignore_tuple = payload
+                staged.append(("dir", f"{_STAGING_ROOT}/d{stage_idx}/", local_str, ignore_tuple))
+                stage_idx += 1
+        return staged
+
     # --------------------------------------------------------------- render & build
 
     @property
@@ -481,6 +616,7 @@ class Image:
             assert self._base is not None
             lines.append(f"FROM {self._base}")
 
+        stage_idx = 0
         for kind, payload in self._steps:
             if kind == "apt_install":
                 pkgs = " ".join(payload)
@@ -512,6 +648,16 @@ class Image:
                 lines.append(f"ENTRYPOINT {json.dumps(list(payload))}")
             elif kind == "cmd":
                 lines.append(f"CMD {json.dumps(list(payload))}")
+            elif kind == "add_local_file":
+                _local_str, remote_path, basename = payload
+                stage_src = f"{_STAGING_ROOT}/f{stage_idx}/{basename}"
+                stage_idx += 1
+                lines.append(f"COPY {json.dumps([stage_src, remote_path])}")
+            elif kind == "add_local_dir":
+                _local_str, remote_path, _ignore = payload
+                stage_src = f"{_STAGING_ROOT}/d{stage_idx}/"
+                stage_idx += 1
+                lines.append(f"COPY {json.dumps([stage_src, remote_path])}")
 
         return "\n".join(lines) + "\n"
 
@@ -533,8 +679,11 @@ class Image:
             return self._base
 
         context_uri: str | None = None
-        if self._context_dir is not None:
-            tar_bytes, sha256_hex = await asyncio.to_thread(_pack_build_context, self._context_dir)
+        staged_sources = self._collect_staged_sources()
+        if self._context_dir is not None or staged_sources:
+            tar_bytes, sha256_hex = await asyncio.to_thread(
+                _pack_build_context, self._context_dir, staged_sources
+            )
             ctx_data = await _create_build_context(client, sha256=sha256_hex, size_bytes=len(tar_bytes))
             context_uri = str(ctx_data["context_uri"])
             reused = bool(ctx_data.get("reused", False))

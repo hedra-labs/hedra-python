@@ -6,7 +6,9 @@
 # works regardless of import order. AsyncHedra also exposes the built-in async
 # gRPC sandbox streaming client (`sandbox_stream` / `aclose_sandbox_streams`).
 
+import contextlib
 import os
+import threading
 import typing
 import urllib.parse
 from datetime import datetime, timezone
@@ -28,8 +30,11 @@ from .sandbox_stream import (
     SandboxStreamError,
     SandboxUnreachableError,
     SessionCredentials,
+    SyncPortForward,
+    SyncSandbox,
 )
 from .sandbox_stream.sandbox import _SandboxCreateContext
+from .sandbox_stream.sync import _SyncLoopRunner
 
 __all__ = [
     "AsyncHedra",
@@ -46,6 +51,8 @@ __all__ = [
     "SandboxStreamError",
     "SandboxUnreachableError",
     "SessionCredentials",
+    "SyncPortForward",
+    "SyncSandbox",
 ]
 
 
@@ -104,11 +111,15 @@ class Hedra(BaseHedra):
         follow_redirects: typing.Optional[bool] = True,
         httpx_client: typing.Optional[httpx.Client] = None,
         logging: typing.Optional[typing.Union[LogConfig, Logger]] = None,
+        sandbox_broker_insecure: bool = False,
+        sandbox_broker_root_certificates: typing.Optional[bytes] = None,
+        sandbox_async_client: typing.Optional["AsyncHedra"] = None,
     ):
+        resolved_api_key = _resolve_api_key(api_key)
         super().__init__(
             base_url=base_url,
             environment=environment,
-            api_key=_resolve_api_key(api_key),
+            api_key=resolved_api_key,
             headers=headers,
             timeout=timeout,
             max_retries=max_retries,
@@ -118,6 +129,117 @@ class Hedra(BaseHedra):
             httpx_client=httpx_client,
             logging=logging,
         )
+        self._sandbox_broker_insecure = sandbox_broker_insecure
+        self._sandbox_broker_root_certificates = sandbox_broker_root_certificates
+        self._sandbox_external_async_client = sandbox_async_client
+        self._sandbox_sync_lock = threading.Lock()
+        self._sandbox_sync_runner: typing.Optional[_SyncLoopRunner] = None
+        self._sandbox_async_client: typing.Optional["AsyncHedra"] = None
+        self._sandbox_owns_async_client: bool = False
+        self._sandbox_follow_redirects = follow_redirects
+
+    def _get_sandbox_sync_bridge(self) -> typing.Tuple[_SyncLoopRunner, "AsyncHedra"]:
+        with self._sandbox_sync_lock:
+            if self._sandbox_sync_runner is not None and self._sandbox_async_client is not None:
+                return self._sandbox_sync_runner, self._sandbox_async_client
+
+            owns_async = self._sandbox_external_async_client is None
+            if self._sandbox_external_async_client is not None:
+                async_client = self._sandbox_external_async_client
+            else:
+                wrapper = self._client_wrapper
+                async_client = AsyncHedra(
+                    base_url=wrapper.get_base_url(),
+                    api_key=wrapper._get_api_key(),
+                    headers=wrapper.get_custom_headers(),
+                    timeout=wrapper.get_timeout(),
+                    max_retries=wrapper.get_max_retries(),
+                    follow_redirects=self._sandbox_follow_redirects,
+                    logging=wrapper._logging,
+                    sandbox_broker_insecure=self._sandbox_broker_insecure,
+                    sandbox_broker_root_certificates=self._sandbox_broker_root_certificates,
+                )
+
+            async def _cleanup() -> None:
+                await async_client.aclose_sandbox_streams()
+                if owns_async:
+                    with contextlib.suppress(Exception):
+                        await async_client._client_wrapper.httpx_client.httpx_client.aclose()
+
+            runner = _SyncLoopRunner(on_close=_cleanup)
+            self._sandbox_sync_runner = runner
+            self._sandbox_async_client = async_client
+            self._sandbox_owns_async_client = owns_async
+            return runner, async_client
+
+    def create_sandbox(
+        self,
+        *,
+        image: typing.Union[str, Image],
+        name: typing.Optional[str] = None,
+        gpu: typing.Optional[typing.Union[str, typing.Sequence[str]]] = None,
+        cpu: typing.Optional[int] = None,
+        memory_gb: typing.Optional[int] = None,
+        scratch_gb: typing.Optional[int] = None,
+        shm_gb: typing.Optional[int] = None,
+        command: typing.Optional[typing.Sequence[str]] = None,
+        idle: typing.Optional[bool] = None,
+        env: typing.Optional[typing.Mapping[str, typing.Union[str, typing.Mapping[str, str]]]] = None,
+        timeout: typing.Optional[int] = None,
+        idle_timeout: typing.Optional[int] = None,
+        egress: typing.Optional[typing.Mapping[str, typing.Any]] = None,
+        block_network: bool = False,
+        cidr_allowlist: typing.Optional[typing.Sequence[str]] = None,
+        host_allowlist: typing.Optional[typing.Sequence[str]] = None,
+        spot: bool = False,
+        ports: typing.Optional[typing.Sequence[typing.Mapping[str, typing.Any]]] = None,
+        replicas: int = 1,
+        replica: int = 0,
+        wait: bool = True,
+        ready_timeout: float = 600.0,
+        poll_interval: float = 1.0,
+        force_build: bool = False,
+        idempotency_key: typing.Optional[str] = None,
+    ) -> SyncSandbox:
+        """Create a sandbox synchronously (delegating to ``SyncSandbox.create(self, ...)``)."""
+        return SyncSandbox.create(
+            self,
+            image=image,
+            name=name,
+            gpu=gpu,
+            cpu=cpu,
+            memory_gb=memory_gb,
+            scratch_gb=scratch_gb,
+            shm_gb=shm_gb,
+            command=command,
+            idle=idle,
+            env=env,
+            timeout=timeout,
+            idle_timeout=idle_timeout,
+            egress=egress,
+            block_network=block_network,
+            cidr_allowlist=cidr_allowlist,
+            host_allowlist=host_allowlist,
+            spot=spot,
+            ports=ports,
+            replicas=replicas,
+            replica=replica,
+            wait=wait,
+            ready_timeout=ready_timeout,
+            poll_interval=poll_interval,
+            force_build=force_build,
+            idempotency_key=idempotency_key,
+        )
+
+    def close_sandbox_streams(self) -> None:
+        """Close all sandbox gRPC channels and stop the background sync event loop."""
+        with self._sandbox_sync_lock:
+            runner = self._sandbox_sync_runner
+            self._sandbox_sync_runner = None
+            self._sandbox_async_client = None
+            self._sandbox_owns_async_client = False
+        if runner is not None:
+            runner.close()
 
 
 class AsyncHedra(AsyncBaseHedra):

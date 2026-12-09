@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import socket
 import tarfile
+import threading
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -18,7 +20,15 @@ import pytest
 
 import hedra
 import hedra.client
-from hedra import AsyncHedra, AsyncSandbox, Image, SandboxBuildError
+from hedra import (
+    AsyncHedra,
+    AsyncSandbox,
+    Hedra,
+    Image,
+    SandboxBuildError,
+    SyncPortForward,
+    SyncSandbox,
+)
 from hedra.client import (
     AsyncSandbox as ClientAsyncSandbox,
 )
@@ -27,6 +37,12 @@ from hedra.client import (
 )
 from hedra.client import (
     SandboxBuildError as ClientSandboxBuildError,
+)
+from hedra.client import (
+    SyncPortForward as ClientSyncPortForward,
+)
+from hedra.client import (
+    SyncSandbox as ClientSyncSandbox,
 )
 from hedra.sandbox_stream import (
     AsyncSandbox as StreamAsyncSandbox,
@@ -41,6 +57,12 @@ from hedra.sandbox_stream import (
 )
 from hedra.sandbox_stream import (
     SandboxBuildError as StreamSandboxBuildError,
+)
+from hedra.sandbox_stream import (
+    SyncPortForward as StreamSyncPortForward,
+)
+from hedra.sandbox_stream import (
+    SyncSandbox as StreamSyncSandbox,
 )
 from hedra.sandbox_stream._proto import session_pb2, session_pb2_grpc
 from hedra.sandbox_stream.image import _pack_build_context
@@ -199,6 +221,8 @@ async def grpc_broker() -> AsyncIterator[tuple[str, _FacadeSessionServicer]]:
 def test_public_exports_consistent() -> None:
     assert Image is ClientImage is StreamImage
     assert AsyncSandbox is ClientAsyncSandbox is StreamAsyncSandbox is Sandbox
+    assert SyncSandbox is ClientSyncSandbox is StreamSyncSandbox
+    assert SyncPortForward is ClientSyncPortForward is StreamSyncPortForward
     assert SandboxBuildError is ClientSandboxBuildError is StreamSandboxBuildError
     assert issubclass(SandboxBuildError, SandboxStreamError)
     # Top-level hedra and hedra.client do NOT export `Sandbox` so Fern can generate
@@ -834,3 +858,343 @@ async def test_generated_sandboxes_client_hooks_used_when_present() -> None:
     async with Sandbox.create(client, image=Image.debian_slim().run_commands("echo ok"), gpu="h100:1") as sb:
         assert sb.id == "sandbox_gen"
     assert calls == ["create_build", "create", "stop:sandbox_gen"]
+
+
+# ------------------------------------------------------------------ Image.add_local_file / add_local_dir tests
+
+
+async def test_image_add_local_file_and_dir_dockerfile_context_and_build(tmp_path: Path) -> None:
+    # Prepare context_dir + separate local file (with spaces) + local dir (with .git & ignored files)
+    ctx_dir = tmp_path / "ctx"
+    ctx_dir.mkdir()
+    (ctx_dir / "base.txt").write_text("from-context\n")
+    df_path = ctx_dir / "Dockerfile"
+    df_path.write_text("FROM python:3.12-slim\nCOPY base.txt /base.txt\n")
+
+    spaced_file = tmp_path / "my config.json"
+    spaced_file.write_text('{"ok": true}\n')
+
+    src_dir = tmp_path / "src"
+    (src_dir / "pkg").mkdir(parents=True)
+    (src_dir / ".git").mkdir()
+    (src_dir / ".git" / "config").write_text("secret-git\n")
+    (src_dir / "pkg" / "run.py").write_text("print('hi')\n")
+    (src_dir / "pkg" / "skip.pyc").write_bytes(b"\x00\x01")
+    (src_dir / "pkg" / "keep.pyc").write_bytes(b"\x02\x03")
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+
+    # Bare registry image gains needs_build=True once add_local_file is chained
+    reg = Image.from_registry("alpine:3.20")
+    assert reg.needs_build is False
+    reg_with_file = reg.add_local_file(spaced_file, "/etc/my config.json")
+    assert reg.needs_build is False
+    assert reg_with_file.needs_build is True
+
+    # Combine from_dockerfile(context_dir=...) + add_local_file + add_local_dir + empty dir
+    img = (
+        Image.from_dockerfile(df_path, context_dir=ctx_dir)
+        .add_local_file(spaced_file, "/app/my config.json")
+        .add_local_dir(src_dir, "/app/src", ignore=["*.pyc", "!pkg/keep.pyc"])
+        .add_local_dir(empty_dir, "/app/empty")
+    )
+    rendered = img.to_dockerfile()
+    assert 'COPY [".hedra_ctx/f0/my config.json", "/app/my config.json"]' in rendered
+    assert 'COPY [".hedra_ctx/d1/", "/app/src"]' in rendered
+    assert 'COPY [".hedra_ctx/d2/", "/app/empty"]' in rendered
+
+    # Deterministic packing across repeated calls
+    staged = img._collect_staged_sources()
+    tar1, sha1 = _pack_build_context(img.context_dir, staged)
+    tar2, sha2 = _pack_build_context(img.context_dir, staged)
+    assert tar1 == tar2
+    assert sha1 == sha2
+
+    with tarfile.open(fileobj=io.BytesIO(tar1), mode="r:gz") as tf:
+        members = {m.name: m for m in tf.getmembers()}
+        for m in members.values():
+            assert m.uid == 0 and m.gid == 0 and m.mtime == 0
+
+    assert "base.txt" in members
+    assert ".hedra_ctx/f0/my config.json" in members
+    assert ".hedra_ctx/d1" in members and members[".hedra_ctx/d1"].isdir()
+    assert ".hedra_ctx/d1/pkg/run.py" in members
+    assert ".hedra_ctx/d1/pkg/keep.pyc" in members
+    assert ".hedra_ctx/d1/pkg/skip.pyc" not in members
+    assert all(".git" not in name for name in members)
+    assert ".hedra_ctx/d2" in members and members[".hedra_ctx/d2"].isdir()
+
+    # End-to-end build uploads the combined tarball via presigned PUT and passes context_uri
+    async with _LocalPutServer() as put_server:
+        build_payloads: list[dict[str, Any]] = []
+
+        def http_handler(request: httpx.Request) -> httpx.Response:
+            body: dict[str, Any] = json.loads(request.content.decode()) if request.content else {}
+            if request.method == "POST" and request.url.path == "/v3/sandboxes/builds/contexts":
+                assert body["sha256"] == sha1
+                assert body["size_bytes"] == len(tar1)
+                return httpx.Response(
+                    200,
+                    json={
+                        "context_uri": "s3://builds/ctx/combined",
+                        "upload_url": put_server.url,
+                        "upload_headers": {"Content-Type": "application/gzip"},
+                        "reused": False,
+                    },
+                )
+            if request.method == "POST" and request.url.path == "/v3/sandboxes/builds":
+                build_payloads.append(body)
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "build_staged",
+                        "status": "succeeded",
+                        "image": "reg/ws/staged@sha256:abcd",
+                    },
+                )
+            raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+        client = AsyncHedra(
+            api_key="test-key",
+            httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(http_handler)),
+        )
+        built_ref = await img.build(client)
+
+    assert built_ref == "reg/ws/staged@sha256:abcd"
+    assert put_server.put_count == 1
+    assert put_server.received_body == tar1
+    assert build_payloads[0]["context_uri"] == "s3://builds/ctx/combined"
+    assert build_payloads[0]["dockerfile"] == rendered
+
+
+async def test_image_add_local_errors_and_staging_collision(tmp_path: Path) -> None:
+    client = AsyncHedra(
+        api_key="test-key",
+        httpx_client=httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _req: pytest.fail("should fail before HTTP"))
+        ),
+    )
+
+    # Missing file
+    missing_file = Image.debian_slim().add_local_file(tmp_path / "nope.txt", "/nope.txt")
+    with pytest.raises(FileNotFoundError, match="add_local_file"):
+        await missing_file.build(client)
+
+    # Directory passed to add_local_file
+    a_dir = tmp_path / "adir"
+    a_dir.mkdir()
+    wrong_kind = Image.debian_slim().add_local_file(a_dir, "/adir")
+    with pytest.raises(ValueError, match="not a regular file"):
+        await wrong_kind.build(client)
+
+    # Missing dir
+    missing_dir = Image.debian_slim().add_local_dir(tmp_path / "nodir", "/nodir")
+    with pytest.raises(FileNotFoundError, match="add_local_dir"):
+        await missing_dir.build(client)
+
+    # .hedra_ctx collision in context_dir
+    ctx_dir = tmp_path / "colliding_ctx"
+    (ctx_dir / ".hedra_ctx").mkdir(parents=True)
+    (ctx_dir / ".hedra_ctx" / "existing.txt").write_text("clash")
+    extra = tmp_path / "extra.txt"
+    extra.write_text("ok")
+    colliding = Image.from_dockerfile_text("FROM alpine\n", context_dir=ctx_dir).add_local_file(
+        extra, "/extra.txt"
+    )
+    with pytest.raises(ValueError, match=r"\.hedra_ctx"):
+        await colliding.build(client)
+
+
+# ------------------------------------------------------------------ SyncSandbox & Hedra.create_sandbox tests
+
+
+def test_sync_sandbox_and_hedra_create_sandbox_end_to_end(tmp_path: Path) -> None:
+    # Start a real grpc.aio SessionService server on a dedicated background thread
+    server_loop = asyncio.new_event_loop()
+    servicer = _FacadeSessionServicer()
+    ready = threading.Event()
+    stop_evt_holder: list[asyncio.Event] = []
+    broker_url_holder: list[str] = []
+
+    def _run_server() -> None:
+        asyncio.set_event_loop(server_loop)
+
+        async def _serve() -> None:
+            srv = grpc.aio.server()
+            session_pb2_grpc.add_SessionServiceServicer_to_server(servicer, srv)
+            port = srv.add_insecure_port("127.0.0.1:0")
+            await srv.start()
+            broker_url_holder.append(f"127.0.0.1:{port}")
+            stop_evt = asyncio.Event()
+            stop_evt_holder.append(stop_evt)
+            ready.set()
+            await stop_evt.wait()
+            await srv.stop(grace=0.5)
+
+        server_loop.run_until_complete(_serve())
+        server_loop.close()
+
+    srv_thread = threading.Thread(target=_run_server, daemon=True)
+    srv_thread.start()
+    assert ready.wait(timeout=5.0)
+    broker_url = broker_url_holder[0]
+
+    expires = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+    create_payloads: list[dict[str, Any]] = []
+    stopped: list[str] = []
+
+    def http_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        body: dict[str, Any] = json.loads(request.content.decode()) if request.content else {}
+        if request.method == "POST" and path == "/v3/sandboxes/builds/contexts":
+            return httpx.Response(
+                200,
+                json={
+                    "context_uri": "s3://builds/ctx/sync",
+                    "upload_url": None,
+                    "upload_headers": {},
+                    "reused": True,
+                },
+            )
+        if request.method == "POST" and path == "/v3/sandboxes/builds":
+            return httpx.Response(
+                200,
+                json={"id": "build_sync", "status": "succeeded", "image": "reg/ws/sync@sha256:9999"},
+            )
+        if request.method == "POST" and path == "/v3/sandboxes":
+            create_payloads.append(body)
+            return httpx.Response(
+                201,
+                json={
+                    "id": "sandbox_sync",
+                    "name": "sync-box",
+                    "status": "active",
+                    "gpu": body.get("gpu"),
+                    "url": "https://sync-box.hedra.internal",
+                    "internet_url": None,
+                },
+            )
+        if request.method == "GET" and path == "/v3/sandboxes/sandbox_sync":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "sandbox_sync",
+                    "name": "sync-box",
+                    "status": "active",
+                    "gpu": "h100:1",
+                },
+            )
+        if request.method == "GET" and path == "/v3/sandboxes":
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "sandbox_sync", "name": "sync-box", "status": "active"}], "next_cursor": None},
+            )
+        if request.method == "PATCH" and path == "/v3/sandboxes/sandbox_sync":
+            return httpx.Response(
+                200,
+                json={"id": "sandbox_sync", "name": "sync-box", "status": "active", "ttl_ends_at": body["ttl_ends_at"]},
+            )
+        if request.method == "POST" and path == "/v3/sandboxes/sandbox_sync/session":
+            return httpx.Response(
+                200,
+                json={
+                    "token": "sync-jwt",
+                    "broker_url": f"http://{broker_url}",
+                    "expires_at": expires,
+                    "replica": 0,
+                },
+            )
+        if request.method == "POST" and path == "/v3/sandboxes/sandbox_sync/stop":
+            stopped.append("sandbox_sync")
+            return httpx.Response(
+                200,
+                json={"id": "sandbox_sync", "name": "sync-box", "status": "stopping"},
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    async_backend = AsyncHedra(
+        api_key="sync-test-key",
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(http_handler)),
+    )
+    client = Hedra(api_key="sync-test-key", sandbox_async_client=async_backend)
+
+    src_dir = tmp_path / "app_src"
+    src_dir.mkdir()
+    (src_dir / "main.py").write_text("print('sync')\n")
+
+    image = Image.debian_slim().pip_install("numpy").add_local_dir(src_dir, "/app")
+
+    try:
+        with client.create_sandbox(
+            image=image,
+            gpu=["h100:1", "a100:1"],
+            cpu=4,
+            memory_gb=8,
+        ) as sb:
+            assert isinstance(sb, SyncSandbox)
+            assert sb.id == "sandbox_sync"
+            assert sb.name == "sync-box"
+            assert sb.status == "active"
+            assert sb.gpu == "h100:1"
+            assert create_payloads[0]["gpu"] == "h100:1"
+            assert create_payloads[0]["gpu_fallbacks"] == ["a100:1"]
+            assert create_payloads[0]["resources"] == {"cpu": 4, "memory_gb": 8}
+
+            # exec: shell str, bytes stdin, sync iterable stdin, live callback
+            out_chunks: list[bytes] = []
+            r1 = sb.exec("printf 'sync-hello'", on_stdout=out_chunks.append)
+            assert r1.exit_code == 0
+            assert b"".join(out_chunks) == b"sync-hello"
+
+            r2 = sb.exec(["cat"], stdin=b"bytes-in")
+            assert r2.stdout == b"bytes-in"
+
+            r3 = sb.exec(["cat"], stdin=[b"iter-", b"in"])
+            assert r3.stdout == b"iter-in"
+
+            # cp_to / cp_from
+            in_file = tmp_path / "in.bin"
+            in_file.write_bytes(b"sync-copy-data")
+            remote_dir = tmp_path / "sync_remote"
+            remote_dir.mkdir()
+            sb.cp_to(in_file, str(remote_dir / "in.bin"))
+            assert (remote_dir / "in.bin").read_bytes() == b"sync-copy-data"
+
+            out_file = tmp_path / "out.bin"
+            sb.cp_from(str(remote_dir / "in.bin"), out_file)
+            assert out_file.read_bytes() == b"sync-copy-data"
+
+            # port_forward with standard sync socket
+            with sb.port_forward(8080) as pf:
+                assert isinstance(pf, SyncPortForward)
+                host, port = pf.address
+                assert pf.remote_port == 8080
+                with socket.create_connection((host, port), timeout=5.0) as sock:
+                    sock.sendall(b"sync-ping")
+                    sock.shutdown(socket.SHUT_WR)
+                    chunks: list[bytes] = []
+                    while True:
+                        data = sock.recv(4096)
+                        if not data:
+                            break
+                        chunks.append(data)
+                    assert b"".join(chunks) == b"pf:sync-ping"
+
+            # Listener closed after `with` exits
+            with pytest.raises(OSError):
+                socket.create_connection((host, port), timeout=1.0)
+
+            # from_id, list, refresh, set_ttl
+            sb.refresh()
+            sb.set_ttl(None)
+            assert SyncSandbox.from_id(client, "sandbox_sync").id == "sandbox_sync"
+            assert [s.id for s in SyncSandbox.list(client)] == ["sandbox_sync"]
+
+        assert stopped == ["sandbox_sync"]
+    finally:
+        client.close_sandbox_streams()
+        # Closing twice is idempotent
+        client.close_sandbox_streams()
+        server_loop.call_soon_threadsafe(stop_evt_holder[0].set)
+        srv_thread.join(timeout=5.0)
