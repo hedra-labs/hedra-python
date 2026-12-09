@@ -14,6 +14,7 @@ import shutil
 import stat
 import tarfile
 import threading
+import zlib
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -42,6 +43,11 @@ _QUEUE_DEPTH = 16
 _UPLOAD_SCRIPT = (
     'if [ -d "$1" ]; then cd -- "$1" && echo dir; else cd -- "$2" && echo new; fi && exec tar -xf -'
 )
+_UPLOAD_SCRIPT_GZ = (
+    'if [ -d "$1" ]; then cd -- "$1" && mode=dir; else cd -- "$2" && mode=new; fi && '
+    'if command -v gzip >/dev/null 2>&1; then echo "${mode}:gz" && exec tar -xzf -; '
+    'else echo "${mode}:raw" && exec tar -xf -; fi'
+)
 _TOTALS_ANNOUNCED = "[hedra-cp] totals"
 _LOSS_MARKER = "dropped: the broker stopped reading this sandbox's stream"
 _TOTALS_RE = re.compile(rb"Total bytes written: (\d+)")
@@ -53,6 +59,20 @@ _DOWNLOAD_SCRIPT = (
     f'*GNU*) echo "{_TOTALS_ANNOUNCED}" >&2; '
     'exec tar -cf - -b 64 --totals $h -C "$1" -- "$2" ;;\n'
     '*) exec tar -cf - $h -C "$1" -- "$2" ;;\n'
+    "esac"
+)
+_DOWNLOAD_SCRIPT_GZ = (
+    "export LC_ALL=C\n"
+    "h=\n"
+    'if [ -L "$1/$2" ]; then if [ -d "$1/$2" ]; then set -- "$1" "$2/."; else h=-h; fi; fi\n'
+    "gz=0\n"
+    "if command -v gzip >/dev/null 2>&1; then gz=1; fi\n"
+    'case "$(tar --version 2>/dev/null)" in\n'
+    f'*GNU*) echo "{_TOTALS_ANNOUNCED}" >&2; '
+    'if [ "$gz" = 1 ]; then exec tar -cf - -b 64 --totals -I "gzip -1" $h -C "$1" -- "$2"; '
+    'else exec tar -cf - -b 64 --totals $h -C "$1" -- "$2"; fi ;;\n'
+    '*) if [ "$gz" = 1 ]; then exec tar -czf - $h -C "$1" -- "$2"; '
+    'else exec tar -cf - $h -C "$1" -- "$2"; fi ;;\n'
     "esac"
 )
 _ERR_NO_TAR = "the image has no `tar`; `cp` needs GNU tar and `sh` in the image"
@@ -594,8 +614,106 @@ def _tar_filter(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
     return info
 
 
-def _write_tar(fileobj: Any, src: str, arcname: str) -> None:
-    with tarfile.open(fileobj=fileobj, mode="w|", dereference=False) as archive:
+class _GzipStreamWriter(io.RawIOBase):
+    """Streaming gzip compressor (``level=1``, ``wbits=31``) over a writable stream."""
+
+    def __init__(self, inner: Any, *, level: int = 1) -> None:
+        self._inner = inner
+        self._comp = zlib.compressobj(level=level, method=zlib.DEFLATED, wbits=31)
+        self._finished = False
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, b: Any) -> int:
+        view = memoryview(b).cast("B")
+        if not view:
+            return 0
+        compressed = self._comp.compress(view)
+        if compressed:
+            self._inner.write(compressed)
+        return len(view)
+
+    def finish(self) -> None:
+        if not self._finished:
+            self._finished = True
+            tail = self._comp.flush(zlib.Z_FINISH)
+            if tail:
+                self._inner.write(tail)
+
+
+class _AutoGunzipDecoder:
+    """Streaming auto-detector that transparently gunzips ``\\x1f\\x8b`` streams and tracks raw tar bytes."""
+
+    def __init__(self) -> None:
+        self._header = bytearray()
+        self._mode: str = "pending"
+        self._decomp: Any = None
+        self.wire_bytes: int = 0
+        self.tar_bytes: int = 0
+
+    def _decompress_gzip(self, data: bytes) -> bytes:
+        assert self._decomp is not None
+        out = bytearray()
+        buf = data
+        while buf:
+            part = self._decomp.decompress(buf)
+            if part:
+                out.extend(part)
+            if self._decomp.eof:
+                buf = self._decomp.unused_data
+                if buf:
+                    # Support concatenated multi-member gzip streams.
+                    self._decomp = zlib.decompressobj(wbits=31)
+            else:
+                break
+        return bytes(out)
+
+    def feed(self, chunk: bytes) -> bytes:
+        if not chunk:
+            return b""
+        self.wire_bytes += len(chunk)
+        if self._mode == "pending":
+            self._header.extend(chunk)
+            if len(self._header) < 2:
+                return b""
+            data = bytes(self._header)
+            self._header.clear()
+            if data[:2] == b"\x1f\x8b":
+                self._mode = "gzip"
+                self._decomp = zlib.decompressobj(wbits=31)
+                out = self._decompress_gzip(data)
+                self.tar_bytes += len(out)
+                return out
+            self._mode = "raw"
+            self.tar_bytes += len(data)
+            return data
+        if self._mode == "raw":
+            self.tar_bytes += len(chunk)
+            return chunk
+        out = self._decompress_gzip(chunk)
+        self.tar_bytes += len(out)
+        return out
+
+    def finish(self) -> bytes:
+        if self._mode == "pending":
+            data = bytes(self._header)
+            self._header.clear()
+            self._mode = "raw"
+            self.tar_bytes += len(data)
+            return data
+        if self._mode == "gzip" and self._decomp is not None:
+            tail = bytes(self._decomp.flush())
+            self.tar_bytes += len(tail)
+            if not self._decomp.eof:
+                raise zlib.error("truncated gzip stream")
+            return tail
+        return b""
+
+
+def _write_tar(fileobj: Any, src: str, arcname: str, *, compress: bool = False) -> None:
+    sink: Any = _GzipStreamWriter(fileobj, level=1) if compress else fileobj
+    with tarfile.open(fileobj=sink, mode="w|", dereference=False) as archive:
         if arcname == ".":
             for entry in sorted(os.listdir(src)):
                 archive.add(
@@ -606,6 +724,8 @@ def _write_tar(fileobj: Any, src: str, arcname: str) -> None:
                 )
         else:
             archive.add(src, arcname=arcname, recursive=True, filter=_tar_filter)
+    if isinstance(sink, _GzipStreamWriter):
+        sink.finish()
     fileobj.flush()
 
 
@@ -1052,6 +1172,8 @@ class AsyncSandboxStream:
         self,
         local_path: str | os.PathLike[str],
         remote_path: str,
+        *,
+        compress: bool = True,
     ) -> None:
         """Stream a local file or directory into ``remote_path`` inside the sandbox."""
         local_str = os.fspath(local_path)
@@ -1124,7 +1246,12 @@ class AsyncSandboxStream:
                 raise _CopyAborted()
             if not probed:
                 return
-            mode = probe_buf.decode("utf-8", "replace").strip()
+            raw_mode = probe_buf.decode("utf-8", "replace").strip()
+            if ":" in raw_mode:
+                mode, enc = raw_mode.split(":", 1)
+            else:
+                mode, enc = raw_mode, "raw"
+            use_gzip = compress and enc == "gz"
             if mode == "new":
                 if remote_path.endswith("/"):
                     probe_err = SandboxStreamError(
@@ -1136,10 +1263,10 @@ class AsyncSandboxStream:
             else:
                 arcname = top_name
 
-            def run_writer(target_arcname: str = arcname) -> None:
+            def run_writer(target_arcname: str = arcname, gzip_enabled: bool = use_gzip) -> None:
                 qw = _AsyncQueueWriter(send_q, loop, stop)
                 try:
-                    _write_tar(qw, src, target_arcname)
+                    _write_tar(qw, src, target_arcname, compress=gzip_enabled)
                     qw._put(None)
                 except BrokenPipeError:
                     pass
@@ -1166,9 +1293,10 @@ class AsyncSandboxStream:
         aborted = False
         result: ExecResult | None = None
         exec_err: SandboxStreamError | None = None
+        upload_script = _UPLOAD_SCRIPT_GZ if compress else _UPLOAD_SCRIPT
         try:
             result = await self.exec(
-                ["sh", "-c", _UPLOAD_SCRIPT, "cp", remote_path, parent_remote],
+                ["sh", "-c", upload_script, "cp", remote_path, parent_remote],
                 stdin=stdin_chunks(),
                 on_stdout=on_stdout,
                 on_stderr=stderr.write,
@@ -1219,6 +1347,8 @@ class AsyncSandboxStream:
         self,
         remote_path: str,
         local_path: str | os.PathLike[str],
+        *,
+        compress: bool = True,
     ) -> None:
         """Stream a remote file or directory from ``remote_path`` to ``local_path``."""
         clean_remote = _validate_remote(remote_path)
@@ -1266,23 +1396,37 @@ class AsyncSandboxStream:
         extractor.start()
 
         stderr = _CopyStderr()
-        received = 0
+        decoder = _AutoGunzipDecoder()
+        decode_err: SandboxStreamError | None = None
 
-        async def on_stdout(chunk: bytes) -> None:
-            nonlocal received
-            if extract_failed.is_set():
-                raise _CopyAborted()
-            received += len(chunk)
+        async def _enqueue(data: bytes) -> None:
+            if not data:
+                return
             while True:
                 if extract_failed.is_set():
                     raise _CopyAborted()
                 try:
-                    recv_q.put_nowait(chunk)
+                    recv_q.put_nowait(data)
                     break
                 except queue.Full:
                     await asyncio.sleep(0.005)
             if extract_failed.is_set():
                 raise _CopyAborted()
+
+        async def on_stdout(chunk: bytes) -> None:
+            nonlocal decode_err
+            if extract_failed.is_set():
+                raise _CopyAborted()
+            try:
+                decoded = decoder.feed(chunk)
+            except zlib.error as exc:
+                decode_err = SandboxStreamError(
+                    "internal",
+                    f"cp_from {remote_path} incomplete: corrupt gzip stream: {exc}",
+                )
+                raise _CopyAborted() from exc
+            if decoded:
+                await _enqueue(decoded)
 
         def on_stderr(chunk: bytes) -> None:
             if extract_failed.is_set():
@@ -1292,18 +1436,32 @@ class AsyncSandboxStream:
         aborted = False
         result: ExecResult | None = None
         exec_err: SandboxStreamError | None = None
+        download_script = _DOWNLOAD_SCRIPT_GZ if compress else _DOWNLOAD_SCRIPT
         try:
             result = await self.exec(
-                ["sh", "-c", _DOWNLOAD_SCRIPT, "cp", parent, base],
+                ["sh", "-c", download_script, "cp", parent, base],
                 on_stdout=on_stdout,
                 on_stderr=on_stderr,
             )
+            if not aborted and (result is None or result.exit_code == 0):
+                try:
+                    tail = decoder.finish()
+                except zlib.error as exc:
+                    decode_err = SandboxStreamError(
+                        "internal",
+                        f"cp_from {remote_path} incomplete: {exc}",
+                    )
+                else:
+                    if tail and not extract_failed.is_set():
+                        await asyncio.to_thread(recv_q.put, tail)
         except _CopyAborted:
             aborted = True
         except SandboxStreamError as exc:
             exec_err = exc
         finally:
-            sentinel: _StreamEnded | None = _StreamEnded() if exec_err is not None else None
+            sentinel: _StreamEnded | None = (
+                _StreamEnded() if (exec_err is not None or decode_err is not None) else None
+            )
             await asyncio.to_thread(recv_q.put, sentinel)
             await asyncio.to_thread(extractor.join)
 
@@ -1319,10 +1477,12 @@ class AsyncSandboxStream:
 
         if aborted and extract_err:
             raise extract_err[0]
+        if aborted and decode_err is not None:
+            raise decode_err
         if exec_err is not None:
             if extract_err:
                 raise extract_err[0]
-            if received == 0 and not stderr.any and not last_member:
+            if decoder.wire_bytes == 0 and not stderr.any and not last_member:
                 raise exec_err
             raise _incomplete_error(exec_err, incomplete_msg(_err_reason(exec_err))) from exec_err
         if not aborted and result is not None and result.exit_code != 0:
@@ -1331,7 +1491,7 @@ class AsyncSandboxStream:
                 raise SandboxStreamError("internal", "the exec stream ended without an exit code")
             detail = stderr.text()
             suffix = f": {detail}" if detail else ""
-            if _no_tar(code, received > 0 or stderr.any):
+            if _no_tar(code, decoder.wire_bytes > 0 or stderr.any):
                 raise SandboxStreamError("invalid_argument", _ERR_NO_TAR)
             if not last_member and "no such file" in detail.lower():
                 raise SandboxStreamError(
@@ -1347,6 +1507,8 @@ class AsyncSandboxStream:
                 "internal",
                 f"cp_from {remote_path} incomplete: the platform dropped part of the stream",
             )
+        if decode_err is not None:
+            raise decode_err
         if extract_err:
             raise extract_err[0]
         if stderr.gnu:
@@ -1355,11 +1517,11 @@ class AsyncSandboxStream:
                     "internal",
                     f"cp_from {remote_path} incomplete: tar in the sandbox did not report bytes written",
                 )
-            if stderr.totals != received:
+            if stderr.totals != decoder.tar_bytes:
                 raise SandboxStreamError(
                     "internal",
                     f"cp_from {remote_path} incomplete: tar in the sandbox wrote {stderr.totals} bytes "
-                    f"and {received} arrived",
+                    f"and {decoder.tar_bytes} arrived",
                 )
 
     def spawn(

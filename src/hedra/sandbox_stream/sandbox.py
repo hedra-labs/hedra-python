@@ -4,9 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gzip
+import hashlib
+import io
+import json
 import os
+import posixpath
+import queue
+import stat
+import tarfile
+import threading
 import time
 import urllib.parse
+import zlib
 from collections.abc import AsyncIterable, Coroutine, Generator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
@@ -14,6 +24,7 @@ from datetime import datetime, timezone
 from types import TracebackType
 from typing import TYPE_CHECKING, Any
 
+import httpx
 from ._http import _api_request, _to_dict
 from .errors import (
     SandboxDisconnectedError,
@@ -24,11 +35,19 @@ from .filesystem import AsyncSandboxFilesystem, _AsyncFileOpenContext
 from .image import Image
 from .process import _AsyncProcessSpawnContext
 from .stream import (
+    _QUEUE_DEPTH,
     AsyncPortForward,
     AsyncSandboxStream,
     AsyncTTYSession,
     ExecResult,
     OutputCallback,
+    _AutoGunzipDecoder,
+    _extract_tar,
+    _local_target,
+    _process_umask,
+    _QueueReader,
+    _StreamEnded,
+    _validate_remote,
 )
 
 if TYPE_CHECKING:
@@ -967,17 +986,256 @@ class AsyncSandbox:
         self,
         local_path: str | os.PathLike[str],
         remote_path: str,
+        *,
+        compress: bool = True,
+        use_blob_transfer: bool = False,
+        blob_threshold_bytes: int = 4 << 20,
     ) -> None:
-        """Copy a local file or directory into ``remote_path`` in the sandbox."""
-        await self.stream.cp_to(local_path, remote_path)
+        """Copy a local file or directory into ``remote_path`` in the sandbox.
+
+        When ``compress=True`` (default), streams gzip-compressed tar over gRPC
+        whenever ``gzip`` is available in the sandbox. When
+        ``use_blob_transfer=True`` and the local transfer size is at least
+        ``blob_threshold_bytes``, uploads via ``POST /sandboxes/{id}/transfers``
+        and extracts from presigned storage inside the sandbox, transparently
+        falling back to gRPC streaming if transfers are unavailable or egress is
+        blocked.
+        """
+        if use_blob_transfer:
+            transferred = await self._try_blob_cp_to(
+                local_path,
+                remote_path,
+                blob_threshold_bytes=blob_threshold_bytes,
+            )
+            if transferred:
+                return
+        await self.stream.cp_to(local_path, remote_path, compress=compress)
 
     async def cp_from(
         self,
         remote_path: str,
         local_path: str | os.PathLike[str],
+        *,
+        compress: bool = True,
+        use_blob_transfer: bool = False,
+        blob_threshold_bytes: int = 4 << 20,
     ) -> None:
-        """Copy a remote file or directory from ``remote_path`` to ``local_path``."""
-        await self.stream.cp_from(remote_path, local_path)
+        """Copy a remote file or directory from ``remote_path`` to ``local_path``.
+
+        When ``compress=True`` (default), streams gzip-compressed tar over gRPC
+        whenever ``gzip`` is available in the sandbox. When
+        ``use_blob_transfer=True``, attempts presigned object-storage transfer
+        via ``POST /sandboxes/{id}/transfers`` and transparently falls back to
+        gRPC streaming if transfers are unavailable or egress is blocked.
+        """
+        _ = blob_threshold_bytes  # symmetric knob with cp_to
+        if use_blob_transfer:
+            transferred = await self._try_blob_cp_from(remote_path, local_path)
+            if transferred:
+                return
+        await self.stream.cp_from(remote_path, local_path, compress=compress)
+
+    async def _try_blob_cp_to(
+        self,
+        local_path: str | os.PathLike[str],
+        remote_path: str,
+        *,
+        blob_threshold_bytes: int,
+    ) -> bool:
+        local_str = os.fspath(local_path)
+        abs_local = os.path.abspath(local_str)
+        if os.path.dirname(abs_local) == abs_local:
+            raise ValueError("copy what is under the root, not the root itself")
+        src = os.path.realpath(abs_local)
+        st = os.stat(src)
+        if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+            raise ValueError(f"{local_str} is not a file or a directory")
+        clean_remote = _validate_remote(remote_path)
+        parent_remote = posixpath.dirname(clean_remote) or "/"
+
+        raw_size = await asyncio.to_thread(_local_path_size, src, blob_threshold_bytes)
+        if raw_size < blob_threshold_bytes:
+            return False
+
+        stripped_local = local_str.rstrip("/" + os.sep) or local_str
+        merge_contents = stripped_local == "." or stripped_local.endswith(("/.", f"{os.sep}."))
+        top_name = "." if merge_contents else os.path.basename(abs_local)
+        target_basename = posixpath.basename(clean_remote)
+
+        tar_bytes, sha256_hex = await asyncio.to_thread(_pack_deterministic_tar_gz, src, top_name)
+        try:
+            transfer = await _create_transfer_request(
+                self._client,
+                self.id,
+                {
+                    "direction": "upload",
+                    "sha256": sha256_hex,
+                    "size_bytes": len(tar_bytes),
+                    "replica": self._replica,
+                },
+            )
+        except SandboxStreamError as exc:
+            if _is_transfer_unavailable(exc):
+                return False
+            raise
+
+        reused = bool(transfer.get("reused", False))
+        upload_url = transfer.get("upload_url")
+        upload_headers = _extract_str_headers(transfer.get("upload_headers"))
+        download_url = transfer.get("download_url")
+        download_headers = _extract_str_headers(transfer.get("download_headers"))
+        if not download_url or not isinstance(download_url, str):
+            return False
+
+        if not reused:
+            if not upload_url or not isinstance(upload_url, str):
+                return False
+            try:
+                async with httpx.AsyncClient(timeout=300.0) as upload_client:
+                    resp = await upload_client.put(
+                        upload_url,
+                        content=tar_bytes,
+                        headers=upload_headers,
+                    )
+            except httpx.HTTPError:
+                return False
+            if resp.status_code >= 300:
+                return False
+
+        pull_env: dict[str, str] = {"_HEDRA_TRANSFER_URL": download_url}
+        if download_headers:
+            pull_env["_HEDRA_TRANSFER_HEADERS"] = json.dumps(download_headers)
+
+        try:
+            res = await self.stream.exec(
+                [
+                    "sh",
+                    "-c",
+                    _BLOB_PULL_SCRIPT,
+                    "cp",
+                    remote_path,
+                    parent_remote,
+                    top_name,
+                    target_basename,
+                ],
+                env=pull_env,
+            )
+        except SandboxStreamError:
+            return False
+        return res.exit_code == 0
+
+    async def _try_blob_cp_from(
+        self,
+        remote_path: str,
+        local_path: str | os.PathLike[str],
+    ) -> bool:
+        clean_remote = _validate_remote(remote_path)
+        if clean_remote == "/":
+            raise ValueError("cannot cp_from '/' directly")
+        stripped_remote = remote_path.rstrip("/") or "/"
+        if stripped_remote.endswith("/."):
+            parent, base = clean_remote, "."
+        else:
+            parent = posixpath.dirname(clean_remote) or "/"
+            base = posixpath.basename(clean_remote)
+
+        dest_dir, target_name = _local_target(os.fspath(local_path), base)
+        umask = _process_umask()
+
+        try:
+            transfer = await _create_transfer_request(
+                self._client,
+                self.id,
+                {
+                    "direction": "download",
+                    "replica": self._replica,
+                },
+            )
+        except SandboxStreamError as exc:
+            if _is_transfer_unavailable(exc):
+                return False
+            raise
+
+        upload_url = transfer.get("upload_url")
+        upload_headers = _extract_str_headers(transfer.get("upload_headers"))
+        download_url = transfer.get("download_url")
+        download_headers = _extract_str_headers(transfer.get("download_headers"))
+        if (
+            not upload_url
+            or not isinstance(upload_url, str)
+            or not download_url
+            or not isinstance(download_url, str)
+        ):
+            return False
+
+        push_env: dict[str, str] = {"_HEDRA_TRANSFER_URL": upload_url}
+        if upload_headers:
+            push_env["_HEDRA_TRANSFER_HEADERS"] = json.dumps(upload_headers)
+
+        try:
+            res = await self.stream.exec(
+                ["sh", "-c", _BLOB_PUSH_SCRIPT, "cp", parent, base],
+                env=push_env,
+            )
+        except SandboxStreamError:
+            return False
+        if res.exit_code != 0:
+            return False
+
+        recv_q: queue.Queue[bytes | _StreamEnded | None] = queue.Queue(maxsize=_QUEUE_DEPTH)
+        reader = _QueueReader(recv_q)
+        extract_err: list[BaseException] = []
+        extract_failed = threading.Event()
+
+        def run_extract() -> None:
+            try:
+                _extract_tar(
+                    reader,
+                    dest_dir,
+                    base,
+                    target_name,
+                    umask=umask,
+                )
+            except _StreamEnded:
+                pass
+            except BaseException as exc:
+                extract_err.append(exc)
+                extract_failed.set()
+            finally:
+                reader.drain()
+
+        extractor = threading.Thread(target=run_extract, daemon=True)
+        extractor.start()
+        decoder = _AutoGunzipDecoder()
+        download_failed = False
+        try:
+            async with (
+                httpx.AsyncClient(timeout=300.0) as dl_client,
+                dl_client.stream("GET", download_url, headers=download_headers) as resp,
+            ):
+                if resp.status_code >= 300:
+                    download_failed = True
+                else:
+                    async for chunk in resp.aiter_bytes(65536):
+                        if extract_failed.is_set():
+                            break
+                        decoded = decoder.feed(chunk)
+                        if decoded:
+                            await asyncio.to_thread(recv_q.put, decoded)
+                    if not extract_failed.is_set():
+                        tail = decoder.finish()
+                        if tail:
+                            await asyncio.to_thread(recv_q.put, tail)
+        except (httpx.HTTPError, zlib.error):
+            download_failed = True
+        finally:
+            sentinel: _StreamEnded | None = _StreamEnded() if download_failed else None
+            await asyncio.to_thread(recv_q.put, sentinel)
+            await asyncio.to_thread(extractor.join)
+
+        if extract_err:
+            raise extract_err[0]
+        return not download_failed
 
     def port_forward(
         self,
@@ -1304,6 +1562,152 @@ async def _delete_snapshot_request(client: Any, snapshot_id: str) -> None:
         return
     quoted = urllib.parse.quote(snapshot_id, safe="")
     await _api_request(client, "DELETE", f"sandboxes/snapshots/{quoted}")
+
+
+_BLOB_PULL_SCRIPT = (
+    'if [ -d "$1" ]; then target_dir="$1"; mode=dir\n'
+    'elif [ "${1%/}" != "$1" ]; then exit 2\n'
+    'else target_dir="$2"; mode=new; fi\n'
+    'cd -- "$target_dir" || exit $?\n'
+    'errf=$(mktemp "${TMPDIR:-/tmp}/.hedra-xfer-err.XXXXXX") || exit 1\n'
+    "tmp=\n"
+    'trap \'rm -f "$errf"; [ -n "$tmp" ] && rm -rf "$tmp"\' EXIT\n'
+    "fetch_blob() {\n"
+    '  if command -v python3 >/dev/null 2>&1; then\n'
+    "    python3 -c 'import json, os, shutil, sys, urllib.request\n"
+    'hdrs = json.loads(os.environ.get("_HEDRA_TRANSFER_HEADERS") or "{}")\n'
+    'req = urllib.request.Request(os.environ["_HEDRA_TRANSFER_URL"], headers=hdrs, method="GET")\n'
+    "with urllib.request.urlopen(req) as resp:\n"
+    "    shutil.copyfileobj(resp, sys.stdout.buffer, 65536)'\n"
+    '  elif command -v curl >/dev/null 2>&1 && [ -z "${_HEDRA_TRANSFER_HEADERS:-}" ]; then\n'
+    '    printf \'url = "%s"\\n\' "$_HEDRA_TRANSFER_URL" | curl -fsSL -K -\n'
+    "  else\n"
+    "    return 127\n"
+    "  fi\n"
+    "}\n"
+    'if [ "$mode" = "dir" ] || [ "$3" = "$4" ] || [ "$3" = "." ]; then\n'
+    '  (fetch_blob || echo $? > "$errf") | tar -xzf -\n'
+    "  tar_rc=$?\n"
+    '  if [ -s "$errf" ]; then exit "$(cat "$errf")"; fi\n'
+    '  exit "$tar_rc"\n'
+    "else\n"
+    '  tmp=$(mktemp -d "$target_dir/.hedra-cp.XXXXXX") || exit 1\n'
+    '  (fetch_blob || echo $? > "$errf") | tar -xzf - -C "$tmp"\n'
+    "  tar_rc=$?\n"
+    '  if [ -s "$errf" ]; then exit "$(cat "$errf")"; fi\n'
+    '  if [ "$tar_rc" -ne 0 ]; then exit "$tar_rc"; fi\n'
+    '  rm -rf -- "$1" && mv -- "$tmp/$3" "$1"\n'
+    "fi"
+)
+
+_BLOB_PUSH_SCRIPT = (
+    'tmp=$(mktemp "${TMPDIR:-/tmp}/.hedra-xfer.XXXXXX") || exit 1\n'
+    'trap \'rm -f "$tmp"\' EXIT\n'
+    "h=\n"
+    'if [ -L "$1/$2" ]; then if [ -d "$1/$2" ]; then set -- "$1" "$2/."; else h=-h; fi; fi\n'
+    'tar -czf "$tmp" $h -C "$1" -- "$2" || exit $?\n'
+    'export _HEDRA_TRANSFER_TMP="$tmp"\n'
+    "if command -v python3 >/dev/null 2>&1; then\n"
+    "  python3 -c 'import json, os, urllib.request\n"
+    'hdrs = json.loads(os.environ.get("_HEDRA_TRANSFER_HEADERS") or "{}")\n'
+    'path = os.environ["_HEDRA_TRANSFER_TMP"]\n'
+    'hdrs.setdefault("Content-Length", str(os.path.getsize(path)))\n'
+    'with open(path, "rb") as f:\n'
+    '    req = urllib.request.Request(os.environ["_HEDRA_TRANSFER_URL"], data=f, headers=hdrs, method="PUT")\n'
+    "    with urllib.request.urlopen(req) as resp:\n"
+    "        if resp.status >= 400:\n"
+    "            raise SystemExit(resp.status)'\n"
+    'elif command -v curl >/dev/null 2>&1 && [ -z "${_HEDRA_TRANSFER_HEADERS:-}" ]; then\n'
+    '  printf \'url = "%s"\\n\' "$_HEDRA_TRANSFER_URL" | curl -fsSL -X PUT -T "$tmp" -K -\n'
+    "else\n"
+    "  exit 127\n"
+    "fi"
+)
+
+
+def _local_path_size(src: str, stop_at: int) -> int:
+    st = os.stat(src)
+    if stat.S_ISREG(st.st_mode):
+        return st.st_size
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(src):
+        for fname in filenames:
+            try:
+                fst = os.lstat(os.path.join(dirpath, fname))
+            except OSError:
+                continue
+            if stat.S_ISREG(fst.st_mode):
+                total += fst.st_size
+                if stop_at > 0 and total >= stop_at:
+                    return total
+    return total
+
+
+def _deterministic_cp_tar_filter(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
+    if not (info.isfile() or info.isdir() or info.issym() or info.islnk()):
+        return None
+    info.uid = 0
+    info.gid = 0
+    info.uname = ""
+    info.gname = ""
+    info.mtime = 0
+    return info
+
+
+def _add_sorted_to_tar(archive: tarfile.TarFile, path: str, arcname: str) -> None:
+    st = os.lstat(path)
+    if stat.S_ISDIR(st.st_mode):
+        if arcname != ".":
+            archive.add(path, arcname=arcname, recursive=False, filter=_deterministic_cp_tar_filter)
+        for entry in sorted(os.listdir(path)):
+            child_path = os.path.join(path, entry)
+            child_arc = entry if arcname == "." else posixpath.join(arcname, entry)
+            _add_sorted_to_tar(archive, child_path, child_arc)
+    else:
+        archive.add(path, arcname=arcname, recursive=False, filter=_deterministic_cp_tar_filter)
+
+
+def _pack_deterministic_tar_gz(src: str, arcname: str) -> tuple[bytes, str]:
+    buf = io.BytesIO()
+    with (
+        gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=1, mtime=0) as gz,
+        tarfile.open(fileobj=gz, mode="w", dereference=False) as archive,
+    ):
+        _add_sorted_to_tar(archive, src, arcname)
+    raw = buf.getvalue()
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
+def _extract_str_headers(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, Mapping):
+        return {}
+    return {str(k): str(v) for k, v in raw.items()}
+
+
+def _is_transfer_unavailable(exc: SandboxStreamError) -> bool:
+    http_status = exc.details.get("http_status")
+    if http_status in (404, 405, 409, 501):
+        return True
+    return exc.code in ("not_found", "conflict", "unimplemented", "failed_precondition")
+
+
+async def _create_transfer_request(
+    client: Any,
+    sandbox_id: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    sandboxes = getattr(client, "sandboxes", None)
+    fn = getattr(sandboxes, "create_transfer", None)
+    if callable(fn):
+        return _to_dict(await fn(sandbox_id, **payload))
+    quoted = urllib.parse.quote(sandbox_id, safe="")
+    _, data = await _api_request(
+        client,
+        "POST",
+        f"sandboxes/{quoted}/transfers",
+        json=payload,
+    )
+    return _to_dict(data)
 
 
 async def _stop_sandbox_request(client: Any, sandbox_id: str) -> dict[str, Any]:

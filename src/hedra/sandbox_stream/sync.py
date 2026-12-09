@@ -819,17 +819,41 @@ class SyncSandbox:
         self,
         local_path: str | os.PathLike[str],
         remote_path: str,
+        *,
+        compress: bool = True,
+        use_blob_transfer: bool = False,
+        blob_threshold_bytes: int = 4 << 20,
     ) -> None:
         """Copy a local file or directory into ``remote_path`` in the sandbox."""
-        self._runner.run(self._inner.cp_to(local_path, remote_path))
+        self._runner.run(
+            self._inner.cp_to(
+                local_path,
+                remote_path,
+                compress=compress,
+                use_blob_transfer=use_blob_transfer,
+                blob_threshold_bytes=blob_threshold_bytes,
+            )
+        )
 
     def cp_from(
         self,
         remote_path: str,
         local_path: str | os.PathLike[str],
+        *,
+        compress: bool = True,
+        use_blob_transfer: bool = False,
+        blob_threshold_bytes: int = 4 << 20,
     ) -> None:
         """Copy a remote file or directory from ``remote_path`` to ``local_path``."""
-        self._runner.run(self._inner.cp_from(remote_path, local_path))
+        self._runner.run(
+            self._inner.cp_from(
+                remote_path,
+                local_path,
+                compress=compress,
+                use_blob_transfer=use_blob_transfer,
+                blob_threshold_bytes=blob_threshold_bytes,
+            )
+        )
 
     def port_forward(
         self,

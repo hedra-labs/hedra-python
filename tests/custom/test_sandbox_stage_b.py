@@ -141,6 +141,7 @@ class _StageBServicer(session_pb2_grpc.SessionServiceServicer):
         self.exec_cancelled = asyncio.Event()
         self.reject_first_fs_auth = False
         self._fs_calls = 0
+        self.seen_exec_calls: list[tuple[list[str], dict[str, str]]] = []
 
     def _resolve(self, remote_path: str) -> Path:
         rel = remote_path.lstrip("/")
@@ -293,6 +294,8 @@ class _StageBServicer(session_pb2_grpc.SessionServiceServicer):
     async def Exec(self, request_iterator: Any, context: Any) -> AsyncIterator[Any]:
         first = await request_iterator.__anext__()
         argv = list(first.start.argv)
+        req_env = dict(first.start.env)
+        self.seen_exec_calls.append((argv, req_env))
         if argv == ["sleep", "60"]:
             yield session_pb2.ExecServerFrame(
                 data=session_pb2.ExecData(stream=session_pb2.STREAM_STDOUT, chunk=b"running\n")
@@ -304,11 +307,14 @@ class _StageBServicer(session_pb2_grpc.SessionServiceServicer):
                 raise
             return
 
+        sub_env = dict(os.environ)
+        sub_env.update(req_env)
         proc = await asyncio.create_subprocess_exec(
             *argv,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=sub_env,
         )
         out_q: asyncio.Queue[Any] = asyncio.Queue()
 
@@ -940,3 +946,234 @@ def test_sync_sandbox_stage_b_end_to_end(tmp_path: Path) -> None:
         client.close_sandbox_streams()
         server_loop.call_soon_threadsafe(stop_evt_holder[0].set)
         srv_thread.join(timeout=5.0)
+
+
+# ------------------------------------------------------------------ 5. Hybrid presigned blob transfer
+
+
+async def test_hybrid_blob_transfer_cp_to_cp_from_and_fallbacks(
+    stage_b_broker: tuple[str, _StageBServicer, Path],
+    tmp_path: Path,
+) -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    broker_url, servicer, _ = stage_b_broker
+
+    blobs: dict[str, bytes] = {}
+    storage_requests: list[tuple[str, str, dict[str, str]]] = []
+
+    class _BlobStoreHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_PUT(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            hdrs = {k.lower(): v for k, v in self.headers.items()}
+            storage_requests.append(("PUT", self.path, hdrs))
+            blobs[self.path] = body
+            self.send_response(200)
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            hdrs = {k.lower(): v for k, v in self.headers.items()}
+            storage_requests.append(("GET", self.path, hdrs))
+            data = blobs.get(self.path)
+            if data is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    store_srv = ThreadingHTTPServer(("127.0.0.1", 0), _BlobStoreHandler)
+    store_port = store_srv.server_address[1]
+    store_base = f"http://127.0.0.1:{store_port}"
+    store_thread = threading.Thread(target=store_srv.serve_forever, daemon=True)
+    store_thread.start()
+
+    transfer_mode = "ok"  # "ok" | "404" | "409" | "no_network"
+    transfer_calls: list[dict[str, Any]] = []
+    seen_shas: set[str] = set()
+    dl_counter = 0
+
+    def handler(request: httpx.Request) -> httpx.Response | None:
+        nonlocal dl_counter
+        path = request.url.path
+        body: dict[str, Any] = json.loads(request.content.decode()) if request.content else {}
+        if request.method == "POST" and path == "/v3/sandboxes":
+            return httpx.Response(
+                201,
+                json={
+                    "id": "sandbox_blob",
+                    "name": "blob-sb",
+                    "status": "active",
+                    "instances": [{"replica": 0, "status": "running", "restarting": False}],
+                },
+            )
+        if request.method == "POST" and path == "/v3/sandboxes/sandbox_blob/transfers":
+            transfer_calls.append(body)
+            if transfer_mode == "404":
+                return httpx.Response(404, json={"error": {"code": "NOT_FOUND", "message": "gated off"}})
+            if transfer_mode == "409":
+                return httpx.Response(409, json={"error": {"code": "CONFLICT", "message": "disabled"}})
+            if transfer_mode == "no_network":
+                # Point at an unreachable localhost port so in-sandbox pull/push fails
+                bad_url = "http://127.0.0.1:1/unreachable"
+                if body["direction"] == "upload":
+                    key = f"/blobs/{body['sha256']}"
+                    return httpx.Response(
+                        200,
+                        json={
+                            "reused": False,
+                            "upload_url": f"{store_base}{key}",
+                            "upload_headers": {"X-Custom-Upload": "yes"},
+                            "download_url": bad_url,
+                        },
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "upload_url": bad_url,
+                        "download_url": bad_url,
+                    },
+                )
+
+            if body["direction"] == "upload":
+                sha = body["sha256"]
+                key = f"/blobs/{sha}"
+                reused = sha in seen_shas
+                seen_shas.add(sha)
+                return httpx.Response(
+                    200,
+                    json={
+                        "reused": reused,
+                        "upload_url": None if reused else f"{store_base}{key}",
+                        "upload_headers": {"X-Custom-Upload": "signed-tok"},
+                        "download_url": f"{store_base}{key}",
+                    },
+                )
+            dl_counter += 1
+            key = f"/downloads/{dl_counter}"
+            return httpx.Response(
+                200,
+                json={
+                    "upload_url": f"{store_base}{key}",
+                    "upload_headers": {"X-Custom-Push": "push-tok"},
+                    "download_url": f"{store_base}{key}",
+                    "download_headers": {"X-Custom-Download": "dl-tok"},
+                },
+            )
+        return None
+
+    client = _make_async_client(broker_url, extra_handler=handler)
+    try:
+        sb = await AsyncSandbox.create(client, image="python:3.12-slim", probe_exec=False)
+        remote_dir = tmp_path / "remote_blob"
+        remote_dir.mkdir()
+
+        # 1. Below blob_threshold_bytes -> skips /transfers completely, uses gRPC streaming
+        tiny = tmp_path / "tiny.txt"
+        tiny.write_bytes(b"small")
+        await sb.cp_to(tiny, str(remote_dir), use_blob_transfer=True, blob_threshold_bytes=1024)
+        assert (remote_dir / "tiny.txt").read_bytes() == b"small"
+        assert len(transfer_calls) == 0
+
+        # 2. First large upload -> PUTs to presigned storage (NO API key!) + extracts via env URL
+        big_payload = (b"hedra-blob-transfer-data\n" * 400)  # ~10 KiB
+        big = tmp_path / "big.bin"
+        big.write_bytes(big_payload)
+        await sb.cp_to(
+            big,
+            str(remote_dir / "renamed.bin"),
+            use_blob_transfer=True,
+            blob_threshold_bytes=1024,
+        )
+        assert (remote_dir / "renamed.bin").read_bytes() == big_payload
+        assert len(transfer_calls) == 1
+        assert transfer_calls[0]["direction"] == "upload"
+        assert transfer_calls[0]["replica"] == 0
+        assert transfer_calls[0]["size_bytes"] > 0
+
+        # Presigned PUT must carry upload_headers and NEVER carry Hedra API auth headers
+        puts = [r for r in storage_requests if r[0] == "PUT"]
+        assert len(puts) == 1
+        assert puts[0][2].get("x-custom-upload") == "signed-tok"
+        assert "authorization" not in puts[0][2]
+        assert "x-api-key" not in puts[0][2]
+
+        # Download URL must be passed in env, NEVER in argv
+        last_argv, last_env = servicer.seen_exec_calls[-1]
+        assert "_HEDRA_TRANSFER_URL" in last_env
+        assert all(store_base not in arg for arg in last_argv)
+
+        # 3. Second identical upload -> reused=True skips presigned PUT completely!
+        puts_before = len([r for r in storage_requests if r[0] == "PUT"])
+        await sb.cp_to(big, str(remote_dir), use_blob_transfer=True, blob_threshold_bytes=1024)
+        assert (remote_dir / "big.bin").read_bytes() == big_payload
+        assert len([r for r in storage_requests if r[0] == "PUT"]) == puts_before
+
+        # 4. cp_from via presigned blob fast path
+        dl_blob = tmp_path / "dl_blob.bin"
+        await sb.cp_from(
+            str(remote_dir / "big.bin"),
+            dl_blob,
+            use_blob_transfer=True,
+        )
+        assert dl_blob.read_bytes() == big_payload
+        assert transfer_calls[-1] == {"direction": "download", "replica": 0}
+        # Presigned GET from client must include download_headers and NEVER API keys
+        gets = [r for r in storage_requests if r[0] == "GET" and r[1].startswith("/downloads/")]
+        assert len(gets) == 1
+        assert gets[0][2].get("x-custom-download") == "dl-tok"
+        assert "authorization" not in gets[0][2]
+        assert "x-api-key" not in gets[0][2]
+        # Presigned upload URL must be in env, NOT in argv
+        push_argv, push_env = servicer.seen_exec_calls[-1]
+        assert "_HEDRA_TRANSFER_URL" in push_env
+        assert all(store_base not in arg for arg in push_argv)
+
+        # 5. Transparent fallback on 404 (feature gated off) for both cp_to and cp_from
+        transfer_mode = "404"
+        await sb.cp_to(
+            big,
+            str(remote_dir / "fallback_404.bin"),
+            use_blob_transfer=True,
+            blob_threshold_bytes=1024,
+        )
+        assert (remote_dir / "fallback_404.bin").read_bytes() == big_payload
+
+        dl_404 = tmp_path / "dl_404.bin"
+        await sb.cp_from(str(remote_dir / "fallback_404.bin"), dl_404, use_blob_transfer=True)
+        assert dl_404.read_bytes() == big_payload
+
+        # 6. Transparent fallback on 409 for cp_to
+        transfer_mode = "409"
+        await sb.cp_to(
+            big,
+            str(remote_dir / "fallback_409.bin"),
+            use_blob_transfer=True,
+            blob_threshold_bytes=1024,
+        )
+        assert (remote_dir / "fallback_409.bin").read_bytes() == big_payload
+
+        # 7. Transparent fallback on NO_NETWORK (egress blocked inside sandbox) for cp_to & cp_from
+        transfer_mode = "no_network"
+        await sb.cp_to(
+            big,
+            str(remote_dir / "fallback_nonet.bin"),
+            use_blob_transfer=True,
+            blob_threshold_bytes=1024,
+        )
+        assert (remote_dir / "fallback_nonet.bin").read_bytes() == big_payload
+
+        dl_nonet = tmp_path / "dl_nonet.bin"
+        await sb.cp_from(str(remote_dir / "fallback_nonet.bin"), dl_nonet, use_blob_transfer=True)
+        assert dl_nonet.read_bytes() == big_payload
+    finally:
+        await client.aclose_sandbox_streams()
+        store_srv.shutdown()
+        store_srv.server_close()
+        store_thread.join(timeout=5.0)

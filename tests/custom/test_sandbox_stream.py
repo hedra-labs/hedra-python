@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import os
+import shutil
 import tarfile
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime, timedelta, timezone
@@ -1019,4 +1020,183 @@ def test_private_descriptor_pool_does_not_pollute_default_pool() -> None:
         descriptor_pool.Default().FindFileByName("hedra/sandbox/v1/session.proto")
     with pytest.raises(KeyError):
         descriptor_pool.Default().FindFileByName("hedra_sandbox_stream/google/rpc/status.proto")
+
+
+async def test_cp_to_and_cp_from_gzip_compression_and_fallback(
+    grpc_broker: tuple[str, _FakeSessionServicer],
+    tmp_path: Path,
+) -> None:
+    broker_url, servicer = grpc_broker
+    manager, _ = _make_manager(broker_url)
+
+    captured_stdin: list[bytes] = []
+    captured_stdout: list[bytes] = []
+    override_path: list[str | None] = [None]
+
+    async def recording_exec(request_iterator: Any, context: Any) -> AsyncIterator[Any]:
+        first = await request_iterator.__anext__()
+        argv = list(first.start.argv)
+        env = dict(os.environ)
+        env.update(first.start.env)
+        if override_path[0] is not None:
+            env["PATH"] = override_path[0]
+
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        in_buf = bytearray()
+        out_buf = bytearray()
+        out_q: asyncio.Queue[Any] = asyncio.Queue()
+
+        async def pump_stdin() -> None:
+            assert proc.stdin is not None
+            try:
+                async for req in request_iterator:
+                    which = req.WhichOneof("frame")
+                    if which == "stdin":
+                        chunk = bytes(req.stdin)
+                        in_buf.extend(chunk)
+                        proc.stdin.write(chunk)
+                        await proc.stdin.drain()
+                    elif which == "stdin_eof":
+                        break
+            except Exception:
+                pass
+            finally:
+                proc.stdin.close()
+
+        async def pump_out(stream: asyncio.StreamReader, kind: int) -> None:
+            while True:
+                chunk = await stream.read(8192)
+                if not chunk:
+                    return
+                if kind == session_pb2.STREAM_STDOUT:
+                    out_buf.extend(chunk)
+                await out_q.put(
+                    session_pb2.ExecServerFrame(
+                        data=session_pb2.ExecData(stream=kind, chunk=chunk)
+                    )
+                )
+
+        stdin_task = asyncio.create_task(pump_stdin())
+        assert proc.stdout is not None and proc.stderr is not None
+        out_task = asyncio.create_task(pump_out(proc.stdout, session_pb2.STREAM_STDOUT))
+        err_task = asyncio.create_task(pump_out(proc.stderr, session_pb2.STREAM_STDERR))
+
+        async def waiter() -> None:
+            await asyncio.gather(out_task, err_task)
+            rc = await proc.wait()
+            await out_q.put(session_pb2.ExecServerFrame(exit_code=rc))
+            await out_q.put(None)
+
+        wait_task = asyncio.create_task(waiter())
+        try:
+            while True:
+                item = await out_q.get()
+                if item is None:
+                    break
+                yield item
+        finally:
+            stdin_task.cancel()
+            wait_task.cancel()
+            await asyncio.gather(stdin_task, wait_task, out_task, err_task, return_exceptions=True)
+            captured_stdin.append(bytes(in_buf))
+            captured_stdout.append(bytes(out_buf))
+
+    servicer.exec_handler = recording_exec
+
+    payload = (b"import hedra\nprint('modal-speed-transfer')\n" * 4000)  # ~168 KiB repetitive text
+    src = tmp_path / "src.py"
+    src.write_bytes(payload)
+    remote_dir = tmp_path / "remote"
+    remote_dir.mkdir()
+
+    try:
+        stream = AsyncSandboxStream(manager, "sandbox_gz")
+
+        # 1. cp_to with compress=True (default): wire stdin starts with gzip magic and compresses >10x
+        await stream.cp_to(src, str(remote_dir))
+        assert (remote_dir / "src.py").read_bytes() == payload
+        assert captured_stdin[-1][:2] == b"\x1f\x8b"
+        assert len(captured_stdin[-1]) < len(payload) // 10
+
+        # 2. cp_from with compress=True (default): wire stdout starts with gzip magic and compresses >10x
+        dl_gz = tmp_path / "dl_gz.py"
+        await stream.cp_from(str(remote_dir / "src.py"), dl_gz)
+        assert dl_gz.read_bytes() == payload
+        assert captured_stdout[-1][:2] == b"\x1f\x8b"
+        assert len(captured_stdout[-1]) < len(payload) // 10
+
+        # 3. compress=False sends raw uncompressed tar in both directions
+        await stream.cp_to(src, str(remote_dir / "raw.py"), compress=False)
+        assert (remote_dir / "raw.py").read_bytes() == payload
+        assert captured_stdin[-1][:2] != b"\x1f\x8b"
+        assert len(captured_stdin[-1]) >= len(payload)
+
+        dl_raw = tmp_path / "dl_raw.py"
+        await stream.cp_from(str(remote_dir / "raw.py"), dl_raw, compress=False)
+        assert dl_raw.read_bytes() == payload
+        assert captured_stdout[-1][:2] != b"\x1f\x8b"
+        assert len(captured_stdout[-1]) >= len(payload)
+
+        # 4. Graceful fallback when remote image has `sh` + `tar` but NO `gzip` in PATH
+        nogz_bin = tmp_path / "nogz_bin"
+        nogz_bin.mkdir()
+        for tool in ("sh", "tar"):
+            resolved = shutil.which(tool)
+            assert resolved is not None
+            os.symlink(resolved, nogz_bin / tool)
+        override_path[0] = str(nogz_bin)
+
+        await stream.cp_to(src, str(remote_dir / "nogz.py"), compress=True)
+        assert (remote_dir / "nogz.py").read_bytes() == payload
+        assert captured_stdin[-1][:2] != b"\x1f\x8b"
+
+        dl_nogz = tmp_path / "dl_nogz.py"
+        await stream.cp_from(str(remote_dir / "nogz.py"), dl_nogz, compress=True)
+        assert dl_nogz.read_bytes() == payload
+        assert captured_stdout[-1][:2] != b"\x1f\x8b"
+    finally:
+        await manager.aclose()
+
+
+async def test_cp_from_truncated_gzip_raises(
+    grpc_broker: tuple[str, _FakeSessionServicer],
+    tmp_path: Path,
+) -> None:
+    import zlib
+
+    broker_url, servicer = grpc_broker
+    manager, _ = _make_manager(broker_url)
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        data = b"hello world\n" * 500
+        ti = tarfile.TarInfo(name="a.txt")
+        ti.size = len(data)
+        tf.addfile(ti, io.BytesIO(data))
+    comp = zlib.compressobj(level=1, wbits=31)
+    gz_full = comp.compress(buf.getvalue()) + comp.flush(zlib.Z_FINISH)
+    gz_truncated = gz_full[:-12]  # strip gzip trailer + tail
+
+    async def truncated_gz_handler(request_iterator: Any, context: Any) -> AsyncIterator[Any]:
+        await request_iterator.__anext__()
+        yield session_pb2.ExecServerFrame(
+            data=session_pb2.ExecData(stream=session_pb2.STREAM_STDOUT, chunk=gz_truncated)
+        )
+        yield session_pb2.ExecServerFrame(exit_code=0)
+
+    servicer.exec_handler = truncated_gz_handler
+    try:
+        stream = AsyncSandboxStream(manager, "sandbox_trunc_gz")
+        with pytest.raises(SandboxStreamError) as exc_info:
+            await stream.cp_from("/remote/a.txt", tmp_path / "out.txt")
+        assert exc_info.value.code == "internal"
+        assert "truncated" in exc_info.value.message or "corrupt" in exc_info.value.message
+    finally:
+        await manager.aclose()
 
