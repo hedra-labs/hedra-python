@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import grpc  # type: ignore[import-untyped]
 import grpc.aio  # type: ignore[import-untyped]
 import httpx
 import pytest
@@ -64,7 +65,8 @@ from hedra.sandbox_stream import (
 from hedra.sandbox_stream import (
     SyncSandbox as StreamSyncSandbox,
 )
-from hedra.sandbox_stream._proto import session_pb2, session_pb2_grpc
+from hedra.sandbox_stream._proto import session_pb2, session_pb2_grpc, status_pb2
+from hedra.sandbox_stream.errors import _ERROR_DOMAIN
 from hedra.sandbox_stream.image import _pack_build_context
 
 # ------------------------------------------------------------------ local HTTP upload receiver
@@ -123,10 +125,31 @@ class _LocalPutServer:
 class _FacadeSessionServicer(session_pb2_grpc.SessionServiceServicer):
     def __init__(self) -> None:
         self.seen_argv: list[list[str]] = []
+        self.disconnect_first_n_execs: int = 0
+        self.exec_attempts: int = 0
 
     async def Exec(self, request_iterator: Any, context: Any) -> AsyncIterator[Any]:
         first = await request_iterator.__anext__()
         argv = list(first.start.argv)
+        self.exec_attempts += 1
+        if self.exec_attempts <= self.disconnect_first_n_execs:
+            info = status_pb2.ErrorInfo(reason="sandbox_disconnected", domain=_ERROR_DOMAIN)
+            detail = status_pb2.AnyMessage(
+                type_url="type.googleapis.com/google.rpc.ErrorInfo",
+                value=info.SerializeToString(),
+            )
+            st = status_pb2.Status(
+                code=grpc.StatusCode.UNAVAILABLE.value[0],
+                message="supervisor not yet attached",
+                details=[detail],
+            )
+
+            class _AbortStatus(grpc.Status):  # type: ignore[misc]
+                code = grpc.StatusCode.UNAVAILABLE
+                details = "supervisor not yet attached"
+                trailing_metadata = (("grpc-status-details-bin", st.SerializeToString()),)
+
+            await context.abort_with_status(_AbortStatus())
         self.seen_argv.append(argv)
 
         proc = await asyncio.create_subprocess_exec(
@@ -533,6 +556,7 @@ async def test_sandbox_create_payload_options_and_validation() -> None:
         spot=True,
         env={"A": "1", "SECRET": {"ref": "MY_SECRET"}},
         idempotency_key="idem-key-1",
+        wait=False,
     )
     assert sb1.id == "sandbox_1"
     assert sb1.name == "sbx-auto-1"
@@ -562,6 +586,7 @@ async def test_sandbox_create_payload_options_and_validation() -> None:
         cidr_allowlist=["203.0.113.0/24"],
         ports=[{"port": 8000, "auth": "token"}],
         replicas=2,
+        wait=False,
     )
     assert sb2.name == "worker-1"
     _, body2 = captured[1]
@@ -801,8 +826,11 @@ async def test_sandbox_create_wait_cancellation_stops_sandbox_and_failure_raises
         await task
     await asyncio.wait_for(stopped.wait(), timeout=2.0)
 
-    # Failed status raises SandboxStreamError
+    # Failed status raises SandboxStreamError and calls stop best-effort
+    bad_stopped = False
+
     def fail_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal bad_stopped
         if request.method == "POST" and request.url.path == "/v3/sandboxes":
             return httpx.Response(201, json={"id": "sandbox_bad", "name": "b", "status": "creating"})
         if request.method == "GET" and request.url.path == "/v3/sandboxes/sandbox_bad":
@@ -816,6 +844,9 @@ async def test_sandbox_create_wait_cancellation_stops_sandbox_and_failure_raises
                     "end_message": "image pull failed",
                 },
             )
+        if request.method == "POST" and request.url.path == "/v3/sandboxes/sandbox_bad/stop":
+            bad_stopped = True
+            return httpx.Response(200, json={"id": "sandbox_bad", "name": "b", "status": "failed"})
         raise AssertionError(f"Unexpected request: {request.method} {request.url}")
 
     client2 = AsyncHedra(
@@ -826,6 +857,7 @@ async def test_sandbox_create_wait_cancellation_stops_sandbox_and_failure_raises
         await Sandbox.create(client2, image="bad:image", poll_interval=0.01)
     assert exc_info.value.code == "instance_failed"
     assert "image pull failed" in exc_info.value.message
+    assert bad_stopped is True
 
 
 async def _await_create(client: AsyncHedra) -> AsyncSandbox:
@@ -841,7 +873,13 @@ async def test_generated_sandboxes_client_hooks_used_when_present() -> None:
 
     async def create(**kwargs: Any) -> Any:
         calls.append("create")
-        return SimpleNamespace(id="sandbox_gen", name="gen", status="active", gpu=kwargs.get("gpu"))
+        return SimpleNamespace(
+            id="sandbox_gen",
+            name="gen",
+            status="active",
+            gpu=kwargs.get("gpu"),
+            instances=[{"replica": 0, "status": "running", "restarting": False}],
+        )
 
     async def stop(sandbox_id: str) -> Any:
         calls.append(f"stop:{sandbox_id}")
@@ -855,7 +893,12 @@ async def test_generated_sandboxes_client_hooks_used_when_present() -> None:
     )
     client.sandboxes = SimpleNamespace(create_build=create_build, create=create, stop=stop)  # type: ignore[attr-defined]
 
-    async with Sandbox.create(client, image=Image.debian_slim().run_commands("echo ok"), gpu="h100:1") as sb:
+    async with Sandbox.create(
+        client,
+        image=Image.debian_slim().run_commands("echo ok"),
+        gpu="h100:1",
+        probe_exec=False,
+    ) as sb:
         assert sb.id == "sandbox_gen"
     assert calls == ["create_build", "create", "stop:sandbox_gen"]
 
@@ -1198,3 +1241,268 @@ def test_sync_sandbox_and_hedra_create_sandbox_end_to_end(tmp_path: Path) -> Non
         client.close_sandbox_streams()
         server_loop.call_soon_threadsafe(stop_evt_holder[0].set)
         srv_thread.join(timeout=5.0)
+
+
+# ------------------------------------------------------------------ Audit fix tests
+
+
+async def test_wait_until_active_waits_for_replica_running_and_probes_exec(
+    grpc_broker: tuple[str, _FacadeSessionServicer],
+) -> None:
+    broker_url, servicer = grpc_broker
+    servicer.disconnect_first_n_execs = 1
+    expires = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+
+    get_calls = 0
+
+    def http_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal get_calls
+        path = request.url.path
+        if request.method == "POST" and path == "/v3/sandboxes":
+            # Real diffusion behavior: POST returns status="active" with instances=None!
+            return httpx.Response(
+                201,
+                json={
+                    "id": "sandbox_race",
+                    "name": "race-box",
+                    "status": "active",
+                    "gpu": "h100:1",
+                    "instances": None,
+                },
+            )
+        if request.method == "GET" and path == "/v3/sandboxes/sandbox_race":
+            get_calls += 1
+            if get_calls == 1:
+                inst = {"replica": 0, "status": "starting", "restarting": False}
+            else:
+                inst = {"replica": 0, "status": "running", "restarting": False}
+            return httpx.Response(
+                200,
+                json={
+                    "id": "sandbox_race",
+                    "name": "race-box",
+                    "status": "active",
+                    "gpu": "h100:1",
+                    "instances": [inst],
+                },
+            )
+        if request.method == "POST" and path == "/v3/sandboxes/sandbox_race/session":
+            return httpx.Response(
+                200,
+                json={
+                    "token": "race-jwt",
+                    "broker_url": f"http://{broker_url}",
+                    "expires_at": expires,
+                    "replica": 0,
+                },
+            )
+        if request.method == "POST" and path == "/v3/sandboxes/sandbox_race/stop":
+            return httpx.Response(
+                200,
+                json={"id": "sandbox_race", "name": "race-box", "status": "stopping"},
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    client = AsyncHedra(
+        api_key="test-key",
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(http_handler)),
+    )
+    try:
+        async with AsyncSandbox.create(
+            client,
+            image="python:3.12-slim",
+            gpu="H100",
+            poll_interval=0.01,
+        ) as sb:
+            assert sb.id == "sandbox_race"
+            assert get_calls == 2
+            # 1st probe failed with SandboxDisconnectedError, 2nd probe succeeded with ["true"]
+            assert servicer.exec_attempts == 2
+            assert servicer.seen_argv == [["true"]]
+    finally:
+        await client.aclose_sandbox_streams()
+
+
+async def test_wait_until_active_instance_failed_fast_and_terminates() -> None:
+    stopped = False
+
+    def http_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal stopped
+        path = request.url.path
+        if request.method == "POST" and path == "/v3/sandboxes":
+            return httpx.Response(
+                201,
+                json={"id": "sandbox_nocap", "name": "nc", "status": "active", "instances": None},
+            )
+        if request.method == "GET" and path == "/v3/sandboxes/sandbox_nocap":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "sandbox_nocap",
+                    "name": "nc",
+                    "status": "active",
+                    "instances": [
+                        {
+                            "replica": 0,
+                            "status": "failed",
+                            "restarting": False,
+                            "failure_reason": "no_capacity",
+                            "failure_message": "no H100 nodes available",
+                        }
+                    ],
+                },
+            )
+        if request.method == "POST" and path == "/v3/sandboxes/sandbox_nocap/stop":
+            stopped = True
+            return httpx.Response(
+                200,
+                json={"id": "sandbox_nocap", "name": "nc", "status": "stopping"},
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    client = AsyncHedra(
+        api_key="test-key",
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(http_handler)),
+    )
+    with pytest.raises(SandboxStreamError) as exc_info:
+        await AsyncSandbox.create(client, image="python:3.12-slim", poll_interval=0.01)
+    assert exc_info.value.code == "no_capacity"
+    assert "no H100 nodes available" in exc_info.value.message
+    assert stopped is True
+
+
+async def test_wait_until_active_timeout_terminates_sandbox() -> None:
+    stopped = False
+
+    def http_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal stopped
+        path = request.url.path
+        if request.method == "POST" and path == "/v3/sandboxes":
+            return httpx.Response(
+                201,
+                json={"id": "sandbox_to", "name": "to", "status": "active", "instances": None},
+            )
+        if request.method == "GET" and path == "/v3/sandboxes/sandbox_to":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "sandbox_to",
+                    "name": "to",
+                    "status": "active",
+                    "instances": [{"replica": 0, "status": "starting", "restarting": False}],
+                },
+            )
+        if request.method == "POST" and path == "/v3/sandboxes/sandbox_to/stop":
+            stopped = True
+            return httpx.Response(
+                200,
+                json={"id": "sandbox_to", "name": "to", "status": "stopping"},
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    client = AsyncHedra(
+        api_key="test-key",
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(http_handler)),
+    )
+    with pytest.raises(SandboxStreamError) as exc_info:
+        await AsyncSandbox.create(
+            client,
+            image="python:3.12-slim",
+            ready_timeout=0.04,
+            poll_interval=0.01,
+        )
+    assert exc_info.value.code == "timeout"
+    assert stopped is True
+
+
+async def test_gpu_shape_normalization() -> None:
+    payloads: list[dict[str, Any]] = []
+
+    def http_handler(request: httpx.Request) -> httpx.Response:
+        body: dict[str, Any] = json.loads(request.content.decode()) if request.content else {}
+        payloads.append(body)
+        return httpx.Response(
+            201,
+            json={"id": f"sbx_{len(payloads)}", "name": "n", "status": "active", "gpu": body.get("gpu")},
+        )
+
+    client = AsyncHedra(
+        api_key="test-key",
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(http_handler)),
+    )
+
+    await AsyncSandbox.create(client, image="python:3.12-slim", gpu="H100", wait=False)
+    await AsyncSandbox.create(client, image="python:3.12-slim", gpu="  H100:2 ", wait=False)
+    await AsyncSandbox.create(
+        client, image="python:3.12-slim", gpu=["H100", "A100:2", " L40S "], wait=False
+    )
+
+    assert payloads[0]["gpu"] == "h100:1"
+    assert "gpu_fallbacks" not in payloads[0]
+    assert payloads[1]["gpu"] == "h100:2"
+    assert payloads[2]["gpu"] == "h100:1"
+    assert payloads[2]["gpu_fallbacks"] == ["a100:2", "l40s:1"]
+
+
+async def test_sandbox_list_follows_next_cursor_pagination() -> None:
+    seen_cursors: list[str | None] = []
+
+    def http_handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET" and request.url.path == "/v3/sandboxes"
+        cur = request.url.params.get("cursor")
+        seen_cursors.append(cur)
+        if cur is None:
+            return httpx.Response(
+                200,
+                json={
+                    "data": [{"id": "sandbox_1", "name": "s1", "status": "active"}],
+                    "next_cursor": "cur-2",
+                },
+            )
+        if cur == "cur-2":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [{"id": "sandbox_2", "name": "s2", "status": "active"}],
+                    "next_cursor": "cur-3",
+                },
+            )
+        if cur == "cur-3":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [{"id": "sandbox_3", "name": "s3", "status": "ended"}],
+                    "next_cursor": None,
+                },
+            )
+        raise AssertionError(f"Unexpected cursor: {cur}")
+
+    client = AsyncHedra(
+        api_key="test-key",
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(http_handler)),
+    )
+    items = await AsyncSandbox.list(client)
+    assert [s.id for s in items] == ["sandbox_1", "sandbox_2", "sandbox_3"]
+    assert seen_cursors == [None, "cur-2", "cur-3"]
+
+    # Defensive cycle guard: repeated cursor terminates instead of infinite looping
+    cycle_calls = 0
+
+    def cycle_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal cycle_calls
+        cycle_calls += 1
+        return httpx.Response(
+            200,
+            json={
+                "data": [{"id": f"sbx_c{cycle_calls}", "name": "c", "status": "active"}],
+                "next_cursor": "loop-forever",
+            },
+        )
+
+    client2 = AsyncHedra(
+        api_key="test-key",
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(cycle_handler)),
+    )
+    cycled = await AsyncSandbox.list(client2)
+    assert len(cycled) == 2
+    assert cycle_calls == 2

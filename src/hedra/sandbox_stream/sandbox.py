@@ -14,7 +14,11 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any
 
 from ._http import _api_request, _to_dict
-from .errors import SandboxStreamError
+from .errors import (
+    SandboxDisconnectedError,
+    SandboxStreamError,
+    SandboxUnreachableError,
+)
 from .image import Image
 from .stream import (
     AsyncPortForward,
@@ -27,13 +31,35 @@ from .stream import (
 if TYPE_CHECKING:
     from ..client import AsyncHedra
 
-_TERMINAL_SANDBOX_STATUSES = frozenset({"ended", "failed", "stopping"})
+_TERMINAL_SANDBOX_STATUSES = frozenset(
+    {"ended", "failed", "stopping", "stopped", "terminated", "error", "deleted"}
+)
+_TRANSIENT_PROBE_ERROR_CODES = frozenset(
+    {
+        "sandbox_disconnected",
+        "sandbox_not_ready",
+        "failed_precondition",
+        "broker_unavailable",
+        "pool_unavailable",
+        "unreachable",
+    }
+)
 
 
 def _normalize_argv(argv: str | Sequence[str]) -> Sequence[str]:
     if isinstance(argv, str):
         return ("bash", "-c", argv)
     return argv
+
+
+def _normalize_gpu_shape(value: str) -> str:
+    """Normalize Modal-style GPU shapes (``"H100"`` -> ``"h100:1"``, ``"H100:2"`` -> ``"h100:2"``)."""
+    cleaned = value.strip().lower()
+    if not cleaned:
+        raise ValueError("gpu shape must be a non-empty string")
+    if ":" not in cleaned:
+        return f"{cleaned}:1"
+    return cleaned
 
 
 def _format_utc_iso(dt: datetime) -> str:
@@ -120,6 +146,7 @@ class AsyncSandbox:
         wait: bool = True,
         ready_timeout: float = 600.0,
         poll_interval: float = 1.0,
+        probe_exec: bool = True,
         force_build: bool = False,
         idempotency_key: str | None = None,
     ) -> _SandboxCreateContext:
@@ -128,8 +155,8 @@ class AsyncSandbox:
         Supports both ``await AsyncSandbox.create(client, ...)`` and
         ``async with AsyncSandbox.create(client, ...) as sb:``.
         When ``name`` is omitted, ``POST /sandboxes`` auto-generates a name.
-        ``gpu`` may be a single shape (``"h100:1"``) or an ordered fallback list
-        (``["h100:1", "a100:1"]``, mapped to ``gpu`` + ``gpu_fallbacks``).
+        ``gpu`` may be a single shape (``"H100"`` / ``"h100:1"``) or an ordered
+        fallback list (``["H100", "A100:2"]``, mapped to ``gpu`` + ``gpu_fallbacks``).
         """
         return _SandboxCreateContext(
             cls._create(
@@ -157,6 +184,7 @@ class AsyncSandbox:
                 wait=wait,
                 ready_timeout=ready_timeout,
                 poll_interval=poll_interval,
+                probe_exec=probe_exec,
                 force_build=force_build,
                 idempotency_key=idempotency_key,
             )
@@ -190,11 +218,12 @@ class AsyncSandbox:
         wait: bool = True,
         ready_timeout: float = 600.0,
         poll_interval: float = 1.0,
+        probe_exec: bool = True,
         force_build: bool = False,
         idempotency_key: str | None = None,
     ) -> AsyncSandbox:
         if isinstance(image, Image):
-            image_ref = await image.build(client, force=force_build)
+            image_ref = await image.build(client, force=force_build, poll_interval=poll_interval)
         elif isinstance(image, str) and image.strip():
             image_ref = image
         else:
@@ -206,9 +235,9 @@ class AsyncSandbox:
 
         if gpu is not None:
             if isinstance(gpu, str):
-                payload["gpu"] = gpu
+                payload["gpu"] = _normalize_gpu_shape(gpu)
             else:
-                gpu_list = list(gpu)
+                gpu_list = [_normalize_gpu_shape(g) for g in gpu]
                 if not gpu_list:
                     raise ValueError("gpu sequence must not be empty")
                 payload["gpu"] = gpu_list[0]
@@ -288,8 +317,9 @@ class AsyncSandbox:
                 await sandbox.wait_until_active(
                     timeout=ready_timeout,
                     poll_interval=poll_interval,
+                    probe_exec=probe_exec,
                 )
-            except asyncio.CancelledError:
+            except BaseException:
                 with contextlib.suppress(BaseException):
                     await asyncio.shield(sandbox.terminate())
                 raise
@@ -374,13 +404,16 @@ class AsyncSandbox:
         *,
         timeout: float = 600.0,
         poll_interval: float = 1.0,
+        probe_exec: bool = True,
     ) -> AsyncSandbox:
-        """Poll ``GET /sandboxes/{id}`` until ``status == "active"``."""
+        """Poll ``GET /sandboxes/{id}`` until the target replica instance is ``running``,
+        then optionally probe ``exec(["true"])`` so the broker stream is ready.
+        """
         deadline = time.monotonic() + timeout
+        refreshed_once = False
+
         while True:
             st = self.status
-            if st == "active":
-                return self
             if st in _TERMINAL_SANDBOX_STATUSES:
                 reason = str(self._data.get("end_reason") or "sandbox_not_ready")
                 end_msg = self._data.get("end_message")
@@ -394,15 +427,107 @@ class AsyncSandbox:
                     message,
                     {"sandbox_id": self.id, "status": st},
                 )
+
+            if st == "active":
+                instances = self._data.get("instances")
+                if instances is None and not refreshed_once:
+                    # `POST /sandboxes` returns `status="active", instances=None` while the
+                    # replica is still starting; refresh once to inspect replica state.
+                    await self.refresh()
+                    refreshed_once = True
+                    continue
+
+                if instances is None:
+                    # Server omitted `instances` even on GET; treat top-level active as ready.
+                    break
+
+                if isinstance(instances, list) and instances:
+                    target_inst: Mapping[str, Any] | None = None
+                    for entry in instances:
+                        if isinstance(entry, Mapping) and entry.get("replica") == self._replica:
+                            target_inst = entry
+                            break
+                    if target_inst is not None:
+                        inst_status = str(target_inst.get("status") or "")
+                        restarting = bool(target_inst.get("restarting", False))
+                        if inst_status == "running" and not restarting:
+                            break
+                        if inst_status in ("failed", "stopped"):
+                            reason = str(
+                                target_inst.get("failure_reason")
+                                or self._data.get("end_reason")
+                                or "sandbox_not_ready"
+                            )
+                            fail_msg = (
+                                target_inst.get("failure_message")
+                                or self._data.get("end_message")
+                            )
+                            message = (
+                                str(fail_msg)
+                                if fail_msg
+                                else (
+                                    f"sandbox {self.id} replica {self._replica} entered "
+                                    f"status {inst_status!r} ({reason})"
+                                )
+                            )
+                            raise SandboxStreamError(
+                                reason,
+                                message,
+                                {
+                                    "sandbox_id": self.id,
+                                    "replica": self._replica,
+                                    "status": inst_status,
+                                    "failure_reason": reason,
+                                },
+                            )
+
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise SandboxStreamError(
                     "timeout",
-                    f"sandbox {self.id} did not become active within {timeout}s (status={st!r})",
+                    f"sandbox {self.id} did not become ready within {timeout}s (status={st!r})",
                     {"sandbox_id": self.id, "status": st},
                 )
             await asyncio.sleep(min(poll_interval, remaining))
             await self.refresh()
+            refreshed_once = True
+
+        if probe_exec:
+            backoff = min(0.25, max(0.01, poll_interval))
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise SandboxStreamError(
+                        "timeout",
+                        f"sandbox {self.id} exec readiness probe timed out after {timeout}s",
+                        {"sandbox_id": self.id, "replica": self._replica},
+                    )
+                try:
+                    await asyncio.wait_for(self.stream.exec(["true"]), timeout=remaining)
+                    break
+                except asyncio.TimeoutError as exc:
+                    raise SandboxStreamError(
+                        "timeout",
+                        f"sandbox {self.id} exec readiness probe timed out after {timeout}s",
+                        {"sandbox_id": self.id, "replica": self._replica},
+                    ) from exc
+                except (SandboxDisconnectedError, SandboxUnreachableError):
+                    pass
+                except SandboxStreamError as exc:
+                    if exc.code not in _TRANSIENT_PROBE_ERROR_CODES:
+                        raise
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise SandboxStreamError(
+                        "timeout",
+                        f"sandbox {self.id} exec readiness probe timed out after {timeout}s",
+                        {"sandbox_id": self.id, "replica": self._replica},
+                    )
+                await asyncio.sleep(min(backoff, remaining))
+                backoff = min(backoff * 2.0, 2.0)
+
+        return self
 
     async def set_ttl(self, ttl_ends_at: datetime | None) -> AsyncSandbox:
         """Update or clear the sandbox's end time via ``PATCH /sandboxes/{id}``."""
@@ -556,19 +681,40 @@ async def _get_sandbox_request(client: Any, sandbox_id: str) -> dict[str, Any]:
 async def _list_sandboxes_request(client: Any) -> list[dict[str, Any]]:
     sandboxes = getattr(client, "sandboxes", None)
     fn = getattr(sandboxes, "list", None)
-    if callable(fn):
-        resp = await fn()
-        if isinstance(resp, list):
-            return [_to_dict(item) for item in resp]
-        dumped = _to_dict(resp)
+
+    results: list[dict[str, Any]] = []
+    seen_cursors: set[str] = set()
+    cursor: str | None = None
+
+    while True:
+        if callable(fn):
+            resp = await (fn(cursor=cursor) if cursor is not None else fn())
+            if hasattr(resp, "__aiter__"):
+                async for item in resp:
+                    results.append(_to_dict(item))
+                return results
+            if isinstance(resp, list):
+                results.extend(_to_dict(item) for item in resp)
+                return results
+            dumped = _to_dict(resp)
+        else:
+            params = {"cursor": cursor} if cursor is not None else None
+            _, data = await _api_request(client, "GET", "sandboxes", params=params)
+            if isinstance(data, list):
+                results.extend(_to_dict(item) for item in data)
+                return results
+            dumped = _to_dict(data)
+
         items = dumped.get("data", [])
-        return [_to_dict(item) for item in items]
-    _, data = await _api_request(client, "GET", "sandboxes")
-    if isinstance(data, list):
-        return [_to_dict(item) for item in data]
-    dumped = _to_dict(data)
-    items = dumped.get("data", [])
-    return [_to_dict(item) for item in items]
+        results.extend(_to_dict(item) for item in items)
+
+        next_cursor = dumped.get("next_cursor")
+        if not next_cursor or not isinstance(next_cursor, str):
+            return results
+        if next_cursor in seen_cursors:
+            return results
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
 
 
 async def _update_sandbox_request(

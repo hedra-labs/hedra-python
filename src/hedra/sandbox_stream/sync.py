@@ -224,6 +224,7 @@ class SyncSandbox:
         wait: bool = True,
         ready_timeout: float = 600.0,
         poll_interval: float = 1.0,
+        probe_exec: bool = True,
         force_build: bool = False,
         idempotency_key: str | None = None,
     ) -> SyncSandbox:
@@ -255,6 +256,7 @@ class SyncSandbox:
                 wait=wait,
                 ready_timeout=ready_timeout,
                 poll_interval=poll_interval,
+                probe_exec=probe_exec,
                 force_build=force_build,
                 idempotency_key=idempotency_key,
             )
@@ -331,10 +333,15 @@ class SyncSandbox:
         *,
         timeout: float = 600.0,
         poll_interval: float = 1.0,
+        probe_exec: bool = True,
     ) -> SyncSandbox:
-        """Poll ``GET /sandboxes/{id}`` until ``status == "active"``."""
+        """Poll ``GET /sandboxes/{id}`` until the target replica instance is ``running``."""
         self._runner.run(
-            self._inner.wait_until_active(timeout=timeout, poll_interval=poll_interval)
+            self._inner.wait_until_active(
+                timeout=timeout,
+                poll_interval=poll_interval,
+                probe_exec=probe_exec,
+            )
         )
         return self
 

@@ -198,6 +198,7 @@ class Hedra(BaseHedra):
         wait: bool = True,
         ready_timeout: float = 600.0,
         poll_interval: float = 1.0,
+        probe_exec: bool = True,
         force_build: bool = False,
         idempotency_key: typing.Optional[str] = None,
     ) -> SyncSandbox:
@@ -227,6 +228,7 @@ class Hedra(BaseHedra):
             wait=wait,
             ready_timeout=ready_timeout,
             poll_interval=poll_interval,
+            probe_exec=probe_exec,
             force_build=force_build,
             idempotency_key=idempotency_key,
         )
@@ -357,6 +359,7 @@ class AsyncHedra(AsyncBaseHedra):
         wait: bool = True,
         ready_timeout: float = 600.0,
         poll_interval: float = 1.0,
+        probe_exec: bool = True,
         force_build: bool = False,
         idempotency_key: typing.Optional[str] = None,
     ) -> _SandboxCreateContext:
@@ -390,6 +393,7 @@ class AsyncHedra(AsyncBaseHedra):
             wait=wait,
             ready_timeout=ready_timeout,
             poll_interval=poll_interval,
+            probe_exec=probe_exec,
             force_build=force_build,
             idempotency_key=idempotency_key,
         )
