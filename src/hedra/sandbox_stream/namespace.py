@@ -264,7 +264,7 @@ class AsyncSandboxesClient:
 
     def resume(
         self,
-        snapshot: SandboxSnapshot | str,
+        snapshot: AsyncSandbox | SandboxSnapshot | str,
         *,
         name: str | None = None,
         gpu: str | Sequence[str] | None = _UNSET,
@@ -716,7 +716,7 @@ class SyncSandboxesClient:
 
     def resume(
         self,
-        snapshot: SandboxSnapshot | str,
+        snapshot: SyncSandbox | SandboxSnapshot | str,
         *,
         name: str | None = None,
         gpu: str | Sequence[str] | None = _UNSET,

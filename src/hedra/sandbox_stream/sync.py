@@ -883,7 +883,7 @@ class SyncSandbox:
     def resume(
         cls,
         client: Hedra,
-        snapshot: SandboxSnapshot | str,
+        snapshot: SyncSandbox | SandboxSnapshot | str,
         *,
         name: str | None = None,
         gpu: str | Sequence[str] | None = _UNSET,
@@ -923,7 +923,7 @@ class SyncSandbox:
     @classmethod
     def resume(
         cls,
-        client: SandboxSnapshot | str,
+        client: SyncSandbox | SandboxSnapshot | str,
         /,
         *,
         name: str | None = None,
@@ -965,7 +965,7 @@ class SyncSandbox:
     def resume(
         cls,
         *,
-        snapshot: SandboxSnapshot | str,
+        snapshot: SyncSandbox | SandboxSnapshot | str,
         client: Hedra | None = None,
         name: str | None = None,
         gpu: str | Sequence[str] | None = _UNSET,
@@ -1004,8 +1004,8 @@ class SyncSandbox:
     @classmethod
     def resume(
         cls,
-        client: Hedra | SandboxSnapshot | str | None = None,
-        snapshot: SandboxSnapshot | str | None = None,
+        client: Hedra | SyncSandbox | SandboxSnapshot | str | None = None,
+        snapshot: SyncSandbox | SandboxSnapshot | str | None = None,
         *,
         name: str | None = None,
         gpu: str | Sequence[str] | None = _UNSET,
@@ -1040,17 +1040,23 @@ class SyncSandbox:
         probe_exec: bool = True,
         idempotency_key: str | None = None,
     ) -> SyncSandbox:
-        """Start a new sandbox from a filesystem snapshot captured via ``pause()`` or ``snapshot_filesystem()``."""
-        if isinstance(client, (SandboxSnapshot, str)):
+        """Resume a paused sandbox in place or recreate one from a filesystem snapshot."""
+        if isinstance(client, (SyncSandbox, SandboxSnapshot, str)):
             if snapshot is not None:
                 raise TypeError("resume() received duplicate 'snapshot' arguments")
-            resolved_client = _resolve_sync_client(None)
-            resolved_snap: SandboxSnapshot | str = client
+            resolved_client = client._client if isinstance(client, SyncSandbox) else _resolve_sync_client(None)
+            resolved_snap: AsyncSandbox | SandboxSnapshot | str = (
+                client._inner if isinstance(client, SyncSandbox) else client
+            )
         else:
             if snapshot is None:
                 raise TypeError("resume() missing required argument: 'snapshot'")
-            resolved_client = _resolve_sync_client(client)
-            resolved_snap = snapshot
+            resolved_client = (
+                snapshot._client
+                if client is None and isinstance(snapshot, SyncSandbox)
+                else _resolve_sync_client(client)
+            )
+            resolved_snap = snapshot._inner if isinstance(snapshot, SyncSandbox) else snapshot
         runner, async_client = _get_sync_bridge(resolved_client)
         inner = runner.run(
             AsyncSandbox._resume(
@@ -1419,19 +1425,18 @@ class SyncSandbox:
     def pause(
         self,
         *,
+        keep_memory: bool = True,
         exclude_paths: Sequence[str] | None = None,
         wait: bool = True,
         timeout: float = 600.0,
         poll_interval: float = 1.0,
     ) -> SandboxSnapshot:
-        """Preserve filesystem state via snapshot and terminate the sandbox to stop billing.
-
-        Note: ``pause()`` preserves filesystem state via ``snapshot_filesystem()``
-        followed by ``terminate()``; RAM and running processes are not preserved.
-        Restore later with ``SyncSandbox.resume(snapshot, ...)``.
+        """Pause the sandbox via native ``POST /sandboxes/{id}/pause`` when supported,
+        falling back to ``snapshot_filesystem()`` + ``terminate()`` when unavailable.
         """
         return self._runner.run(
             self._inner.pause(
+                keep_memory=keep_memory,
                 exclude_paths=exclude_paths,
                 wait=wait,
                 timeout=timeout,
@@ -1474,6 +1479,7 @@ class SyncSandbox:
         protocol: str = "encrypted",
         auth_mode: str = "none",
         inbound_cidr_allowlist: Sequence[str] | None = None,
+        custom_domain: str | None = None,
     ) -> SandboxTunnel:
         """Open a dynamic inbound tunnel via ``POST /sandboxes/{id}/tunnels``."""
         return self._runner.run(
@@ -1482,6 +1488,7 @@ class SyncSandbox:
                 protocol=protocol,
                 auth_mode=auth_mode,
                 inbound_cidr_allowlist=inbound_cidr_allowlist,
+                custom_domain=custom_domain,
             )
         )
 

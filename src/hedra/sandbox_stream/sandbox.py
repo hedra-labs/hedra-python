@@ -233,6 +233,7 @@ class SandboxTunnel:
     unencrypted_port: int | None = None
     inbound_cidr_allowlist: tuple[str, ...] = ()
     created_at: datetime | None = None
+    custom_domain: str | None = None
 
 
 @dataclass(frozen=True)
@@ -253,7 +254,7 @@ class SandboxConnectToken:
 
 @dataclass(frozen=True)
 class SandboxSnapshot:
-    """Filesystem snapshot captured from a sandbox."""
+    """Filesystem snapshot or native pause checkpoint captured from a sandbox."""
 
     id: str
     status: str
@@ -263,6 +264,8 @@ class SandboxSnapshot:
     completed_at: datetime | None = None
     failure: dict[str, Any] | None = None
     source_config: dict[str, Any] | None = None
+    sandbox_id: str | None = None
+    native_pause: bool = False
 
     def to_image(self) -> Image:
         """Return an ``Image`` referencing this snapshot's built OCI image."""
@@ -315,6 +318,9 @@ def _tunnel_from_dict(raw: Mapping[str, Any], *, default_port: int | None = None
         unencrypted_port=int(unenc_port) if unenc_port is not None else None,
         inbound_cidr_allowlist=tuple(str(c) for c in cidrs_raw),
         created_at=_parse_optional_dt(raw.get("created_at")),
+        custom_domain=(
+            str(raw["custom_domain"]) if raw.get("custom_domain") is not None else None
+        ),
     )
 
 
@@ -1016,7 +1022,7 @@ class AsyncSandbox:
     def resume(
         cls,
         client: AsyncHedra,
-        snapshot: SandboxSnapshot | str,
+        snapshot: AsyncSandbox | SandboxSnapshot | str,
         *,
         name: str | None = None,
         gpu: str | Sequence[str] | None = _UNSET,
@@ -1056,7 +1062,7 @@ class AsyncSandbox:
     @classmethod
     def resume(
         cls,
-        client: SandboxSnapshot | str,
+        client: AsyncSandbox | SandboxSnapshot | str,
         /,
         *,
         name: str | None = None,
@@ -1098,7 +1104,7 @@ class AsyncSandbox:
     def resume(
         cls,
         *,
-        snapshot: SandboxSnapshot | str,
+        snapshot: AsyncSandbox | SandboxSnapshot | str,
         client: AsyncHedra | None = None,
         name: str | None = None,
         gpu: str | Sequence[str] | None = _UNSET,
@@ -1137,8 +1143,8 @@ class AsyncSandbox:
     @classmethod
     def resume(
         cls,
-        client: AsyncHedra | SandboxSnapshot | str | None = None,
-        snapshot: SandboxSnapshot | str | None = None,
+        client: AsyncHedra | AsyncSandbox | SandboxSnapshot | str | None = None,
+        snapshot: AsyncSandbox | SandboxSnapshot | str | None = None,
         *,
         name: str | None = None,
         gpu: str | Sequence[str] | None = _UNSET,
@@ -1173,25 +1179,30 @@ class AsyncSandbox:
         probe_exec: bool = True,
         idempotency_key: str | None = None,
     ) -> _SandboxCreateContext:
-        """Start a new sandbox from a filesystem snapshot captured via ``pause()`` or ``snapshot_filesystem()``.
+        """Resume a paused sandbox in place or recreate one from a filesystem snapshot.
 
-        Accepts either a ``SandboxSnapshot`` or a snapshot ID string (``snap_...``).
-        When ``snapshot`` carries ``source_config`` (populated by ``pause()``),
-        omitted shape kwargs (``gpu``, ``cpu``, ``memory_gb``, ``scratch_gb``,
-        ``shm_gb``, ``labels``, ``dind``, ``volumes``, ``idle``, ``command``,
-        ``egress``, ``ports``) are inherited automatically, while any explicit
-        kwarg (including ``None``) overrides it. Filesystem state is restored;
-        RAM and running processes from the paused sandbox are not preserved.
+        - When given a native-paused ``SandboxSnapshot`` (``native_pause=True``), an
+          ``AsyncSandbox`` handle, or a sandbox ID/name string (not starting with
+          ``"snap_"``), calls ``POST /sandboxes/{id}/resume`` to resume the same
+          sandbox ID in place.
+        - When given a filesystem ``SandboxSnapshot`` (``native_pause=False``) or a
+          ``snap_...`` snapshot ID string, creates a new sandbox from the snapshot's
+          OCI image, automatically inheriting non-sensitive ``source_config`` shape
+          fields unless explicitly overridden.
         """
-        if isinstance(client, (SandboxSnapshot, str)):
+        if isinstance(client, (AsyncSandbox, SandboxSnapshot, str)):
             if snapshot is not None:
                 raise TypeError("resume() received duplicate 'snapshot' arguments")
-            resolved_client = _resolve_async_client(None)
-            resolved_snap: SandboxSnapshot | str = client
+            resolved_client = client._client if isinstance(client, AsyncSandbox) else _resolve_async_client(None)
+            resolved_snap: AsyncSandbox | SandboxSnapshot | str = client
         else:
             if snapshot is None:
                 raise TypeError("resume() missing required argument: 'snapshot'")
-            resolved_client = _resolve_async_client(client)
+            resolved_client = (
+                snapshot._client
+                if client is None and isinstance(snapshot, AsyncSandbox)
+                else _resolve_async_client(client)
+            )
             resolved_snap = snapshot
 
         return _SandboxCreateContext(
@@ -1237,7 +1248,7 @@ class AsyncSandbox:
     async def _resume(
         cls,
         client: AsyncHedra,
-        snapshot: SandboxSnapshot | str,
+        snapshot: AsyncSandbox | SandboxSnapshot | str,
         *,
         name: str | None = None,
         gpu: str | Sequence[str] | None = _UNSET,
@@ -1272,12 +1283,60 @@ class AsyncSandbox:
         probe_exec: bool = True,
         idempotency_key: str | None = None,
     ) -> AsyncSandbox:
+        native_target_id: str | None = None
+        native_create_cfg: dict[str, Any] | None = None
+        fallback_snap: SandboxSnapshot | None = None
+
+        if isinstance(snapshot, AsyncSandbox):
+            native_target_id = snapshot.id
+            native_create_cfg = dict(snapshot._create_config)
+        elif isinstance(snapshot, SandboxSnapshot):
+            if snapshot.native_pause and snapshot.sandbox_id:
+                native_target_id = snapshot.sandbox_id
+                if isinstance(snapshot.source_config, Mapping):
+                    native_create_cfg = dict(snapshot.source_config)
+                fallback_snap = snapshot
+        elif isinstance(snapshot, str):
+            if not snapshot.startswith("snap_"):
+                native_target_id = snapshot
+        else:
+            raise TypeError(
+                "snapshot must be AsyncSandbox, SandboxSnapshot, or str, "
+                f"got {type(snapshot).__name__}"
+            )
+
+        if native_target_id is not None:
+            try:
+                resumed_data = await _resume_sandbox_request(client, native_target_id)
+                resumed_sb = cls(
+                    client,
+                    resumed_data,
+                    replica=replica,
+                    create_config=native_create_cfg,
+                )
+                if wait:
+                    await resumed_sb.wait_until_active(
+                        timeout=ready_timeout,
+                        poll_interval=poll_interval,
+                        probe_exec=probe_exec,
+                    )
+                return resumed_sb
+            except SandboxStreamError as exc:
+                if (
+                    _is_endpoint_unavailable(exc)
+                    and fallback_snap is not None
+                    and fallback_snap.image
+                ):
+                    snapshot = fallback_snap
+                else:
+                    raise
+
         if isinstance(snapshot, str):
             raw = await _get_snapshot_request(client, snapshot)
             snap_obj = _snapshot_from_dict(raw)
         elif isinstance(snapshot, SandboxSnapshot):
             snap_obj = snapshot
-        else:
+        else:  # pragma: no cover - unreachable
             raise TypeError(
                 f"snapshot must be SandboxSnapshot or str, got {type(snapshot).__name__}"
             )
@@ -1946,6 +2005,7 @@ class AsyncSandbox:
         protocol: str = "encrypted",
         auth_mode: str = "none",
         inbound_cidr_allowlist: Sequence[str] | None = None,
+        custom_domain: str | None = None,
     ) -> SandboxTunnel:
         """Open a dynamic inbound tunnel via ``POST /sandboxes/{id}/tunnels``."""
         if isinstance(port, bool) or not (1 <= port <= 65535):
@@ -1957,6 +2017,12 @@ class AsyncSandbox:
         }
         if inbound_cidr_allowlist is not None:
             payload["inbound_cidr_allowlist"] = list(inbound_cidr_allowlist)
+        if custom_domain is not None:
+            if not isinstance(custom_domain, str) or not custom_domain.strip() or any(
+                ch.isspace() for ch in custom_domain.strip()
+            ):
+                raise ValueError(f"invalid custom_domain {custom_domain!r}")
+            payload["custom_domain"] = custom_domain.strip()
         if self._replica != 0:
             payload["replica"] = self._replica
         raw = await _create_tunnel_request(self._client, self.id, payload)
@@ -2095,18 +2161,69 @@ class AsyncSandbox:
     async def pause(
         self,
         *,
+        keep_memory: bool = True,
         exclude_paths: Sequence[str] | None = None,
         wait: bool = True,
         timeout: float = 600.0,
         poll_interval: float = 1.0,
     ) -> SandboxSnapshot:
-        """Preserve filesystem state via snapshot and terminate the sandbox to stop billing.
+        """Pause the sandbox via native ``POST /sandboxes/{id}/pause`` when supported,
+        falling back to ``snapshot_filesystem()`` + ``terminate()`` when the server
+        does not yet expose native pause (HTTP 404/405/501).
 
-        Note: ``pause()`` preserves filesystem state via ``snapshot_filesystem()``
-        followed by ``terminate()``; RAM and running processes are not preserved.
-        Restore later with ``AsyncSandbox.resume(snapshot, ...)``.
+        Restore later with ``AsyncSandbox.resume(snapshot, ...)`` (or ``resume(sb)``
+        for native pause).
         """
         source_config = self._extract_source_config()
+        try:
+            paused = await _pause_sandbox_request(
+                self._client,
+                self.id,
+                {"keep_memory": keep_memory},
+            )
+        except SandboxStreamError as exc:
+            if not _is_endpoint_unavailable(exc):
+                raise
+        else:
+            if isinstance(paused, Mapping) and "id" in paused:
+                self._data = dict(paused)
+            else:
+                await self.refresh()
+
+            if wait and self.status == "pausing":
+                deadline = time.monotonic() + timeout
+                while self.status == "pausing":
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise SandboxStreamError(
+                            "timeout",
+                            f"sandbox {self.id} did not finish pausing within {timeout}s",
+                            {"sandbox_id": self.id, "status": self.status},
+                        )
+                    await asyncio.sleep(min(poll_interval, remaining))
+                    await self.refresh()
+                if self.status in _TERMINAL_SANDBOX_STATUSES:
+                    raise SandboxStreamError(
+                        str(self._data.get("end_reason") or "pause_failed"),
+                        f"sandbox {self.id} entered status {self.status!r} while pausing",
+                        {"sandbox_id": self.id, "status": self.status},
+                    )
+
+            paused_at = _parse_optional_dt(
+                self._data.get("paused_at") or self._data.get("updated_at")
+            )
+            image_val = self._data.get("image")
+            return SandboxSnapshot(
+                id=self.id,
+                status=str(self._data.get("status") or "paused"),
+                image=str(image_val) if isinstance(image_val, str) and image_val else None,
+                created_at=paused_at,
+                completed_at=paused_at,
+                source_config=source_config,
+                sandbox_id=self.id,
+                native_pause=True,
+            )
+
         snap = await self.snapshot_filesystem(
             exclude_paths=exclude_paths,
             wait=True,
@@ -2123,6 +2240,8 @@ class AsyncSandbox:
             completed_at=snap.completed_at,
             failure=snap.failure,
             source_config=source_config,
+            sandbox_id=self.id,
+            native_pause=False,
         )
 
     async def terminate(
@@ -3346,6 +3465,44 @@ async def _list_events_request(
             return results
         seen_cursors.add(next_cursor)
         cursor = next_cursor
+
+
+def _is_endpoint_unavailable(exc: SandboxStreamError) -> bool:
+    http_status = exc.details.get("http_status")
+    return http_status in (404, 405, 501) or exc.code == "unimplemented"
+
+
+async def _pause_sandbox_request(
+    client: Any,
+    sandbox_id: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    sandboxes = _generated_sandboxes_client(client)
+    fn = getattr(sandboxes, "pause", None)
+    if callable(fn):
+        return _to_dict(await fn(sandbox_id, **payload))
+    quoted = urllib.parse.quote(sandbox_id, safe="")
+    _, data = await _api_request(
+        client,
+        "POST",
+        f"sandboxes/{quoted}/pause",
+        json=payload,
+    )
+    return _to_dict(data)
+
+
+async def _resume_sandbox_request(client: Any, sandbox_id: str) -> dict[str, Any]:
+    sandboxes = _generated_sandboxes_client(client)
+    fn = getattr(sandboxes, "resume", None)
+    if callable(fn):
+        return _to_dict(await fn(sandbox_id))
+    quoted = urllib.parse.quote(sandbox_id, safe="")
+    _, data = await _api_request(
+        client,
+        "POST",
+        f"sandboxes/{quoted}/resume",
+    )
+    return _to_dict(data)
 
 
 async def _stop_sandbox_request(client: Any, sandbox_id: str) -> dict[str, Any]:

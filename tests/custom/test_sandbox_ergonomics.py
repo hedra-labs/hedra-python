@@ -381,6 +381,8 @@ async def test_create_if_not_exists_pause_and_resume(
                     "instances": [{"replica": 0, "status": "running", "restarting": False}],
                 },
             )
+        if request.method == "POST" and path == "/v3/sandboxes/sandbox_cur/pause":
+            return httpx.Response(404, json={"error": {"code": "not_found", "message": "not enabled"}})
         if request.method == "POST" and path == "/v3/sandboxes/sandbox_cur/snapshots":
             return httpx.Response(
                 201,

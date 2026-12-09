@@ -825,3 +825,237 @@ async def test_env_var_name_url_encoding() -> None:
     finally:
         await client.aclose_sandbox_streams()
         await httpx_client.aclose()
+
+
+# ------------------------------------------------------------------ Native pause/resume & tunnel custom_domain
+
+
+async def test_native_pause_and_same_id_resume_plus_fallback() -> None:
+    calls: list[tuple[str, str, dict[str, Any] | None]] = []
+    mode = {"native": True, "pause_polls": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        body = json.loads(request.content.decode()) if request.content else None
+        calls.append((request.method, path, body))
+
+        if request.method == "POST" and path == "/v3/sandboxes/sandbox_native/pause":
+            if not mode["native"]:
+                return httpx.Response(404, json={"error": {"code": "not_found", "message": "not enabled"}})
+            mode["pause_polls"] = 0
+            return httpx.Response(
+                200,
+                json={
+                    "id": "sandbox_native",
+                    "name": "my-native-sb",
+                    "status": "pausing",
+                    "gpu": "h100:1",
+                },
+            )
+        if request.method == "GET" and path == "/v3/sandboxes/sandbox_native":
+            mode["pause_polls"] += 1
+            if mode["pause_polls"] == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "sandbox_native",
+                        "name": "my-native-sb",
+                        "status": "paused",
+                        "gpu": "h100:1",
+                        "paused_at": "2026-12-09T16:00:00Z",
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "id": "sandbox_native",
+                    "name": "my-native-sb",
+                    "status": "active",
+                    "gpu": "h100:1",
+                    "instances": [{"replica": 0, "status": "running", "restarting": False}],
+                },
+            )
+        if request.method == "POST" and path == "/v3/sandboxes/sandbox_native/resume":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "sandbox_native",
+                    "name": "my-native-sb",
+                    "status": "active",
+                    "gpu": "h100:1",
+                    "instances": [{"replica": 0, "status": "running", "restarting": False}],
+                },
+            )
+        if request.method == "POST" and path == "/v3/sandboxes/sandbox_native/snapshots":
+            return httpx.Response(
+                201,
+                json={
+                    "id": "snap_fb_1",
+                    "status": "ready",
+                    "image": "registry.hedra.dev/snaps/snap_fb_1:latest",
+                },
+            )
+        if request.method == "POST" and path == "/v3/sandboxes/sandbox_native/stop":
+            return httpx.Response(
+                200,
+                json={"id": "sandbox_native", "name": "my-native-sb", "status": "stopped"},
+            )
+        if request.method == "POST" and path == "/v3/sandboxes":
+            assert isinstance(body, dict)
+            return httpx.Response(
+                201,
+                json={
+                    "id": "sandbox_recreated",
+                    "name": body.get("name", "recreated"),
+                    "status": "active",
+                    "gpu": body.get("gpu"),
+                    "instances": [{"replica": 0, "status": "running", "restarting": False}],
+                },
+            )
+        return httpx.Response(404, json={"error": {"code": "not_found", "message": path}})
+
+    httpx_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    async_client = AsyncHedra(
+        base_url="https://api.hedra.test/v3",
+        api_key="test-key",
+        httpx_client=httpx_client,
+    )
+    sync_httpx_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    sync_backend = AsyncHedra(
+        base_url="https://api.hedra.test/v3",
+        api_key="test-key",
+        httpx_client=sync_httpx_client,
+    )
+    sync_client = Hedra(
+        base_url="https://api.hedra.test/v3",
+        api_key="test-key",
+        sandbox_async_client=sync_backend,
+    )
+    try:
+        sb = AsyncSandbox(
+            async_client,
+            {"id": "sandbox_native", "name": "my-native-sb", "status": "active", "gpu": "h100:1"},
+        )
+        # 1. Native pause -> POST /sandboxes/{id}/pause with keep_memory=True, waits pausing -> paused
+        snap = await sb.pause(keep_memory=True, poll_interval=0.01)
+        assert snap.native_pause is True
+        assert snap.sandbox_id == "sandbox_native"
+        assert snap.id == "sandbox_native"
+        assert snap.status == "paused"
+        assert sb.status == "paused"
+        assert ("POST", "/v3/sandboxes/sandbox_native/pause", {"keep_memory": True}) in calls
+
+        # 2. Native same-ID resume via SandboxSnapshot(native_pause=True)
+        resumed1 = await async_client.sandboxes.resume(snap, probe_exec=False)
+        assert resumed1.id == "sandbox_native"
+        assert resumed1.status == "active"
+
+        # 3. Native same-ID resume via AsyncSandbox handle directly
+        resumed2 = await AsyncSandbox.resume(sb, probe_exec=False)
+        assert resumed2.id == "sandbox_native"
+
+        # 4. Native same-ID resume via sandbox ID string (non-snap_)
+        resumed3 = await async_client.sandboxes.resume("sandbox_native", probe_exec=False)
+        assert resumed3.id == "sandbox_native"
+
+        # 5. Sync native pause + same-ID resume
+        runner, ac = sync_client._get_sandbox_sync_bridge()
+        sync_sb = SyncSandbox(
+            sync_client,
+            runner,
+            AsyncSandbox(
+                ac,
+                {"id": "sandbox_native", "name": "my-native-sb", "status": "active", "gpu": "h100:1"},
+            ),
+        )
+        sync_snap = sync_sb.pause(keep_memory=False, poll_interval=0.01)
+        assert sync_snap.native_pause is True
+        assert ("POST", "/v3/sandboxes/sandbox_native/pause", {"keep_memory": False}) in calls
+        sync_resumed = sync_client.sandboxes.resume(sync_snap, probe_exec=False)
+        assert sync_resumed.id == "sandbox_native"
+        sync_resumed2 = SyncSandbox.resume(sync_sb, probe_exec=False)
+        assert sync_resumed2.id == "sandbox_native"
+
+        # 6. 404 fallback on pause -> snapshot_filesystem + terminate -> resume recreates from image
+        mode["native"] = False
+        fb_snap = await sb.pause(wait=False)
+        assert fb_snap.native_pause is False
+        assert fb_snap.id == "snap_fb_1"
+        assert fb_snap.image == "registry.hedra.dev/snaps/snap_fb_1:latest"
+        recreated = await async_client.sandboxes.resume(fb_snap, probe_exec=False)
+        assert recreated.id == "sandbox_recreated"
+        assert recreated.gpu == "h100:1"
+    finally:
+        sync_client.close_sandbox_streams()
+        await async_client.aclose_sandbox_streams()
+        await httpx_client.aclose()
+        await sync_httpx_client.aclose()
+
+
+async def test_tunnel_custom_domain_passthrough_async_and_sync() -> None:
+    seen_bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v3/sandboxes/sb_tun/tunnels":
+            body = json.loads(request.content.decode())
+            seen_bodies.append(body)
+            resp: dict[str, Any] = {
+                "id": "tun_1",
+                "port": body["port"],
+                "protocol": body["protocol"],
+                "auth_mode": body["auth_mode"],
+                "url": f"https://{body.get('custom_domain', 'tun-1.hedra.run')}",
+            }
+            if "custom_domain" in body:
+                resp["custom_domain"] = body["custom_domain"]
+            return httpx.Response(201, json=resp)
+        return httpx.Response(404)
+
+    httpx_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    async_client = AsyncHedra(
+        base_url="https://api.hedra.test/v3",
+        api_key="test-key",
+        httpx_client=httpx_client,
+    )
+    sync_httpx_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    sync_backend = AsyncHedra(
+        base_url="https://api.hedra.test/v3",
+        api_key="test-key",
+        httpx_client=sync_httpx_client,
+    )
+    sync_client = Hedra(
+        base_url="https://api.hedra.test/v3",
+        api_key="test-key",
+        sandbox_async_client=sync_backend,
+    )
+    try:
+        sb = AsyncSandbox(async_client, {"id": "sb_tun", "name": "tun-sb", "status": "active"})
+        # Default payload omits custom_domain
+        t1 = await sb.open_tunnel(8080)
+        assert "custom_domain" not in seen_bodies[-1]
+        assert t1.custom_domain is None
+
+        # Explicit custom_domain passed through and parsed onto SandboxTunnel
+        t2 = await sb.open_tunnel(8080, custom_domain="app.example.com")
+        assert seen_bodies[-1]["custom_domain"] == "app.example.com"
+        assert t2.custom_domain == "app.example.com"
+        assert t2.url == "https://app.example.com"
+
+        with pytest.raises(ValueError, match="custom_domain"):
+            await sb.open_tunnel(8080, custom_domain="bad domain")
+
+        # Sync mirror
+        runner, ac = sync_client._get_sandbox_sync_bridge()
+        sync_sb = SyncSandbox(
+            sync_client,
+            runner,
+            AsyncSandbox(ac, {"id": "sb_tun", "name": "tun-sb", "status": "active"}),
+        )
+        t3 = sync_sb.open_tunnel(9000, custom_domain="api.example.com")
+        assert seen_bodies[-1]["custom_domain"] == "api.example.com"
+        assert t3.custom_domain == "api.example.com"
+    finally:
+        sync_client.close_sandbox_streams()
+        await async_client.aclose_sandbox_streams()
+        await httpx_client.aclose()
+        await sync_httpx_client.aclose()
