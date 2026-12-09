@@ -684,3 +684,18 @@ def test_r6_and_r6b_top_level_exports() -> None:
         assert colliding not in hedra.__all__
         assert not hasattr(hedra, colliding)
         assert hasattr(hedra.sandbox_stream, colliding)
+
+
+def test_s1r1_hand_sandbox_exports_do_not_overlap_generated_hedra_types() -> None:
+    import hedra.types
+
+    hand_exports = set(hedra._HAND_SANDBOX_EXPORTS)
+    generated_types = set(hedra.types.__all__)
+    assert hand_exports, "expected non-empty _HAND_SANDBOX_EXPORTS"
+    assert generated_types, "expected non-empty hedra.types.__all__"
+    overlap = sorted(hand_exports & generated_types)
+    assert not overlap, (
+        "Hand-owned sandbox export(s) overlap generated hedra.types; "
+        "add an x-fern-type-name rename in fern-config's fern/openapi/overrides-sdk.yml. "
+        f"Overlapping names: {overlap}"
+    )

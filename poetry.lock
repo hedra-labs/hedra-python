@@ -1609,4 +1609,4 @@ sandbox = ["grpcio", "protobuf"]
 [metadata]
 lock-version = "2.0"
 python-versions = "^3.10"
-content-hash = "24c11b0af54a47a5ec211d7bd763c62da92fa891ed1037add0ab876ef4b9a036"
+content-hash = "41206cbd10134cc7cbd4fa590ca48c00b0c8257cad202e1bd41395153939ad9a"

@@ -23,7 +23,7 @@ jobs:
         run: |
           curl -sSL https://install.python-poetry.org | python - -y --version 1.5.1
       - name: Install dependencies
-        run: poetry install
+        run: poetry install --extras sandbox
       - name: Compile
         run: poetry run mypy .
   test:
@@ -39,13 +39,13 @@ jobs:
         run: |
           curl -sSL https://install.python-poetry.org | python - -y --version 1.5.1
       - name: Install dependencies
-        run: poetry install
+        run: poetry install --extras sandbox
 
       - name: Test
         run: poetry run pytest -rP -n auto .
 
       - name: Install aiohttp extra
-        run: poetry install --extras aiohttp
+        run: poetry install --extras "aiohttp sandbox"
 
       - name: Test (aiohttp)
         run: poetry run pytest -rP -n auto -m aiohttp .
