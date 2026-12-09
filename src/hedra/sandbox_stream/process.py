@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 from collections.abc import Coroutine, Generator, Mapping, Sequence
 from types import TracebackType
 from typing import Any
@@ -84,19 +85,36 @@ class AsyncProcess:
         replica: int = 0,
         env: Mapping[str, str] | None = None,
         workdir: str | None = None,
+        cwd: str | None = None,
         timeout_seconds: int | None = None,
+        timeout: int | float | None = None,
         secret_names: Sequence[str] | None = None,
     ) -> AsyncProcess:
         """Open a ``SessionService.Exec`` stream and return a running ``AsyncProcess``."""
+        if workdir is not None and cwd is not None:
+            raise ValueError("specify either 'workdir' or 'cwd', not both")
+        if timeout is not None and timeout_seconds is not None:
+            raise ValueError("specify either 'timeout' or 'timeout_seconds', not both")
+        effective_workdir = cwd if cwd is not None else workdir
+        effective_timeout: int | None = None
+        if timeout is not None:
+            if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout < 0:
+                raise ValueError(f"timeout must be a finite number >= 0, got {timeout!r}")
+            effective_timeout = 0 if timeout == 0 else max(1, int(math.ceil(float(timeout))))
+        elif timeout_seconds is not None:
+            if isinstance(timeout_seconds, bool) or timeout_seconds < 0:
+                raise ValueError(f"timeout_seconds must be >= 0, got {timeout_seconds!r}")
+            effective_timeout = timeout_seconds
+
         start_kwargs: dict[str, Any] = {
             "argv": list(argv),
             "tty": False,
             "env": dict(env) if env else {},
         }
-        if workdir:
-            start_kwargs["workdir"] = workdir
-        if timeout_seconds is not None and timeout_seconds > 0:
-            start_kwargs["timeout_seconds"] = timeout_seconds
+        if effective_workdir:
+            start_kwargs["workdir"] = effective_workdir
+        if effective_timeout is not None and effective_timeout > 0:
+            start_kwargs["timeout_seconds"] = effective_timeout
         if secret_names:
             start_kwargs["secret_names"] = list(secret_names)
         start_frame = session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**start_kwargs))

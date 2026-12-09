@@ -24,6 +24,7 @@ import hedra.client
 from hedra import (
     AsyncHedra,
     AsyncSandbox,
+    CommandResult,
     Hedra,
     Image,
     SandboxBuildError,
@@ -32,6 +33,9 @@ from hedra import (
 )
 from hedra.client import (
     AsyncSandbox as ClientAsyncSandbox,
+)
+from hedra.client import (
+    CommandResult as ClientCommandResult,
 )
 from hedra.client import (
     Image as ClientImage,
@@ -47,6 +51,9 @@ from hedra.client import (
 )
 from hedra.sandbox_stream import (
     AsyncSandbox as StreamAsyncSandbox,
+)
+from hedra.sandbox_stream import (
+    CommandResult as StreamCommandResult,
 )
 from hedra.sandbox_stream import (
     ExecResult,
@@ -740,13 +747,23 @@ async def test_sandbox_end_to_end_context_manager_exec_cp_port_forward_and_termi
             assert sb.internet_url == "https://e2e-box.hedra.run"
             assert get_count == 2
 
-            # 1. exec with str shell form & Sequence[str] argv form
+            # 1. exec with str shell form & Sequence[str] argv form returns text-first CommandResult
             r_str = await sb.exec("printf 'from-shell'")
-            assert r_str == ExecResult(exit_code=0, stdout=b"from-shell", stderr=b"", timed_out=False)
+            assert r_str == CommandResult(
+                exit_code=0,
+                stdout="from-shell",
+                stderr="",
+                stdout_bytes=b"from-shell",
+                stderr_bytes=b"",
+                timed_out=False,
+            )
+            assert r_str.ok is True
+            assert r_str.raise_for_status() is r_str
             assert servicer.seen_argv[-1] == ["bash", "-c", "printf 'from-shell'"]
 
             r_argv = await sb.exec(["printf", "from-argv"])
-            assert r_argv.stdout == b"from-argv"
+            assert r_argv.stdout == "from-argv"
+            assert r_argv.stdout_bytes == b"from-argv"
             assert servicer.seen_argv[-1] == ["printf", "from-argv"]
 
             # 2. cp_to & cp_from round-trip
@@ -1187,14 +1204,18 @@ def test_sync_sandbox_and_hedra_create_sandbox_end_to_end(tmp_path: Path) -> Non
             # exec: shell str, bytes stdin, sync iterable stdin, live callback
             out_chunks: list[bytes] = []
             r1 = sb.exec("printf 'sync-hello'", on_stdout=out_chunks.append)
+            assert isinstance(r1, CommandResult)
             assert r1.exit_code == 0
+            assert r1.ok is True
             assert b"".join(out_chunks) == b"sync-hello"
 
             r2 = sb.exec(["cat"], stdin=b"bytes-in")
-            assert r2.stdout == b"bytes-in"
+            assert r2.stdout == "bytes-in"
+            assert r2.stdout_bytes == b"bytes-in"
 
             r3 = sb.exec(["cat"], stdin=[b"iter-", b"in"])
-            assert r3.stdout == b"iter-in"
+            assert r3.stdout == "iter-in"
+            assert r3.stdout_bytes == b"iter-in"
 
             # cp_to / cp_from
             in_file = tmp_path / "in.bin"
@@ -2056,3 +2077,237 @@ async def test_wait_until_active_long_poll_wait_seconds_and_zero_jitter() -> Non
     # 2 intermediate sleeps of ~0.03s -> at least ~0.05s elapsed (no busy-spin)
     assert _time.monotonic() - t1 >= 0.045
     assert fast_calls == 3
+
+
+async def test_exec_result_command_result_and_cwd_timeout_aliases(
+    grpc_broker: tuple[str, _FacadeSessionServicer],
+    tmp_path: Path,
+) -> None:
+    # 1. Exports & result helper semantics
+    assert CommandResult is ClientCommandResult is StreamCommandResult
+    assert hasattr(hedra, "CommandResult")
+
+    ok_exec = ExecResult(exit_code=0, stdout=b"hi \xff", stderr=b"")
+    assert ok_exec.stdout_text == "hi \ufffd"
+    assert ok_exec.stderr_text == ""
+    assert ok_exec.ok is True
+    assert ok_exec.raise_for_status() is ok_exec
+
+    fail_exec = ExecResult(exit_code=7, stdout=b"", stderr=b"boom\n")
+    assert fail_exec.ok is False
+    with pytest.raises(SandboxStreamError) as fail_info:
+        fail_exec.raise_for_status()
+    assert fail_info.value.code == "command_failed"
+    assert "7" in fail_info.value.message and "boom" in fail_info.value.message
+
+    to_exec = ExecResult(exit_code=-1, stdout=b"", stderr=b"", timed_out=True)
+    assert to_exec.ok is False
+    with pytest.raises(SandboxStreamError) as to_info:
+        to_exec.raise_for_status()
+    assert to_info.value.code == "timeout"
+
+    cmd_ok = CommandResult.from_exec_result(ok_exec)
+    assert cmd_ok.stdout == "hi \ufffd"
+    assert cmd_ok.stdout_bytes == b"hi \xff"
+    assert cmd_ok.ok is True
+    assert cmd_ok.raise_for_status() is cmd_ok
+
+    cmd_fail = CommandResult.from_exec_result(fail_exec)
+    assert cmd_fail.ok is False
+    with pytest.raises(SandboxStreamError) as cmd_fail_info:
+        cmd_fail.raise_for_status()
+    assert cmd_fail_info.value.code == "command_failed"
+
+    cmd_to = CommandResult.from_exec_result(to_exec)
+    with pytest.raises(SandboxStreamError) as cmd_to_info:
+        cmd_to.raise_for_status()
+    assert cmd_to_info.value.code == "timeout"
+
+    # 2. cwd / timeout aliases on exec, spawn, exec_tty, and fs.watch + conflict errors
+    broker_url, _servicer = grpc_broker
+    expires = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+    patch_bodies: list[dict[str, Any]] = []
+
+    def http_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        body = json.loads(request.content.decode()) if request.content else {}
+        if request.method == "POST" and path == "/v3/sandboxes":
+            return httpx.Response(
+                201,
+                json={
+                    "id": "sandbox_polish",
+                    "name": "polish",
+                    "status": "active",
+                    "instances": [{"replica": 0, "status": "running", "restarting": False}],
+                },
+            )
+        if request.method == "POST" and path == "/v3/sandboxes/sandbox_polish/session":
+            return httpx.Response(
+                200,
+                json={
+                    "token": "tok",
+                    "broker_url": f"http://{broker_url}",
+                    "expires_at": expires,
+                    "replica": int(request.url.params.get("replica", "0")),
+                },
+            )
+        if request.method == "PATCH" and path == "/v3/sandboxes/sandbox_polish":
+            patch_bodies.append(body)
+            return httpx.Response(
+                200, json={"id": "sandbox_polish", "name": "polish", "status": "active"}
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    client = AsyncHedra(
+        api_key="test-key",
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(http_handler)),
+    )
+    try:
+        # Default image works with zero args on client.create_sandbox()
+        sb = await client.create_sandbox(wait=False)
+        assert sb.id == "sandbox_polish"
+
+        # cwd + timeout accepted on exec
+        res = await sb.exec(["printf", "ok"], cwd="/tmp", timeout=2.5)
+        assert isinstance(res, CommandResult)
+        assert res.stdout == "ok"
+
+        # Conflicting aliases raise ValueError
+        with pytest.raises(ValueError, match="workdir.*cwd"):
+            await sb.exec(["true"], workdir="/a", cwd="/b")
+        with pytest.raises(ValueError, match="timeout.*timeout_seconds"):
+            await sb.exec(["true"], timeout=5, timeout_seconds=5)
+        with pytest.raises(ValueError, match="workdir.*cwd"):
+            async with sb.exec_tty(["sh"], workdir="/a", cwd="/b"):
+                pass
+        with pytest.raises(ValueError, match="timeout.*timeout_seconds"):
+            await sb.spawn(["true"], timeout=1, timeout_seconds=1)
+        with pytest.raises(ValueError, match="timeout.*timeout_seconds"):
+            async for _ in sb.fs.watch("/tmp", timeout=5, timeout_seconds=5):
+                pass
+
+        # set_timeout / set_ttl / set_idle_timeout with int, float, timedelta, datetime, None
+        await sb.set_timeout(300)
+        await sb.set_timeout(timedelta(minutes=10))
+        await sb.set_ttl(60.5)
+        await sb.set_ttl(datetime(2026, 12, 10, 0, 0, 0, tzinfo=timezone.utc))
+        await sb.set_timeout(None)
+        await sb.set_idle_timeout(timedelta(minutes=5))
+        await sb.set_idle_timeout(None)
+
+        assert len(patch_bodies) == 7
+        assert isinstance(patch_bodies[0]["ttl_ends_at"], str)
+        assert isinstance(patch_bodies[1]["ttl_ends_at"], str)
+        assert isinstance(patch_bodies[2]["ttl_ends_at"], str)
+        assert patch_bodies[3] == {"ttl_ends_at": "2026-12-10T00:00:00+00:00"}
+        assert patch_bodies[4] == {"ttl_ends_at": None}
+        assert patch_bodies[5] == {"stop_after_inactive_seconds": 300}
+        assert patch_bodies[6] == {"stop_after_inactive_seconds": None}
+
+        with pytest.raises(ValueError, match="timeout"):
+            await sb.set_timeout(0)
+        with pytest.raises(ValueError, match="idle timeout"):
+            await sb.set_idle_timeout(timedelta(seconds=0))
+
+        # upload / download aliases
+        local_src = tmp_path / "up.txt"
+        local_src.write_bytes(b"alias-bytes")
+        remote_dir = tmp_path / "remote_alias"
+        remote_dir.mkdir()
+        await sb.upload(local_src, str(remote_dir / "up.txt"))
+        assert (remote_dir / "up.txt").read_bytes() == b"alias-bytes"
+        local_dst = tmp_path / "down.txt"
+        await sb.download(str(remote_dir / "up.txt"), local_dst)
+        assert local_dst.read_bytes() == b"alias-bytes"
+
+        # with_replica returns a handle targeting the new replica without mutating self
+        sb_r2 = sb.with_replica(2)
+        assert sb.replica == 0
+        assert sb_r2.replica == 2
+        assert sb_r2.id == sb.id
+        with pytest.raises(ValueError, match="replica"):
+            sb.with_replica(-1)
+    finally:
+        await client.aclose_sandbox_streams()
+
+
+async def test_zero_boilerplate_default_image_and_optional_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[str, str, dict[str, Any]]] = []
+
+    def http_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode()) if request.content else {}
+        seen.append((request.method, request.url.path, body))
+        path = request.url.path
+        if request.method == "POST" and path == "/v3/sandboxes":
+            return httpx.Response(
+                201,
+                json={"id": "sandbox_zb", "name": "zb", "status": "active"},
+            )
+        if request.method == "GET" and path in ("/v3/sandboxes/sandbox_zb", "/v3/sandboxes/zb"):
+            return httpx.Response(
+                200,
+                json={"id": "sandbox_zb", "name": "zb", "status": "active"},
+            )
+        if request.method == "GET" and path == "/v3/sandboxes":
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "sandbox_zb", "name": "zb", "status": "active"}], "next_cursor": None},
+            )
+        if request.method == "GET" and path == "/v3/sandboxes/snapshots":
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "snap_zb", "status": "ready", "image": "reg/zb@sha256:1"}], "next_cursor": None},
+            )
+        if request.method == "DELETE" and path == "/v3/sandboxes/snapshots/snap_zb":
+            return httpx.Response(204)
+        if request.method == "POST" and path == "/v3/sandboxes/builds":
+            return httpx.Response(
+                200,
+                json={"id": "bld_zb", "status": "succeeded", "image": "reg/built@sha256:9"},
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    real_async_hedra = AsyncHedra
+    real_hedra = Hedra
+
+    def make_mock_async_hedra(*args: Any, **kwargs: Any) -> AsyncHedra:
+        kwargs.setdefault("api_key", "env-key")
+        kwargs["httpx_client"] = httpx.AsyncClient(transport=httpx.MockTransport(http_handler))
+        return real_async_hedra(*args, **kwargs)
+
+    def make_mock_hedra(*args: Any, **kwargs: Any) -> Hedra:
+        kwargs.setdefault("api_key", "env-key")
+        kwargs["sandbox_async_client"] = make_mock_async_hedra()
+        return real_hedra(*args, **kwargs)
+
+    monkeypatch.setattr(hedra.client, "AsyncHedra", make_mock_async_hedra)
+    monkeypatch.setattr(hedra.client, "Hedra", make_mock_hedra)
+
+    # Async: zero-argument create uses default image "python:3.12-slim" and lazy AsyncHedra()
+    sb = await AsyncSandbox.create(wait=False)
+    assert sb.id == "sandbox_zb"
+    assert seen[0] == ("POST", "/v3/sandboxes", {"image": "python:3.12-slim", "idle": True})
+
+    # Async: optional client on from_id, from_name, list, list_snapshots, delete_snapshot, Image.build
+    assert (await AsyncSandbox.from_id("sandbox_zb")).id == "sandbox_zb"
+    assert (await AsyncSandbox.from_name("zb")).name == "zb"
+    assert [s.id for s in await AsyncSandbox.list()] == ["sandbox_zb"]
+    assert [s.id for s in await AsyncSandbox.list_snapshots()] == ["snap_zb"]
+    await AsyncSandbox.delete_snapshot("snap_zb")
+    built_ref = await Image.debian_slim("3.12").run_commands("echo ok").build()
+    assert built_ref == "reg/built@sha256:9"
+
+    # Sync: zero-argument create + optional client on from_id, from_name, list, snapshots
+    sb_sync = SyncSandbox.create(wait=False)
+    try:
+        assert sb_sync.id == "sandbox_zb"
+        assert sb_sync.with_replica(1).replica == 1
+        assert SyncSandbox.from_id("sandbox_zb").id == "sandbox_zb"
+        assert SyncSandbox.from_name("zb").name == "zb"
+        assert [s.id for s in SyncSandbox.list()] == ["sandbox_zb"]
+        assert [s.id for s in SyncSandbox.list_snapshots()] == ["snap_zb"]
+        SyncSandbox.delete_snapshot("snap_zb")
+    finally:
+        sb_sync.client.close_sandbox_streams()

@@ -663,7 +663,7 @@ class Image:
 
     async def build(
         self,
-        client: AsyncHedra,
+        client: AsyncHedra | None = None,
         *,
         force: bool = False,
         poll_interval: float = 1.0,
@@ -672,11 +672,18 @@ class Image:
         """Build this image via ``/v3/sandboxes/builds`` and return its OCI reference.
 
         Returns the OCI reference directly without making any network calls when
-        ``self.needs_build`` is ``False``.
+        ``self.needs_build`` is ``False``. When ``client`` is omitted, a default
+        ``AsyncHedra()`` client is created reading ``HEDRA_API_KEY`` from the
+        environment.
         """
         if not self.needs_build:
             assert self._base is not None
             return self._base
+
+        if client is None:
+            from ..client import AsyncHedra
+
+            client = AsyncHedra()
 
         context_uri: str | None = None
         staged_sources = self._collect_staged_sources()

@@ -21,9 +21,9 @@ import zlib
 from collections.abc import AsyncIterable, Coroutine, Generator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import TracebackType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
 
 import httpx
 from ._http import _api_request, _to_dict
@@ -40,7 +40,7 @@ from .stream import (
     AsyncPortForward,
     AsyncSandboxStream,
     AsyncTTYSession,
-    ExecResult,
+    CommandResult,
     OutputCallback,
     _AutoGunzipDecoder,
     _extract_tar,
@@ -55,6 +55,54 @@ if TYPE_CHECKING:
     from ..client import AsyncHedra
 
 _List = list
+
+_DEFAULT_SANDBOX_IMAGE = "python:3.12-slim"
+
+
+def _resolve_async_client(client: AsyncHedra | None) -> AsyncHedra:
+    if client is not None:
+        return client
+    from ..client import AsyncHedra
+
+    return AsyncHedra()
+
+
+def _resolve_timeout_ends_at(
+    value: int | float | timedelta | datetime | None,
+) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, timedelta):
+        secs = value.total_seconds()
+        if not math.isfinite(secs) or secs <= 0:
+            raise ValueError("timeout must be > 0")
+        return datetime.now(timezone.utc) + value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"timeout must be a finite number > 0, got {value!r}")
+        return datetime.now(timezone.utc) + timedelta(seconds=float(value))
+    raise TypeError(
+        f"timeout must be int, float, timedelta, datetime, or None, got {type(value).__name__}"
+    )
+
+
+def _resolve_client_and_id(
+    client_or_id: AsyncHedra | str | None,
+    resource_id: str | None,
+    *,
+    method: str,
+    param_name: str,
+) -> tuple[AsyncHedra, str]:
+    if isinstance(client_or_id, str):
+        if resource_id is not None:
+            raise TypeError(f"{method}() received duplicate {param_name!r} arguments")
+        return _resolve_async_client(None), client_or_id
+    if resource_id is None:
+        raise TypeError(f"{method}() missing required argument: {param_name!r}")
+    return _resolve_async_client(client_or_id), resource_id
+
 
 _TERMINAL_SANDBOX_STATUSES = frozenset(
     {"ended", "failed", "stopping", "stopped", "terminated", "error", "deleted"}
@@ -310,9 +358,9 @@ class AsyncSandbox:
     @classmethod
     def create(
         cls,
-        client: AsyncHedra,
+        client: AsyncHedra | None = None,
         *,
-        image: str | Image,
+        image: str | Image = _DEFAULT_SANDBOX_IMAGE,
         name: str | None = None,
         gpu: str | Sequence[str] | None = None,
         cpu: int | None = None,
@@ -400,9 +448,9 @@ class AsyncSandbox:
     @classmethod
     async def _create(
         cls,
-        client: AsyncHedra,
+        client: AsyncHedra | None = None,
         *,
-        image: str | Image,
+        image: str | Image = _DEFAULT_SANDBOX_IMAGE,
         name: str | None = None,
         gpu: str | Sequence[str] | None = None,
         cpu: int | None = None,
@@ -446,9 +494,12 @@ class AsyncSandbox:
             inbound_cidr_allowlist=inbound_cidr_allowlist,
         )
         normalized_volumes = _normalize_volumes(volumes) if volumes is not None else []
+        resolved_client = _resolve_async_client(client)
 
         if isinstance(image, Image):
-            image_ref = await image.build(client, force=force_build, poll_interval=poll_interval)
+            image_ref = await image.build(
+                resolved_client, force=force_build, poll_interval=poll_interval
+            )
         elif isinstance(image, str) and image.strip():
             image_ref = image
         else:
@@ -521,9 +572,9 @@ class AsyncSandbox:
             payload["replicas"] = replicas
 
         created_data = await _create_sandbox_request(
-            client, payload, idempotency_key=idempotency_key
+            resolved_client, payload, idempotency_key=idempotency_key
         )
-        sandbox = cls(client, created_data, replica=replica)
+        sandbox = cls(resolved_client, created_data, replica=replica)
 
         if wait or tunnel_specs:
             try:
@@ -546,6 +597,7 @@ class AsyncSandbox:
 
         return sandbox
 
+    @overload
     @classmethod
     async def from_id(
         cls,
@@ -553,11 +605,49 @@ class AsyncSandbox:
         sandbox_id: str,
         *,
         replica: int = 0,
-    ) -> AsyncSandbox:
-        """Fetch an existing sandbox by id or name and return an ``AsyncSandbox`` handle."""
-        data = await _get_sandbox_request(client, sandbox_id)
-        return cls(client, data, replica=replica)
+    ) -> AsyncSandbox: ...
 
+    @overload
+    @classmethod
+    async def from_id(
+        cls,
+        client: str,
+        /,
+        *,
+        replica: int = 0,
+    ) -> AsyncSandbox: ...
+
+    @overload
+    @classmethod
+    async def from_id(
+        cls,
+        *,
+        sandbox_id: str,
+        client: AsyncHedra | None = None,
+        replica: int = 0,
+    ) -> AsyncSandbox: ...
+
+    @classmethod
+    async def from_id(
+        cls,
+        client: AsyncHedra | str | None = None,
+        sandbox_id: str | None = None,
+        *,
+        replica: int = 0,
+    ) -> AsyncSandbox:
+        """Fetch an existing sandbox by id or name and return an ``AsyncSandbox`` handle.
+
+        Accepts ``AsyncSandbox.from_id(client, sandbox_id)``,
+        ``AsyncSandbox.from_id(sandbox_id)`` (creating a default ``AsyncHedra()``),
+        or keyword arguments.
+        """
+        resolved_client, resolved_id = _resolve_client_and_id(
+            client, sandbox_id, method="from_id", param_name="sandbox_id"
+        )
+        data = await _get_sandbox_request(resolved_client, resolved_id)
+        return cls(resolved_client, data, replica=replica)
+
+    @overload
     @classmethod
     async def from_name(
         cls,
@@ -565,32 +655,87 @@ class AsyncSandbox:
         name: str,
         *,
         replica: int = 0,
+    ) -> AsyncSandbox: ...
+
+    @overload
+    @classmethod
+    async def from_name(
+        cls,
+        client: str,
+        /,
+        *,
+        replica: int = 0,
+    ) -> AsyncSandbox: ...
+
+    @overload
+    @classmethod
+    async def from_name(
+        cls,
+        *,
+        name: str,
+        client: AsyncHedra | None = None,
+        replica: int = 0,
+    ) -> AsyncSandbox: ...
+
+    @classmethod
+    async def from_name(
+        cls,
+        client: AsyncHedra | str | None = None,
+        name: str | None = None,
+        *,
+        replica: int = 0,
     ) -> AsyncSandbox:
         """Fetch an existing sandbox by name (Modal-style alias for ``from_id``)."""
-        return await cls.from_id(client, name, replica=replica)
+        resolved_client, resolved_name = _resolve_client_and_id(
+            client, name, method="from_name", param_name="name"
+        )
+        return await cls.from_id(resolved_client, resolved_name, replica=replica)
 
     @classmethod
     async def list(
         cls,
-        client: AsyncHedra,
+        client: AsyncHedra | None = None,
         *,
         labels: Mapping[str, str] | None = None,
     ) -> list[AsyncSandbox]:
         """List sandboxes visible to the client's API key (optionally filtered by ``labels``)."""
-        items = await _list_sandboxes_request(client, labels=labels)
-        return [cls(client, item) for item in items]
+        resolved_client = _resolve_async_client(client)
+        items = await _list_sandboxes_request(resolved_client, labels=labels)
+        return [cls(resolved_client, item) for item in items]
 
     @classmethod
-    async def list_snapshots(cls, client: AsyncHedra) -> _List[SandboxSnapshot]:
+    async def list_snapshots(cls, client: AsyncHedra | None = None) -> _List[SandboxSnapshot]:
         """List filesystem snapshots in the workspace."""
-        items = await _list_snapshots_request(client)
+        resolved_client = _resolve_async_client(client)
+        items = await _list_snapshots_request(resolved_client)
         return [_snapshot_from_dict(item) for item in items]
 
+    @overload
     @classmethod
-    async def delete_snapshot(cls, client: AsyncHedra, snapshot_id: str) -> None:
+    async def delete_snapshot(cls, client: AsyncHedra, snapshot_id: str) -> None: ...
+
+    @overload
+    @classmethod
+    async def delete_snapshot(cls, client: str, /) -> None: ...
+
+    @overload
+    @classmethod
+    async def delete_snapshot(
+        cls, *, snapshot_id: str, client: AsyncHedra | None = None
+    ) -> None: ...
+
+    @classmethod
+    async def delete_snapshot(
+        cls,
+        client: AsyncHedra | str | None = None,
+        snapshot_id: str | None = None,
+    ) -> None:
         """Delete a filesystem snapshot (idempotent on 404)."""
+        resolved_client, resolved_id = _resolve_client_and_id(
+            client, snapshot_id, method="delete_snapshot", param_name="snapshot_id"
+        )
         try:
-            await _delete_snapshot_request(client, snapshot_id)
+            await _delete_snapshot_request(resolved_client, resolved_id)
         except SandboxStreamError as exc:
             if exc.code == "not_found" or exc.details.get("http_status") == 404:
                 return
@@ -669,6 +814,12 @@ class AsyncSandbox:
     def fs(self) -> AsyncSandboxFilesystem:
         """Native gRPC ``Fs*`` filesystem client for this sandbox."""
         return self.stream.fs
+
+    def with_replica(self, replica: int) -> AsyncSandbox:
+        """Return a new ``AsyncSandbox`` handle bound to ``replica`` on the same sandbox."""
+        if isinstance(replica, bool) or not isinstance(replica, int) or replica < 0:
+            raise ValueError(f"replica must be a non-negative integer, got {replica!r}")
+        return AsyncSandbox(self._client, dict(self._data), replica=replica)
 
     # ------------------------------------------------------------ lifecycle
 
@@ -863,13 +1014,37 @@ class AsyncSandbox:
         self._data = await _update_sandbox_request(self._client, self.id, patch)
         return self
 
-    async def set_ttl(self, ttl_ends_at: datetime | None) -> AsyncSandbox:
-        """Update or clear the sandbox's end time via ``PATCH /sandboxes/{id}``."""
-        return await self.update(ttl_ends_at=ttl_ends_at)
+    async def set_timeout(
+        self,
+        timeout: int | float | timedelta | datetime | None,
+    ) -> AsyncSandbox:
+        """Update or clear the sandbox's lifetime via ``PATCH /sandboxes/{id}``.
 
-    async def set_idle_timeout(self, seconds: int | None) -> AsyncSandbox:
+        Accepts relative seconds (``int``/``float``), a ``timedelta``, an
+        absolute ``datetime``, or ``None`` to clear the end time.
+        """
+        return await self.update(ttl_ends_at=_resolve_timeout_ends_at(timeout))
+
+    async def set_ttl(
+        self,
+        ttl_ends_at: int | float | timedelta | datetime | None,
+    ) -> AsyncSandbox:
+        """Update or clear the sandbox's end time (delegates to ``set_timeout``)."""
+        return await self.set_timeout(ttl_ends_at)
+
+    async def set_idle_timeout(self, seconds: int | timedelta | None) -> AsyncSandbox:
         """Update or clear ``stop_after_inactive_seconds`` via ``PATCH /sandboxes/{id}``."""
-        return await self.update(stop_after_inactive_seconds=seconds)
+        resolved: int | None
+        if isinstance(seconds, timedelta):
+            total = seconds.total_seconds()
+            if not math.isfinite(total) or total <= 0:
+                raise ValueError("idle timeout must be > 0")
+            resolved = max(1, int(math.ceil(total)))
+        elif isinstance(seconds, bool):
+            raise ValueError(f"idle timeout must be an int, timedelta, or None, got {seconds!r}")
+        else:
+            resolved = seconds
+        return await self.update(stop_after_inactive_seconds=resolved)
 
     async def set_labels(self, labels: Mapping[str, str]) -> AsyncSandbox:
         """Replace sandbox labels via ``PATCH /sandboxes/{id}`` (pass ``{}`` to clear)."""
@@ -1073,24 +1248,29 @@ class AsyncSandbox:
         on_stdout: OutputCallback | None = None,
         on_stderr: OutputCallback | None = None,
         workdir: str | None = None,
+        cwd: str | None = None,
         timeout_seconds: int | None = None,
+        timeout: int | float | None = None,
         secret_names: Sequence[str] | None = None,
-    ) -> ExecResult:
-        """Run a command inside the sandbox.
+    ) -> CommandResult:
+        """Run a command inside the sandbox and return a text-first ``CommandResult``.
 
         Passing a ``str`` executes it via ``["bash", "-c", argv]``; passing a
         sequence of strings executes it directly as ``argv``.
         """
-        return await self.stream.exec(
+        raw = await self.stream.exec(
             _normalize_argv(argv),
             env=env,
             stdin=stdin,
             on_stdout=on_stdout,
             on_stderr=on_stderr,
             workdir=workdir,
+            cwd=cwd,
             timeout_seconds=timeout_seconds,
+            timeout=timeout,
             secret_names=secret_names,
         )
+        return CommandResult.from_exec_result(raw)
 
     def exec_tty(
         self,
@@ -1100,7 +1280,9 @@ class AsyncSandbox:
         rows: int = 24,
         cols: int = 80,
         workdir: str | None = None,
+        cwd: str | None = None,
         timeout_seconds: int | None = None,
+        timeout: int | float | None = None,
         secret_names: Sequence[str] | None = None,
     ) -> AbstractAsyncContextManager[AsyncTTYSession]:
         """Open an interactive PTY session as an async context manager."""
@@ -1110,7 +1292,9 @@ class AsyncSandbox:
             rows=rows,
             cols=cols,
             workdir=workdir,
+            cwd=cwd,
             timeout_seconds=timeout_seconds,
+            timeout=timeout,
             secret_names=secret_names,
         )
 
@@ -1120,7 +1304,9 @@ class AsyncSandbox:
         *,
         env: Mapping[str, str] | None = None,
         workdir: str | None = None,
+        cwd: str | None = None,
         timeout_seconds: int | None = None,
+        timeout: int | float | None = None,
         secret_names: Sequence[str] | None = None,
     ) -> _AsyncProcessSpawnContext:
         """Spawn a detached live process inside the sandbox."""
@@ -1128,7 +1314,9 @@ class AsyncSandbox:
             _normalize_argv(argv),
             env=env,
             workdir=workdir,
+            cwd=cwd,
             timeout_seconds=timeout_seconds,
+            timeout=timeout,
             secret_names=secret_names,
         )
 
@@ -1200,6 +1388,42 @@ class AsyncSandbox:
             if transferred:
                 return
         await self.stream.cp_from(remote_path, local_path, compress=compress)
+
+    async def upload(
+        self,
+        local_path: str | os.PathLike[str],
+        remote_path: str,
+        *,
+        compress: bool = True,
+        use_blob_transfer: bool = False,
+        blob_threshold_bytes: int = 4 << 20,
+    ) -> None:
+        """Alias for ``cp_to(...)``."""
+        await self.cp_to(
+            local_path,
+            remote_path,
+            compress=compress,
+            use_blob_transfer=use_blob_transfer,
+            blob_threshold_bytes=blob_threshold_bytes,
+        )
+
+    async def download(
+        self,
+        remote_path: str,
+        local_path: str | os.PathLike[str],
+        *,
+        compress: bool = True,
+        use_blob_transfer: bool = False,
+        blob_threshold_bytes: int = 4 << 20,
+    ) -> None:
+        """Alias for ``cp_from(...)``."""
+        await self.cp_from(
+            remote_path,
+            local_path,
+            compress=compress,
+            use_blob_transfer=use_blob_transfer,
+            blob_threshold_bytes=blob_threshold_bytes,
+        )
 
     async def _try_blob_cp_to(
         self,

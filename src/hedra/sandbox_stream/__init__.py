@@ -33,6 +33,7 @@ from .stream import (
     AsyncPortForward,
     AsyncSandboxStream,
     AsyncTTYSession,
+    CommandResult,
     ExecResult,
     OutputCallback,
 )
@@ -55,6 +56,7 @@ __all__ = [
     "AsyncSandboxSessionManager",
     "AsyncSandboxStream",
     "AsyncTTYSession",
+    "CommandResult",
     "ExecResult",
     "FileInfo",
     "FileWatchEvent",

@@ -17,21 +17,22 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, overload
 
 from .filesystem import AsyncSandboxFile, AsyncSandboxFilesystem, FileInfo, FileWatchEvent
 from .image import Image
 from .process import AsyncProcess, AsyncProcessStream
 from .sandbox import (
+    _DEFAULT_SANDBOX_IMAGE,
     _UNSET,
     AsyncSandbox,
     SandboxConnectToken,
     SandboxSnapshot,
     SandboxTunnel,
 )
-from .stream import AsyncPortForward, ExecResult
+from .stream import AsyncPortForward, CommandResult
 
 if TYPE_CHECKING:
     from ..client import AsyncHedra, Hedra
@@ -321,13 +322,15 @@ class SyncSandboxFilesystem:
         *,
         recursive: bool = False,
         filter: Sequence[str] | None = None,
-        timeout_seconds: int = 0,
+        timeout_seconds: int | None = None,
+        timeout: int | float | None = None,
     ) -> Iterator[FileWatchEvent]:
         agen: Any = self._inner.watch(
             path,
             recursive=recursive,
             filter=filter,
             timeout_seconds=timeout_seconds,
+            timeout=timeout,
         )
         try:
             while True:
@@ -451,9 +454,9 @@ class SyncSandbox:
     @classmethod
     def create(
         cls,
-        client: Hedra,
+        client: Hedra | None = None,
         *,
-        image: str | Image,
+        image: str | Image = _DEFAULT_SANDBOX_IMAGE,
         name: str | None = None,
         gpu: str | Sequence[str] | None = None,
         cpu: int | None = None,
@@ -488,7 +491,8 @@ class SyncSandbox:
         idempotency_key: str | None = None,
     ) -> SyncSandbox:
         """Create a sandbox (building ``Image`` first if needed) and optionally wait until active."""
-        runner, async_client = _get_sync_bridge(client)
+        resolved_client = _resolve_sync_client(client)
+        runner, async_client = _get_sync_bridge(resolved_client)
         inner = runner.run(
             AsyncSandbox._create(
                 async_client,
@@ -527,8 +531,9 @@ class SyncSandbox:
                 idempotency_key=idempotency_key,
             )
         )
-        return cls(client, runner, inner)
+        return cls(resolved_client, runner, inner)
 
+    @overload
     @classmethod
     def from_id(
         cls,
@@ -536,12 +541,45 @@ class SyncSandbox:
         sandbox_id: str,
         *,
         replica: int = 0,
+    ) -> SyncSandbox: ...
+
+    @overload
+    @classmethod
+    def from_id(
+        cls,
+        client: str,
+        /,
+        *,
+        replica: int = 0,
+    ) -> SyncSandbox: ...
+
+    @overload
+    @classmethod
+    def from_id(
+        cls,
+        *,
+        sandbox_id: str,
+        client: Hedra | None = None,
+        replica: int = 0,
+    ) -> SyncSandbox: ...
+
+    @classmethod
+    def from_id(
+        cls,
+        client: Hedra | str | None = None,
+        sandbox_id: str | None = None,
+        *,
+        replica: int = 0,
     ) -> SyncSandbox:
         """Fetch an existing sandbox by id or name and return a ``SyncSandbox`` handle."""
-        runner, async_client = _get_sync_bridge(client)
-        inner = runner.run(AsyncSandbox.from_id(async_client, sandbox_id, replica=replica))
-        return cls(client, runner, inner)
+        resolved_client, resolved_id = _resolve_sync_client_and_id(
+            client, sandbox_id, method="from_id", param_name="sandbox_id"
+        )
+        runner, async_client = _get_sync_bridge(resolved_client)
+        inner = runner.run(AsyncSandbox.from_id(async_client, resolved_id, replica=replica))
+        return cls(resolved_client, runner, inner)
 
+    @overload
     @classmethod
     def from_name(
         cls,
@@ -549,33 +587,88 @@ class SyncSandbox:
         name: str,
         *,
         replica: int = 0,
+    ) -> SyncSandbox: ...
+
+    @overload
+    @classmethod
+    def from_name(
+        cls,
+        client: str,
+        /,
+        *,
+        replica: int = 0,
+    ) -> SyncSandbox: ...
+
+    @overload
+    @classmethod
+    def from_name(
+        cls,
+        *,
+        name: str,
+        client: Hedra | None = None,
+        replica: int = 0,
+    ) -> SyncSandbox: ...
+
+    @classmethod
+    def from_name(
+        cls,
+        client: Hedra | str | None = None,
+        name: str | None = None,
+        *,
+        replica: int = 0,
     ) -> SyncSandbox:
         """Fetch an existing sandbox by name (Modal-style alias for ``from_id``)."""
-        return cls.from_id(client, name, replica=replica)
+        resolved_client, resolved_name = _resolve_sync_client_and_id(
+            client, name, method="from_name", param_name="name"
+        )
+        return cls.from_id(resolved_client, resolved_name, replica=replica)
 
     @classmethod
     def list(
         cls,
-        client: Hedra,
+        client: Hedra | None = None,
         *,
         labels: Mapping[str, str] | None = None,
     ) -> list[SyncSandbox]:
         """List sandboxes visible to the client's API key (optionally filtered by ``labels``)."""
-        runner, async_client = _get_sync_bridge(client)
+        resolved_client = _resolve_sync_client(client)
+        runner, async_client = _get_sync_bridge(resolved_client)
         inners = runner.run(AsyncSandbox.list(async_client, labels=labels))
-        return [cls(client, runner, inner) for inner in inners]
+        return [cls(resolved_client, runner, inner) for inner in inners]
 
     @classmethod
-    def list_snapshots(cls, client: Hedra) -> _List[SandboxSnapshot]:
+    def list_snapshots(cls, client: Hedra | None = None) -> _List[SandboxSnapshot]:
         """List filesystem snapshots in the workspace."""
-        runner, async_client = _get_sync_bridge(client)
+        resolved_client = _resolve_sync_client(client)
+        runner, async_client = _get_sync_bridge(resolved_client)
         return runner.run(AsyncSandbox.list_snapshots(async_client))
 
+    @overload
     @classmethod
-    def delete_snapshot(cls, client: Hedra, snapshot_id: str) -> None:
+    def delete_snapshot(cls, client: Hedra, snapshot_id: str) -> None: ...
+
+    @overload
+    @classmethod
+    def delete_snapshot(cls, client: str, /) -> None: ...
+
+    @overload
+    @classmethod
+    def delete_snapshot(
+        cls, *, snapshot_id: str, client: Hedra | None = None
+    ) -> None: ...
+
+    @classmethod
+    def delete_snapshot(
+        cls,
+        client: Hedra | str | None = None,
+        snapshot_id: str | None = None,
+    ) -> None:
         """Delete a filesystem snapshot (idempotent on 404)."""
-        runner, async_client = _get_sync_bridge(client)
-        runner.run(AsyncSandbox.delete_snapshot(async_client, snapshot_id))
+        resolved_client, resolved_id = _resolve_sync_client_and_id(
+            client, snapshot_id, method="delete_snapshot", param_name="snapshot_id"
+        )
+        runner, async_client = _get_sync_bridge(resolved_client)
+        runner.run(AsyncSandbox.delete_snapshot(async_client, resolved_id))
 
     # ------------------------------------------------------------ properties
 
@@ -631,6 +724,10 @@ class SyncSandbox:
             self._fs = SyncSandboxFilesystem(self._runner, self._inner.fs)
         return self._fs
 
+    def with_replica(self, replica: int) -> SyncSandbox:
+        """Return a new ``SyncSandbox`` handle bound to ``replica`` on the same sandbox."""
+        return SyncSandbox(self._client, self._runner, self._inner.with_replica(replica))
+
     # ------------------------------------------------------------ lifecycle
 
     def refresh(self) -> SyncSandbox:
@@ -678,12 +775,22 @@ class SyncSandbox:
         )
         return self
 
-    def set_ttl(self, ttl_ends_at: datetime | None) -> SyncSandbox:
-        """Update or clear the sandbox's end time via ``PATCH /sandboxes/{id}``."""
-        self._runner.run(self._inner.set_ttl(ttl_ends_at))
+    def set_timeout(
+        self,
+        timeout: int | float | timedelta | datetime | None,
+    ) -> SyncSandbox:
+        """Update or clear the sandbox's lifetime via ``PATCH /sandboxes/{id}``."""
+        self._runner.run(self._inner.set_timeout(timeout))
         return self
 
-    def set_idle_timeout(self, seconds: int | None) -> SyncSandbox:
+    def set_ttl(
+        self,
+        ttl_ends_at: int | float | timedelta | datetime | None,
+    ) -> SyncSandbox:
+        """Update or clear the sandbox's end time (delegates to ``set_timeout``)."""
+        return self.set_timeout(ttl_ends_at)
+
+    def set_idle_timeout(self, seconds: int | timedelta | None) -> SyncSandbox:
         """Update or clear ``stop_after_inactive_seconds`` via ``PATCH /sandboxes/{id}``."""
         self._runner.run(self._inner.set_idle_timeout(seconds))
         return self
@@ -807,10 +914,12 @@ class SyncSandbox:
         on_stdout: Callable[[bytes], None] | None = None,
         on_stderr: Callable[[bytes], None] | None = None,
         workdir: str | None = None,
+        cwd: str | None = None,
         timeout_seconds: int | None = None,
+        timeout: int | float | None = None,
         secret_names: Sequence[str] | None = None,
-    ) -> ExecResult:
-        """Run a command inside the sandbox synchronously."""
+    ) -> CommandResult:
+        """Run a command inside the sandbox synchronously and return a ``CommandResult``."""
         async_stdin: Any = None
         if stdin is not None:
             if isinstance(stdin, str):
@@ -828,7 +937,9 @@ class SyncSandbox:
                 on_stdout=on_stdout,
                 on_stderr=on_stderr,
                 workdir=workdir,
+                cwd=cwd,
                 timeout_seconds=timeout_seconds,
+                timeout=timeout,
                 secret_names=secret_names,
             )
         )
@@ -839,7 +950,9 @@ class SyncSandbox:
         *,
         env: Mapping[str, str] | None = None,
         workdir: str | None = None,
+        cwd: str | None = None,
         timeout_seconds: int | None = None,
+        timeout: int | float | None = None,
         secret_names: Sequence[str] | None = None,
     ) -> SyncProcess:
         """Spawn a detached live process inside the sandbox."""
@@ -848,7 +961,9 @@ class SyncSandbox:
                 argv,
                 env=env,
                 workdir=workdir,
+                cwd=cwd,
                 timeout_seconds=timeout_seconds,
+                timeout=timeout,
                 secret_names=secret_names,
             )._coro
         )
@@ -910,6 +1025,42 @@ class SyncSandbox:
             )
         )
 
+    def upload(
+        self,
+        local_path: str | os.PathLike[str],
+        remote_path: str,
+        *,
+        compress: bool = True,
+        use_blob_transfer: bool = False,
+        blob_threshold_bytes: int = 4 << 20,
+    ) -> None:
+        """Alias for ``cp_to(...)``."""
+        self.cp_to(
+            local_path,
+            remote_path,
+            compress=compress,
+            use_blob_transfer=use_blob_transfer,
+            blob_threshold_bytes=blob_threshold_bytes,
+        )
+
+    def download(
+        self,
+        remote_path: str,
+        local_path: str | os.PathLike[str],
+        *,
+        compress: bool = True,
+        use_blob_transfer: bool = False,
+        blob_threshold_bytes: int = 4 << 20,
+    ) -> None:
+        """Alias for ``cp_from(...)``."""
+        self.cp_from(
+            remote_path,
+            local_path,
+            compress=compress,
+            use_blob_transfer=use_blob_transfer,
+            blob_threshold_bytes=blob_threshold_bytes,
+        )
+
     def port_forward(
         self,
         remote_port: int,
@@ -940,6 +1091,30 @@ class SyncSandbox:
 
     def __repr__(self) -> str:
         return f"<SyncSandbox id={self.id!r} name={self.name!r} status={self.status!r}>"
+
+
+def _resolve_sync_client(client: Hedra | None) -> Hedra:
+    if client is not None:
+        return client
+    from ..client import Hedra
+
+    return Hedra()
+
+
+def _resolve_sync_client_and_id(
+    client_or_id: Hedra | str | None,
+    resource_id: str | None,
+    *,
+    method: str,
+    param_name: str,
+) -> tuple[Hedra, str]:
+    if isinstance(client_or_id, str):
+        if resource_id is not None:
+            raise TypeError(f"{method}() received duplicate {param_name!r} arguments")
+        return _resolve_sync_client(None), client_or_id
+    if resource_id is None:
+        raise TypeError(f"{method}() missing required argument: {param_name!r}")
+    return _resolve_sync_client(client_or_id), resource_id
 
 
 def _get_sync_bridge(client: Hedra) -> tuple[_SyncLoopRunner, AsyncHedra]:

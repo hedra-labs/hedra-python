@@ -27,6 +27,7 @@ from .sandbox_stream import (
     AsyncSandboxSessionManager,
     AsyncSandboxStream,
     AsyncTTYSession,
+    CommandResult,
     ExecResult,
     FileInfo,
     FileWatchEvent,
@@ -60,6 +61,7 @@ __all__ = [
     "AsyncSandboxSessionManager",
     "AsyncSandboxStream",
     "AsyncTTYSession",
+    "CommandResult",
     "ExecResult",
     "FileInfo",
     "FileWatchEvent",
@@ -201,7 +203,7 @@ class Hedra(BaseHedra):
     def create_sandbox(
         self,
         *,
-        image: typing.Union[str, Image],
+        image: typing.Union[str, Image] = "python:3.12-slim",
         name: typing.Optional[str] = None,
         gpu: typing.Optional[typing.Union[str, typing.Sequence[str]]] = None,
         cpu: typing.Optional[int] = None,
@@ -381,7 +383,7 @@ class AsyncHedra(AsyncBaseHedra):
     def create_sandbox(
         self,
         *,
-        image: typing.Union[str, Image],
+        image: typing.Union[str, Image] = "python:3.12-slim",
         name: typing.Optional[str] = None,
         gpu: typing.Optional[typing.Union[str, typing.Sequence[str]]] = None,
         cpu: typing.Optional[int] = None,

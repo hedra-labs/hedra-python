@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 from collections.abc import AsyncIterator, Coroutine, Generator, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -556,12 +557,22 @@ class AsyncSandboxFilesystem:
         *,
         recursive: bool = False,
         filter: Sequence[str] | None = None,
-        timeout_seconds: int = 0,
+        timeout_seconds: int | None = None,
+        timeout: int | float | None = None,
     ) -> AsyncIterator[FileWatchEvent]:
         """Yield live ``FileWatchEvent`` notifications under ``path``."""
         clean = _check_abs_path(path)
-        if timeout_seconds < 0:
-            raise ValueError("timeout_seconds must be >= 0")
+        if timeout is not None and timeout_seconds is not None:
+            raise ValueError("specify either 'timeout' or 'timeout_seconds', not both")
+        effective_timeout = 0
+        if timeout is not None:
+            if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout < 0:
+                raise ValueError(f"timeout must be a finite number >= 0, got {timeout!r}")
+            effective_timeout = 0 if timeout == 0 else max(1, int(math.ceil(float(timeout))))
+        elif timeout_seconds is not None:
+            if isinstance(timeout_seconds, bool) or timeout_seconds < 0:
+                raise ValueError("timeout_seconds must be >= 0")
+            effective_timeout = timeout_seconds
 
         enum_filter: list[int] = []
         if filter is not None:
@@ -577,7 +588,7 @@ class AsyncSandboxFilesystem:
             path=clean,
             recursive=recursive,
             filter=enum_filter,
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=effective_timeout,
         )
         stale_token: str | None = None
         for attempt in range(2):

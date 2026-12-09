@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import inspect
 import io
+import math
 import os
 import posixpath
 import queue
@@ -80,14 +81,118 @@ _ERR_NO_TAR = "the image has no `tar`; `cp` needs GNU tar and `sh` in the image"
 OutputCallback = Callable[[bytes], Awaitable[None] | None]
 
 
+def _resolve_workdir(workdir: str | None, cwd: str | None) -> str | None:
+    if workdir is not None and cwd is not None:
+        raise ValueError("specify either 'workdir' or 'cwd', not both")
+    return cwd if cwd is not None else workdir
+
+
+def _resolve_timeout_seconds(
+    timeout_seconds: int | None,
+    timeout: int | float | None,
+) -> int | None:
+    if timeout is not None and timeout_seconds is not None:
+        raise ValueError("specify either 'timeout' or 'timeout_seconds', not both")
+    if timeout is not None:
+        if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout < 0:
+            raise ValueError(f"timeout must be a finite number >= 0, got {timeout!r}")
+        if timeout == 0:
+            return 0
+        return max(1, int(math.ceil(float(timeout))))
+    if timeout_seconds is not None:
+        if isinstance(timeout_seconds, bool) or timeout_seconds < 0:
+            raise ValueError(f"timeout_seconds must be >= 0, got {timeout_seconds!r}")
+        return timeout_seconds
+    return None
+
+
 @dataclass(frozen=True)
 class ExecResult:
-    """Outcome of a command executed inside a sandbox."""
+    """Low-level binary outcome of a command executed over ``AsyncSandboxStream.exec``."""
 
     exit_code: int
     stdout: bytes
     stderr: bytes
     timed_out: bool = False
+
+    @property
+    def stdout_text(self) -> str:
+        """UTF-8 decoded ``stdout`` (replacing invalid byte sequences)."""
+        return self.stdout.decode("utf-8", errors="replace")
+
+    @property
+    def stderr_text(self) -> str:
+        """UTF-8 decoded ``stderr`` (replacing invalid byte sequences)."""
+        return self.stderr.decode("utf-8", errors="replace")
+
+    @property
+    def ok(self) -> bool:
+        """``True`` when the command exited with status 0 and did not time out."""
+        return self.exit_code == 0 and not self.timed_out
+
+    def raise_for_status(self) -> ExecResult:
+        """Raise ``SandboxStreamError`` if the command failed or timed out, else return ``self``."""
+        if self.ok:
+            return self
+        if self.timed_out:
+            raise SandboxStreamError(
+                "timeout",
+                f"command timed out (exit_code={self.exit_code})",
+                {"exit_code": self.exit_code, "timed_out": True},
+            )
+        detail = self.stderr_text.strip()
+        suffix = f": {detail}" if detail else ""
+        raise SandboxStreamError(
+            "command_failed",
+            f"command exited with code {self.exit_code}{suffix}",
+            {"exit_code": self.exit_code, "timed_out": False},
+        )
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    """Text-first outcome returned by ``AsyncSandbox.exec`` and ``SyncSandbox.exec``."""
+
+    exit_code: int
+    stdout: str
+    stderr: str
+    stdout_bytes: bytes
+    stderr_bytes: bytes
+    timed_out: bool = False
+
+    @classmethod
+    def from_exec_result(cls, result: ExecResult) -> CommandResult:
+        return cls(
+            exit_code=result.exit_code,
+            stdout=result.stdout_text,
+            stderr=result.stderr_text,
+            stdout_bytes=result.stdout,
+            stderr_bytes=result.stderr,
+            timed_out=result.timed_out,
+        )
+
+    @property
+    def ok(self) -> bool:
+        """``True`` when the command exited with status 0 and did not time out."""
+        return self.exit_code == 0 and not self.timed_out
+
+    def raise_for_status(self) -> CommandResult:
+        """Raise ``SandboxStreamError`` if the command failed or timed out, else return ``self``."""
+        if self.ok:
+            return self
+        if self.timed_out:
+            raise SandboxStreamError(
+                "timeout",
+                f"command timed out (exit_code={self.exit_code})",
+                {"exit_code": self.exit_code, "timed_out": True},
+            )
+        detail = self.stderr.strip()
+        suffix = f": {detail}" if detail else ""
+        raise SandboxStreamError(
+            "command_failed",
+            f"command exited with code {self.exit_code}{suffix}",
+            {"exit_code": self.exit_code, "timed_out": False},
+        )
 
 
 class AsyncTTYSession:
@@ -932,7 +1037,9 @@ class AsyncSandboxStream:
         on_stdout: OutputCallback | None = None,
         on_stderr: OutputCallback | None = None,
         workdir: str | None = None,
+        cwd: str | None = None,
         timeout_seconds: int | None = None,
+        timeout: int | float | None = None,
         secret_names: Sequence[str] | None = None,
     ) -> ExecResult:
         """Run ``argv`` inside the sandbox over ``SessionService.Exec``.
@@ -941,6 +1048,9 @@ class AsyncSandboxStream:
         live to the callback instead of being buffered in
         ``ExecResult.stdout`` / ``ExecResult.stderr``.
         """
+        effective_workdir = _resolve_workdir(workdir, cwd)
+        effective_timeout = _resolve_timeout_seconds(timeout_seconds, timeout)
+
         stdin_bytes: bytes | None = None
         stdin_stream: AsyncIterable[bytes] | None = None
         if stdin is not None:
@@ -960,10 +1070,10 @@ class AsyncSandboxStream:
             "tty": False,
             "env": dict(env) if env else {},
         }
-        if workdir:
-            start_kwargs["workdir"] = workdir
-        if timeout_seconds is not None and timeout_seconds > 0:
-            start_kwargs["timeout_seconds"] = timeout_seconds
+        if effective_workdir:
+            start_kwargs["workdir"] = effective_workdir
+        if effective_timeout is not None and effective_timeout > 0:
+            start_kwargs["timeout_seconds"] = effective_timeout
         if secret_names:
             start_kwargs["secret_names"] = list(secret_names)
         start_frame = session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**start_kwargs))
@@ -1110,12 +1220,16 @@ class AsyncSandboxStream:
         rows: int = 24,
         cols: int = 80,
         workdir: str | None = None,
+        cwd: str | None = None,
         timeout_seconds: int | None = None,
+        timeout: int | float | None = None,
         secret_names: Sequence[str] | None = None,
     ) -> AsyncIterator[AsyncTTYSession]:
         """Open an interactive PTY session as an async context manager."""
         if rows <= 0 or cols <= 0:
             raise ValueError("rows and cols must be positive integers")
+        effective_workdir = _resolve_workdir(workdir, cwd)
+        effective_timeout = _resolve_timeout_seconds(timeout_seconds, timeout)
 
         start_kwargs: dict[str, Any] = {
             "argv": list(argv),
@@ -1124,10 +1238,10 @@ class AsyncSandboxStream:
             "rows": rows,
             "cols": cols,
         }
-        if workdir:
-            start_kwargs["workdir"] = workdir
-        if timeout_seconds is not None and timeout_seconds > 0:
-            start_kwargs["timeout_seconds"] = timeout_seconds
+        if effective_workdir:
+            start_kwargs["workdir"] = effective_workdir
+        if effective_timeout is not None and effective_timeout > 0:
+            start_kwargs["timeout_seconds"] = effective_timeout
         if secret_names:
             start_kwargs["secret_names"] = list(secret_names)
         start_frame = session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**start_kwargs))
@@ -1530,10 +1644,14 @@ class AsyncSandboxStream:
         *,
         env: Mapping[str, str] | None = None,
         workdir: str | None = None,
+        cwd: str | None = None,
         timeout_seconds: int | None = None,
+        timeout: int | float | None = None,
         secret_names: Sequence[str] | None = None,
     ) -> _AsyncProcessSpawnContext:
         """Spawn a detached live process over ``SessionService.Exec``."""
+        effective_workdir = _resolve_workdir(workdir, cwd)
+        effective_timeout = _resolve_timeout_seconds(timeout_seconds, timeout)
         return _AsyncProcessSpawnContext(
             AsyncProcess.start(
                 self._manager,
@@ -1541,8 +1659,8 @@ class AsyncSandboxStream:
                 argv,
                 replica=self._replica,
                 env=env,
-                workdir=workdir,
-                timeout_seconds=timeout_seconds,
+                workdir=effective_workdir,
+                timeout_seconds=effective_timeout,
                 secret_names=secret_names,
             )
         )
@@ -1569,6 +1687,7 @@ __all__ = [
     "AsyncPortForward",
     "AsyncSandboxStream",
     "AsyncTTYSession",
+    "CommandResult",
     "ExecResult",
     "OutputCallback",
 ]
