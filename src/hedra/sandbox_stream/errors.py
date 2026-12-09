@@ -64,6 +64,28 @@ class SandboxUnreachableError(SandboxStreamError):
         super().__init__("unreachable", message, details)
 
 
+class SandboxBuildError(SandboxStreamError):
+    """A sandbox image build failed, timed out, or was cancelled."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        build_id: str | None = None,
+        log_tail: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        merged: dict[str, Any] = dict(details) if details is not None else {}
+        if build_id is not None:
+            merged.setdefault("build_id", build_id)
+        if log_tail is not None:
+            merged.setdefault("log_tail", log_tail)
+        super().__init__(code, message, merged or None)
+        self.build_id: str | None = build_id
+        self.log_tail: str | None = log_tail
+
+
 def _from_rpc(exc: grpc.aio.AioRpcError) -> SandboxStreamError:
     """Decode a ``grpc.aio.AioRpcError`` into a ``SandboxStreamError``.
 
@@ -127,6 +149,7 @@ def _from_rpc(exc: grpc.aio.AioRpcError) -> SandboxStreamError:
 
 
 __all__ = [
+    "SandboxBuildError",
     "SandboxDisconnectedError",
     "SandboxStreamError",
     "SandboxUnreachableError",

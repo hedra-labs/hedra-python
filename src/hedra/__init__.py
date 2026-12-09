@@ -1342,6 +1342,7 @@ if typing.TYPE_CHECKING:
     from . import billing, files, jobs, keys, log_drains, models, run_a_model, tokens, webhooks
     from ._default_clients import DefaultAioHttpClient, DefaultAsyncHttpxClient
     from .client import AsyncHedra, Hedra
+    from .sandbox_stream import Image, Sandbox, SandboxBuildError
     from .environment import HedraEnvironment
     from .jobs import JobsStreamResponse
     from .version import __version__
@@ -1380,6 +1381,7 @@ _dynamic_imports: typing.Dict[str, str] = {
     "GatewayTimeoutError": ".errors",
     "Hedra": ".client",
     "HedraEnvironment": ".environment",
+    "Image": ".sandbox_stream",
     "InputCreatifyAurora": ".types",
     "InputCreatifyAuroraAudio": ".types",
     "InputCreatifyAuroraAudioAsset": ".types",
@@ -2658,6 +2660,8 @@ _dynamic_imports: typing.Dict[str, str] = {
     "OutputStatus": ".types",
     "PaymentRequiredError": ".errors",
     "ResultResponse": ".types",
+    "Sandbox": ".sandbox_stream",
+    "SandboxBuildError": ".sandbox_stream",
     "SandboxCreator": ".types",
     "ServiceUnavailableError": ".errors",
     "StatusResponse": ".types",
@@ -2756,6 +2760,7 @@ __all__ = [
     "GatewayTimeoutError",
     "Hedra",
     "HedraEnvironment",
+    "Image",
     "InputCreatifyAurora",
     "InputCreatifyAuroraAudio",
     "InputCreatifyAuroraAudioAsset",
@@ -4034,6 +4039,8 @@ __all__ = [
     "OutputStatus",
     "PaymentRequiredError",
     "ResultResponse",
+    "Sandbox",
+    "SandboxBuildError",
     "SandboxCreator",
     "ServiceUnavailableError",
     "StatusResponse",

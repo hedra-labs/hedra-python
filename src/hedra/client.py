@@ -21,11 +21,15 @@ from .sandbox_stream import (
     AsyncSandboxStream,
     AsyncTTYSession,
     ExecResult,
+    Image,
+    Sandbox,
+    SandboxBuildError,
     SandboxDisconnectedError,
     SandboxStreamError,
     SandboxUnreachableError,
     SessionCredentials,
 )
+from .sandbox_stream.sandbox import _SandboxCreateContext
 
 __all__ = [
     "AsyncHedra",
@@ -35,6 +39,9 @@ __all__ = [
     "AsyncTTYSession",
     "ExecResult",
     "Hedra",
+    "Image",
+    "Sandbox",
+    "SandboxBuildError",
     "SandboxDisconnectedError",
     "SandboxStreamError",
     "SandboxUnreachableError",
@@ -201,6 +208,69 @@ class AsyncHedra(AsyncBaseHedra):
                 root_certificates=self._sandbox_broker_root_certificates,
             )
         return self._sandbox_session_manager
+
+    def create_sandbox(
+        self,
+        *,
+        image: typing.Union[str, Image],
+        name: typing.Optional[str] = None,
+        gpu: typing.Optional[typing.Union[str, typing.Sequence[str]]] = None,
+        cpu: typing.Optional[int] = None,
+        memory_gb: typing.Optional[int] = None,
+        scratch_gb: typing.Optional[int] = None,
+        shm_gb: typing.Optional[int] = None,
+        command: typing.Optional[typing.Sequence[str]] = None,
+        idle: typing.Optional[bool] = None,
+        env: typing.Optional[typing.Mapping[str, typing.Union[str, typing.Mapping[str, str]]]] = None,
+        timeout: typing.Optional[int] = None,
+        idle_timeout: typing.Optional[int] = None,
+        egress: typing.Optional[typing.Mapping[str, typing.Any]] = None,
+        block_network: bool = False,
+        cidr_allowlist: typing.Optional[typing.Sequence[str]] = None,
+        host_allowlist: typing.Optional[typing.Sequence[str]] = None,
+        spot: bool = False,
+        ports: typing.Optional[typing.Sequence[typing.Mapping[str, typing.Any]]] = None,
+        replicas: int = 1,
+        replica: int = 0,
+        wait: bool = True,
+        ready_timeout: float = 600.0,
+        poll_interval: float = 1.0,
+        force_build: bool = False,
+        idempotency_key: typing.Optional[str] = None,
+    ) -> _SandboxCreateContext:
+        """Create a sandbox (delegating to ``Sandbox.create(self, ...)``).
+
+        Supports both ``await client.create_sandbox(...)`` and
+        ``async with client.create_sandbox(...) as sb:``.
+        """
+        return Sandbox.create(
+            self,
+            image=image,
+            name=name,
+            gpu=gpu,
+            cpu=cpu,
+            memory_gb=memory_gb,
+            scratch_gb=scratch_gb,
+            shm_gb=shm_gb,
+            command=command,
+            idle=idle,
+            env=env,
+            timeout=timeout,
+            idle_timeout=idle_timeout,
+            egress=egress,
+            block_network=block_network,
+            cidr_allowlist=cidr_allowlist,
+            host_allowlist=host_allowlist,
+            spot=spot,
+            ports=ports,
+            replicas=replicas,
+            replica=replica,
+            wait=wait,
+            ready_timeout=ready_timeout,
+            poll_interval=poll_interval,
+            force_build=force_build,
+            idempotency_key=idempotency_key,
+        )
 
     def sandbox_stream(self, sandbox: str, *, replica: int = 0) -> AsyncSandboxStream:
         """Return an async gRPC streaming handle bound to ``(sandbox, replica)``.

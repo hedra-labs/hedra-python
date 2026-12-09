@@ -1,10 +1,13 @@
-"""Built-in async gRPC ``SessionService`` streaming client for Hedra sandboxes."""
+"""Built-in async gRPC ``SessionService`` streaming client and Modal-style sandbox facade."""
 
 from .errors import (
+    SandboxBuildError,
     SandboxDisconnectedError,
     SandboxStreamError,
     SandboxUnreachableError,
 )
+from .image import Image
+from .sandbox import Sandbox
 from .session import (
     AsyncSandboxSessionManager,
     SessionCredentials,
@@ -24,7 +27,10 @@ __all__ = [
     "AsyncSandboxStream",
     "AsyncTTYSession",
     "ExecResult",
+    "Image",
     "OutputCallback",
+    "Sandbox",
+    "SandboxBuildError",
     "SandboxDisconnectedError",
     "SandboxStreamError",
     "SandboxUnreachableError",
