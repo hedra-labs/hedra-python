@@ -1,0 +1,199 @@
+"""Session JWT caching and shared ``grpc.aio.Channel`` management for sandboxes."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from types import TracebackType
+from typing import Any
+
+import grpc  # type: ignore[import-untyped]
+import grpc.aio  # type: ignore[import-untyped]
+from .errors import SandboxStreamError
+
+_GRPC_OPTIONS: tuple[tuple[str, Any], ...] = (
+    ("grpc.max_receive_message_length", 8 << 20),
+    ("grpc.keepalive_time_ms", 30_000),
+)
+_DEFAULT_REFRESH_MARGIN = timedelta(seconds=60)
+
+SessionMinter = Callable[[str, int], Awaitable["SessionCredentials"]]
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _parse_broker_target(broker_url: str, *, default_insecure: bool) -> tuple[str, bool]:
+    raw = broker_url.strip()
+    if raw.startswith("http://"):
+        return raw[len("http://") :].rstrip("/"), True
+    if raw.startswith("https://"):
+        return raw[len("https://") :].rstrip("/"), False
+    return raw.rstrip("/"), default_insecure
+
+
+def _is_auth_error(exc: BaseException) -> bool:
+    if isinstance(exc, grpc.aio.AioRpcError):
+        return bool(exc.code() == grpc.StatusCode.UNAUTHENTICATED)
+    if isinstance(exc, SandboxStreamError):
+        return exc.code == "unauthenticated"
+    return False
+
+
+@dataclass(frozen=True)
+class SessionCredentials:
+    """Short-lived broker JWT and endpoint returned by ``POST /sandboxes/{sandbox}/session``."""
+
+    token: str
+    broker_url: str
+    expires_at: datetime
+
+    def __repr__(self) -> str:
+        return (
+            f"SessionCredentials(token='<redacted>', "
+            f"broker_url={self.broker_url!r}, expires_at={self.expires_at!r})"
+        )
+
+
+class AsyncSandboxSessionManager:
+    """Caches sandbox session JWTs and shares one ``grpc.aio.Channel`` per ``broker_url``.
+
+    - Maintains a single ``grpc.aio.Channel`` per ``broker_url`` configured with
+      an 8 MiB max receive message size and 30 s HTTP/2 keepalive.
+    - Caches minted JWTs keyed by ``(sandbox_id, replica)`` and transparently
+      re-mints when ``now >= expires_at - 60s`` or upon an auth failure.
+    """
+
+    def __init__(
+        self,
+        mint_session: SessionMinter,
+        *,
+        insecure: bool = False,
+        root_certificates: bytes | None = None,
+        refresh_margin: timedelta = _DEFAULT_REFRESH_MARGIN,
+        clock: Callable[[], datetime] | None = None,
+        grpc_options: Sequence[tuple[str, Any]] | None = None,
+    ) -> None:
+        self._mint_session = mint_session
+        self._insecure = insecure
+        self._root_certificates = root_certificates
+        self._refresh_margin = refresh_margin
+        self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(timezone.utc))
+        self._grpc_options: tuple[tuple[str, Any], ...] = (
+            tuple(grpc_options) if grpc_options is not None else _GRPC_OPTIONS
+        )
+        self._channels: dict[str, grpc.aio.Channel] = {}
+        self._credentials: dict[tuple[str, int], SessionCredentials] = {}
+        self._key_locks: dict[tuple[str, int], asyncio.Lock] = {}
+
+    def _now(self) -> datetime:
+        return _ensure_utc(self._clock())
+
+    def _is_valid(self, creds: SessionCredentials) -> bool:
+        return self._now() < (_ensure_utc(creds.expires_at) - self._refresh_margin)
+
+    def _lock_for(self, key: tuple[str, int]) -> asyncio.Lock:
+        lock = self._key_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._key_locks[key] = lock
+        return lock
+
+    def _get_or_create_channel(self, broker_url: str) -> grpc.aio.Channel:
+        if not broker_url or not broker_url.strip():
+            raise SandboxStreamError("internal", "the api named no broker for this session")
+        channel = self._channels.get(broker_url)
+        if channel is not None:
+            return channel
+
+        target, use_insecure = _parse_broker_target(broker_url, default_insecure=self._insecure)
+        if not target:
+            raise SandboxStreamError("internal", "the api named no broker for this session")
+
+        if use_insecure:
+            channel = grpc.aio.insecure_channel(target, options=self._grpc_options)
+        else:
+            creds = grpc.ssl_channel_credentials(root_certificates=self._root_certificates)
+            channel = grpc.aio.secure_channel(target, creds, options=self._grpc_options)
+        self._channels[broker_url] = channel
+        return channel
+
+    async def get_session(
+        self,
+        sandbox: str,
+        replica: int = 0,
+        *,
+        force_refresh: bool = False,
+        stale_token: str | None = None,
+    ) -> tuple[grpc.aio.Channel, SessionCredentials]:
+        """Return ``(channel, credentials)`` for ``(sandbox, replica)``.
+
+        Reuses a cached JWT while ``now < expires_at - 60s`` unless
+        ``force_refresh=True``. When ``stale_token`` is provided with
+        ``force_refresh=True``, another coroutine's concurrent refresh to a
+        newer token is reused instead of double-minting.
+        """
+        key = (sandbox, replica)
+        cached = self._credentials.get(key)
+        if not force_refresh and cached is not None and self._is_valid(cached):
+            return self._get_or_create_channel(cached.broker_url), cached
+
+        async with self._lock_for(key):
+            cached = self._credentials.get(key)
+            if cached is not None and self._is_valid(cached):
+                if not force_refresh:
+                    return self._get_or_create_channel(cached.broker_url), cached
+                if stale_token is not None and cached.token != stale_token:
+                    return self._get_or_create_channel(cached.broker_url), cached
+
+            creds = await self._mint_session(sandbox, replica)
+            self._credentials[key] = creds
+            return self._get_or_create_channel(creds.broker_url), creds
+
+    def invalidate(self, sandbox: str, replica: int = 0, *, token: str | None = None) -> None:
+        """Evict the cached JWT for ``(sandbox, replica)``.
+
+        If ``token`` is given, evicts only when the cached entry still holds
+        that exact token.
+        """
+        key = (sandbox, replica)
+        cached = self._credentials.get(key)
+        if cached is None:
+            return
+        if token is not None and cached.token != token:
+            return
+        self._credentials.pop(key, None)
+
+    async def aclose(self) -> None:
+        """Close all shared gRPC channels and clear cached credentials."""
+        channels = list(self._channels.values())
+        self._channels.clear()
+        self._credentials.clear()
+        self._key_locks.clear()
+        if channels:
+            await asyncio.gather(*(ch.close() for ch in channels), return_exceptions=True)
+
+    async def __aenter__(self) -> AsyncSandboxSessionManager:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        await self.aclose()
+
+
+__all__ = [
+    "AsyncSandboxSessionManager",
+    "SessionCredentials",
+    "SessionMinter",
+    "_GRPC_OPTIONS",
+    "_is_auth_error",
+]

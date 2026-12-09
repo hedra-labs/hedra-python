@@ -1,0 +1,134 @@
+"""Errors raised by the built-in async sandbox gRPC streaming client."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import grpc  # type: ignore[import-untyped]
+import grpc.aio  # type: ignore[import-untyped]
+from ._proto import status_pb2
+from google.protobuf.message import DecodeError  # type: ignore[import-untyped]
+
+_ERROR_DOMAIN = "sandbox.hedra.dev"
+_ERROR_INFO_TYPE_NAME = "google.rpc.ErrorInfo"
+
+
+def _restore_error(cls: type[BaseException], args: tuple[Any, ...], state: dict[str, Any]) -> Any:
+    error = cls.__new__(cls, *args)
+    error.args = args
+    error.__dict__.update(state)
+    return error
+
+
+class SandboxStreamError(Exception):
+    """A failure reported by the sandbox streaming broker or session layer.
+
+    ``code`` is the wire error reason (e.g., ``sandbox_disconnected``,
+    ``not_found``, ``invalid_argument``, ``unauthenticated``, ``timeout``).
+    """
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(f"{code}: {message}" if message else code)
+        self.code: str = code
+        self.message: str = message
+        self.details: dict[str, Any] = dict(details) if details is not None else {}
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (_restore_error, (type(self), self.args, self.__dict__))
+
+
+class SandboxDisconnectedError(SandboxStreamError):
+    """The sandbox supervisor disconnected during the stream."""
+
+    def __init__(
+        self,
+        message: str = "the sandbox disconnected during the call",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__("sandbox_disconnected", message, details)
+
+
+class SandboxUnreachableError(SandboxStreamError):
+    """The sandbox broker or session API could not be reached."""
+
+    def __init__(
+        self,
+        message: str = "the broker is unreachable",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__("unreachable", message, details)
+
+
+def _from_rpc(exc: grpc.aio.AioRpcError) -> SandboxStreamError:
+    """Decode a ``grpc.aio.AioRpcError`` into a ``SandboxStreamError``.
+
+    Extracts ``google.rpc.ErrorInfo`` with ``domain == "sandbox.hedra.dev"``
+    from the ``grpc-status-details-bin`` trailing metadata when present.
+    """
+    reason = ""
+    metadata: dict[str, Any] | None = None
+    message = exc.details() or ""
+
+    trailing = exc.trailing_metadata()
+    if trailing:
+        for key, value in trailing:
+            if key != "grpc-status-details-bin":
+                continue
+            if not isinstance(value, (bytes, bytearray, memoryview)):
+                continue
+            try:
+                status = status_pb2.Status.FromString(bytes(value))
+            except DecodeError:
+                continue
+            for detail in status.details:
+                type_name = detail.type_url.rsplit("/", 1)[-1]
+                if type_name != _ERROR_INFO_TYPE_NAME:
+                    continue
+                try:
+                    info = status_pb2.ErrorInfo.FromString(detail.value)
+                except DecodeError:
+                    continue
+                if info.domain == _ERROR_DOMAIN:
+                    reason = info.reason
+                    if info.metadata:
+                        metadata = dict(info.metadata)
+
+    if reason == "sandbox_disconnected":
+        return SandboxDisconnectedError(
+            message or "the sandbox disconnected during the call",
+            details=metadata,
+        )
+    if reason:
+        return SandboxStreamError(reason, message, details=metadata)
+
+    code = exc.code()
+    if code == grpc.StatusCode.UNAVAILABLE:
+        return SandboxUnreachableError(
+            f"the broker is unreachable: {message}" if message else "the broker is unreachable"
+        )
+    if code == grpc.StatusCode.DEADLINE_EXCEEDED:
+        return SandboxStreamError(
+            "timeout",
+            message or "the sandbox did not answer within the deadline",
+        )
+    if code == grpc.StatusCode.CANCELLED:
+        return SandboxStreamError("cancelled", message or "the operation was cancelled")
+    if code == grpc.StatusCode.UNAUTHENTICATED:
+        return SandboxStreamError("unauthenticated", message or "unauthenticated")
+    if code == grpc.StatusCode.PERMISSION_DENIED:
+        return SandboxStreamError("permission_denied", message or "permission denied")
+    code_name = code.name if hasattr(code, "name") else str(code)
+    return SandboxStreamError("internal", f"{code_name}: {message}" if message else code_name)
+
+
+__all__ = [
+    "SandboxDisconnectedError",
+    "SandboxStreamError",
+    "SandboxUnreachableError",
+    "_from_rpc",
+]

@@ -3,22 +3,83 @@
 #
 # Customization: the API key is read from HEDRA_API_KEY at *construction* time
 # rather than as an import-time default argument, so `load_dotenv(); Hedra()`
-# works regardless of import order.
+# works regardless of import order. AsyncHedra also exposes the built-in async
+# gRPC sandbox streaming client (`sandbox_stream` / `aclose_sandbox_streams`).
 
 import os
 import typing
+import urllib.parse
+from datetime import datetime, timezone
 
 import httpx
-
 from .base_client import AsyncBaseHedra, BaseHedra
 from .core.logging import LogConfig, Logger
 from .environment import HedraEnvironment
+from .sandbox_stream import (
+    AsyncPortForward,
+    AsyncSandboxSessionManager,
+    AsyncSandboxStream,
+    AsyncTTYSession,
+    ExecResult,
+    SandboxDisconnectedError,
+    SandboxStreamError,
+    SandboxUnreachableError,
+    SessionCredentials,
+)
 
-__all__ = ["AsyncHedra", "Hedra"]
+__all__ = [
+    "AsyncHedra",
+    "AsyncPortForward",
+    "AsyncSandboxSessionManager",
+    "AsyncSandboxStream",
+    "AsyncTTYSession",
+    "ExecResult",
+    "Hedra",
+    "SandboxDisconnectedError",
+    "SandboxStreamError",
+    "SandboxUnreachableError",
+    "SessionCredentials",
+]
 
 
 def _resolve_api_key(api_key: typing.Optional[str]) -> typing.Optional[str]:
     return api_key if api_key is not None else os.environ.get("HEDRA_API_KEY")
+
+
+def _parse_expires_at(value: typing.Any) -> datetime:
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, str):
+        text = value.strip()
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError as exc:
+            raise SandboxStreamError("internal", f"invalid session expires_at: {value!r}") from exc
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+    raise SandboxStreamError("internal", f"invalid session expires_at: {value!r}")
+
+
+def _parse_session_credentials(payload: typing.Any) -> SessionCredentials:
+    if isinstance(payload, typing.Mapping):
+        token = payload.get("token")
+        broker_url = payload.get("broker_url")
+        expires_at = payload.get("expires_at")
+    else:
+        token = getattr(payload, "token", None)
+        broker_url = getattr(payload, "broker_url", None)
+        expires_at = getattr(payload, "expires_at", None)
+
+    if not isinstance(token, str) or not token:
+        raise SandboxStreamError("internal", "sandbox session response omitted token")
+    if not isinstance(broker_url, str) or not broker_url:
+        raise SandboxStreamError("internal", "sandbox session response omitted broker_url")
+    return SessionCredentials(
+        token=token,
+        broker_url=broker_url,
+        expires_at=_parse_expires_at(expires_at),
+    )
 
 
 class Hedra(BaseHedra):
@@ -67,6 +128,8 @@ class AsyncHedra(AsyncBaseHedra):
         follow_redirects: typing.Optional[bool] = True,
         httpx_client: typing.Optional[httpx.AsyncClient] = None,
         logging: typing.Optional[typing.Union[LogConfig, Logger]] = None,
+        sandbox_broker_insecure: bool = False,
+        sandbox_broker_root_certificates: typing.Optional[bytes] = None,
     ):
         super().__init__(
             base_url=base_url,
@@ -81,3 +144,80 @@ class AsyncHedra(AsyncBaseHedra):
             httpx_client=httpx_client,
             logging=logging,
         )
+        self._sandbox_broker_insecure = sandbox_broker_insecure
+        self._sandbox_broker_root_certificates = sandbox_broker_root_certificates
+        self._sandbox_session_manager: typing.Optional[AsyncSandboxSessionManager] = None
+
+    async def _mint_sandbox_session(self, sandbox: str, replica: int) -> SessionCredentials:
+        sandboxes_client = getattr(self, "sandboxes", None)
+        create_session = getattr(sandboxes_client, "create_session", None)
+        if callable(create_session):
+            session_obj = await create_session(sandbox, replica=replica)
+            return _parse_session_credentials(session_obj)
+
+        path = f"sandboxes/{urllib.parse.quote(sandbox, safe='')}/session"
+        try:
+            response = await self._client_wrapper.httpx_client.request(
+                path,
+                method="POST",
+                params={"replica": replica},
+            )
+        except httpx.HTTPError as exc:
+            raise SandboxUnreachableError(f"failed to mint sandbox session: {exc}") from exc
+
+        if response.status_code >= 400:
+            try:
+                body = response.json()
+            except ValueError:
+                body = None
+            if isinstance(body, dict) and isinstance(body.get("error"), dict):
+                err = body["error"]
+                code = str(err.get("code") or "internal").lower()
+                message = str(err.get("message") or f"HTTP {response.status_code}")
+                raw_details = err.get("details")
+                details: typing.Optional[typing.Dict[str, typing.Any]] = (
+                    raw_details
+                    if isinstance(raw_details, dict)
+                    else ({"details": raw_details} if raw_details is not None else None)
+                )
+                raise SandboxStreamError(code, message, details)
+            raise SandboxStreamError(
+                "internal",
+                f"POST /{path}: HTTP {response.status_code}",
+                {"http_status": response.status_code},
+            )
+
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise SandboxStreamError("internal", f"invalid JSON from POST /{path}: {exc}") from exc
+        return _parse_session_credentials(payload)
+
+    def _get_sandbox_session_manager(self) -> AsyncSandboxSessionManager:
+        if self._sandbox_session_manager is None:
+            self._sandbox_session_manager = AsyncSandboxSessionManager(
+                self._mint_sandbox_session,
+                insecure=self._sandbox_broker_insecure,
+                root_certificates=self._sandbox_broker_root_certificates,
+            )
+        return self._sandbox_session_manager
+
+    def sandbox_stream(self, sandbox: str, *, replica: int = 0) -> AsyncSandboxStream:
+        """Return an async gRPC streaming handle bound to ``(sandbox, replica)``.
+
+        Shares one ``grpc.aio.Channel`` per ``broker_url`` and caches session
+        JWTs on this ``AsyncHedra`` client. Call ``await client.aclose_sandbox_streams()``
+        when finished to close open broker channels.
+        """
+        return AsyncSandboxStream(
+            self._get_sandbox_session_manager(),
+            sandbox,
+            replica=replica,
+        )
+
+    async def aclose_sandbox_streams(self) -> None:
+        """Close all open sandbox broker gRPC channels created by this client."""
+        manager = self._sandbox_session_manager
+        self._sandbox_session_manager = None
+        if manager is not None:
+            await manager.aclose()
