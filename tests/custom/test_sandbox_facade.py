@@ -255,10 +255,10 @@ def test_public_exports_consistent() -> None:
     assert SyncPortForward is ClientSyncPortForward is StreamSyncPortForward
     assert SandboxBuildError is ClientSandboxBuildError is StreamSandboxBuildError
     assert issubclass(SandboxBuildError, SandboxStreamError)
-    # Top-level hedra and hedra.client do NOT export `Sandbox` so Fern can generate
-    # `hedra.types.Sandbox` without collision.
-    assert "Sandbox" not in hedra.__all__
-    assert "Sandbox" not in hedra.client.__all__
+    # Top-level hedra and hedra.client export `Sandbox` (alias for `AsyncSandbox`).
+    assert "Sandbox" in hedra.__all__
+    assert "Sandbox" in hedra.client.__all__
+    assert hedra.Sandbox is AsyncSandbox
 
 
 # ------------------------------------------------------------------ Image tests
@@ -908,7 +908,7 @@ async def test_generated_sandboxes_client_hooks_used_when_present() -> None:
             transport=httpx.MockTransport(lambda _req: pytest.fail("fallback HTTP should not be called"))
         ),
     )
-    client.sandboxes = SimpleNamespace(create_build=create_build, create=create, stop=stop)  # type: ignore[attr-defined]
+    client.sandboxes = SimpleNamespace(create_build=create_build, create=create, stop=stop)  # type: ignore[assignment]
 
     async with Sandbox.create(
         client,

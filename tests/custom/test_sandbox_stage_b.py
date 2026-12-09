@@ -436,8 +436,9 @@ def test_stage_b_exports() -> None:
     assert SyncProcess is ClientSyncProcess is StreamSyncProcess
     assert SyncSandboxFile is ClientSyncSandboxFile is StreamSyncSandboxFile
     assert SyncSandboxFilesystem is ClientSyncSandboxFilesystem is StreamSyncSandboxFilesystem
-    assert "Sandbox" not in hedra.__all__
-    assert "Sandbox" not in hedra.client.__all__
+    assert "Sandbox" in hedra.__all__
+    assert "Sandbox" in hedra.client.__all__
+    assert hedra.Sandbox is AsyncSandbox
 
 
 # ------------------------------------------------------------------ 1. Native Fs* RPCs & sb.open()

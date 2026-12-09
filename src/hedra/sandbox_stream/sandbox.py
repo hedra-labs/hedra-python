@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import gzip
 import hashlib
@@ -18,15 +19,15 @@ import threading
 import time
 import urllib.parse
 import zlib
-from collections.abc import AsyncIterable, Coroutine, Generator, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Coroutine, Generator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, overload
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 import httpx
-from ._http import _api_request, _to_dict
+from ._http import _api_request, _raw_sandboxes_client, _to_dict
 from .errors import (
     SandboxDisconnectedError,
     SandboxStreamError,
@@ -35,6 +36,7 @@ from .errors import (
 from .filesystem import AsyncSandboxFilesystem, _AsyncFileOpenContext
 from .image import Image
 from .process import _AsyncProcessSpawnContext
+from .secret import Secret, _merge_create_env_and_secrets
 from .stream import (
     _QUEUE_DEPTH,
     AsyncPortForward,
@@ -50,6 +52,7 @@ from .stream import (
     _StreamEnded,
     _validate_remote,
 )
+from .volume import Volume
 
 if TYPE_CHECKING:
     from ..client import AsyncHedra
@@ -243,6 +246,7 @@ class SandboxSnapshot:
     created_at: datetime | None = None
     completed_at: datetime | None = None
     failure: dict[str, Any] | None = None
+    source_config: dict[str, Any] | None = None
 
     def to_image(self) -> Image:
         """Return an ``Image`` referencing this snapshot's built OCI image."""
@@ -369,7 +373,8 @@ class AsyncSandbox:
         shm_gb: int | None = None,
         command: Sequence[str] | None = None,
         idle: bool | None = None,
-        env: Mapping[str, str | Mapping[str, str]] | None = None,
+        env: Mapping[str, str | Mapping[str, str] | Secret] | None = None,
+        secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = None,
         timeout: int | None = None,
         idle_timeout: int | None = None,
@@ -379,7 +384,7 @@ class AsyncSandbox:
         host_allowlist: Sequence[str] | None = None,
         spot: bool = False,
         dind: bool = False,
-        volumes: Mapping[str, str] | Sequence[Mapping[str, str]] | None = None,
+        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = None,
         ports: Sequence[Mapping[str, Any]] | None = None,
         encrypted_ports: Sequence[int] | None = None,
         h2_ports: Sequence[int] | None = None,
@@ -419,6 +424,7 @@ class AsyncSandbox:
                 command=command,
                 idle=idle,
                 env=env,
+                secrets=secrets,
                 labels=labels,
                 timeout=timeout,
                 idle_timeout=idle_timeout,
@@ -459,7 +465,8 @@ class AsyncSandbox:
         shm_gb: int | None = None,
         command: Sequence[str] | None = None,
         idle: bool | None = None,
-        env: Mapping[str, str | Mapping[str, str]] | None = None,
+        env: Mapping[str, str | Mapping[str, str] | Secret] | None = None,
+        secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = None,
         timeout: int | None = None,
         idle_timeout: int | None = None,
@@ -469,7 +476,7 @@ class AsyncSandbox:
         host_allowlist: Sequence[str] | None = None,
         spot: bool = False,
         dind: bool = False,
-        volumes: Mapping[str, str] | Sequence[Mapping[str, str]] | None = None,
+        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = None,
         ports: Sequence[Mapping[str, Any]] | None = None,
         encrypted_ports: Sequence[int] | None = None,
         h2_ports: Sequence[int] | None = None,
@@ -539,10 +546,9 @@ class AsyncSandbox:
             payload["command"] = list(command)
         payload["idle"] = effective_idle
 
-        if env is not None:
-            payload["env"] = {
-                k: (dict(v) if isinstance(v, Mapping) else v) for k, v in env.items()
-            }
+        merged_env = _merge_create_env_and_secrets(env, secrets)
+        if merged_env is not None:
+            payload["env"] = merged_env
         if labels is not None:
             payload["labels"] = dict(labels)
 
@@ -596,6 +602,632 @@ class AsyncSandbox:
                 raise
 
         return sandbox
+
+    @overload
+    @classmethod
+    def create_if_not_exists(
+        cls,
+        client: AsyncHedra,
+        name: str,
+        *,
+        image: str | Image = _DEFAULT_SANDBOX_IMAGE,
+        gpu: str | Sequence[str] | None = None,
+        cpu: int | None = None,
+        memory_gb: int | None = None,
+        scratch_gb: int | None = None,
+        shm_gb: int | None = None,
+        command: Sequence[str] | None = None,
+        idle: bool | None = None,
+        env: Mapping[str, str | Mapping[str, str] | Secret] | None = None,
+        secrets: Sequence[Secret | str] | None = None,
+        labels: Mapping[str, str] | None = None,
+        timeout: int | None = None,
+        idle_timeout: int | None = None,
+        egress: Mapping[str, Any] | None = None,
+        block_network: bool = False,
+        cidr_allowlist: Sequence[str] | None = None,
+        host_allowlist: Sequence[str] | None = None,
+        spot: bool = False,
+        dind: bool = False,
+        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = None,
+        ports: Sequence[Mapping[str, Any]] | None = None,
+        encrypted_ports: Sequence[int] | None = None,
+        h2_ports: Sequence[int] | None = None,
+        unencrypted_ports: Sequence[int] | None = None,
+        inbound_cidr_allowlist: Sequence[str] | None = None,
+        replicas: int = 1,
+        replica: int = 0,
+        wait: bool = True,
+        ready_timeout: float = 600.0,
+        poll_interval: float = 1.0,
+        probe_exec: bool = True,
+        force_build: bool = False,
+        idempotency_key: str | None = None,
+    ) -> _SandboxCreateContext: ...
+
+    @overload
+    @classmethod
+    def create_if_not_exists(
+        cls,
+        client: str,
+        /,
+        *,
+        image: str | Image = _DEFAULT_SANDBOX_IMAGE,
+        gpu: str | Sequence[str] | None = None,
+        cpu: int | None = None,
+        memory_gb: int | None = None,
+        scratch_gb: int | None = None,
+        shm_gb: int | None = None,
+        command: Sequence[str] | None = None,
+        idle: bool | None = None,
+        env: Mapping[str, str | Mapping[str, str] | Secret] | None = None,
+        secrets: Sequence[Secret | str] | None = None,
+        labels: Mapping[str, str] | None = None,
+        timeout: int | None = None,
+        idle_timeout: int | None = None,
+        egress: Mapping[str, Any] | None = None,
+        block_network: bool = False,
+        cidr_allowlist: Sequence[str] | None = None,
+        host_allowlist: Sequence[str] | None = None,
+        spot: bool = False,
+        dind: bool = False,
+        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = None,
+        ports: Sequence[Mapping[str, Any]] | None = None,
+        encrypted_ports: Sequence[int] | None = None,
+        h2_ports: Sequence[int] | None = None,
+        unencrypted_ports: Sequence[int] | None = None,
+        inbound_cidr_allowlist: Sequence[str] | None = None,
+        replicas: int = 1,
+        replica: int = 0,
+        wait: bool = True,
+        ready_timeout: float = 600.0,
+        poll_interval: float = 1.0,
+        probe_exec: bool = True,
+        force_build: bool = False,
+        idempotency_key: str | None = None,
+    ) -> _SandboxCreateContext: ...
+
+    @overload
+    @classmethod
+    def create_if_not_exists(
+        cls,
+        *,
+        name: str,
+        client: AsyncHedra | None = None,
+        image: str | Image = _DEFAULT_SANDBOX_IMAGE,
+        gpu: str | Sequence[str] | None = None,
+        cpu: int | None = None,
+        memory_gb: int | None = None,
+        scratch_gb: int | None = None,
+        shm_gb: int | None = None,
+        command: Sequence[str] | None = None,
+        idle: bool | None = None,
+        env: Mapping[str, str | Mapping[str, str] | Secret] | None = None,
+        secrets: Sequence[Secret | str] | None = None,
+        labels: Mapping[str, str] | None = None,
+        timeout: int | None = None,
+        idle_timeout: int | None = None,
+        egress: Mapping[str, Any] | None = None,
+        block_network: bool = False,
+        cidr_allowlist: Sequence[str] | None = None,
+        host_allowlist: Sequence[str] | None = None,
+        spot: bool = False,
+        dind: bool = False,
+        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = None,
+        ports: Sequence[Mapping[str, Any]] | None = None,
+        encrypted_ports: Sequence[int] | None = None,
+        h2_ports: Sequence[int] | None = None,
+        unencrypted_ports: Sequence[int] | None = None,
+        inbound_cidr_allowlist: Sequence[str] | None = None,
+        replicas: int = 1,
+        replica: int = 0,
+        wait: bool = True,
+        ready_timeout: float = 600.0,
+        poll_interval: float = 1.0,
+        probe_exec: bool = True,
+        force_build: bool = False,
+        idempotency_key: str | None = None,
+    ) -> _SandboxCreateContext: ...
+
+    @classmethod
+    def create_if_not_exists(
+        cls,
+        client: AsyncHedra | str | None = None,
+        name: str | None = None,
+        *,
+        image: str | Image = _DEFAULT_SANDBOX_IMAGE,
+        gpu: str | Sequence[str] | None = None,
+        cpu: int | None = None,
+        memory_gb: int | None = None,
+        scratch_gb: int | None = None,
+        shm_gb: int | None = None,
+        command: Sequence[str] | None = None,
+        idle: bool | None = None,
+        env: Mapping[str, str | Mapping[str, str] | Secret] | None = None,
+        secrets: Sequence[Secret | str] | None = None,
+        labels: Mapping[str, str] | None = None,
+        timeout: int | None = None,
+        idle_timeout: int | None = None,
+        egress: Mapping[str, Any] | None = None,
+        block_network: bool = False,
+        cidr_allowlist: Sequence[str] | None = None,
+        host_allowlist: Sequence[str] | None = None,
+        spot: bool = False,
+        dind: bool = False,
+        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = None,
+        ports: Sequence[Mapping[str, Any]] | None = None,
+        encrypted_ports: Sequence[int] | None = None,
+        h2_ports: Sequence[int] | None = None,
+        unencrypted_ports: Sequence[int] | None = None,
+        inbound_cidr_allowlist: Sequence[str] | None = None,
+        replicas: int = 1,
+        replica: int = 0,
+        wait: bool = True,
+        ready_timeout: float = 600.0,
+        poll_interval: float = 1.0,
+        probe_exec: bool = True,
+        force_build: bool = False,
+        idempotency_key: str | None = None,
+    ) -> _SandboxCreateContext:
+        """Idempotently fetch an existing non-terminal sandbox by ``name`` or create it.
+
+        Handles concurrent creation races (HTTP 409 / ``already_exists`` / ``conflict``)
+        by re-fetching the existing sandbox. Supports both ``await`` and ``async with``.
+        """
+        resolved_client, resolved_name = _resolve_client_and_id(
+            client, name, method="create_if_not_exists", param_name="name"
+        )
+        return _SandboxCreateContext(
+            cls._create_if_not_exists(
+                resolved_client,
+                resolved_name,
+                image=image,
+                gpu=gpu,
+                cpu=cpu,
+                memory_gb=memory_gb,
+                scratch_gb=scratch_gb,
+                shm_gb=shm_gb,
+                command=command,
+                idle=idle,
+                env=env,
+                secrets=secrets,
+                labels=labels,
+                timeout=timeout,
+                idle_timeout=idle_timeout,
+                egress=egress,
+                block_network=block_network,
+                cidr_allowlist=cidr_allowlist,
+                host_allowlist=host_allowlist,
+                spot=spot,
+                dind=dind,
+                volumes=volumes,
+                ports=ports,
+                encrypted_ports=encrypted_ports,
+                h2_ports=h2_ports,
+                unencrypted_ports=unencrypted_ports,
+                inbound_cidr_allowlist=inbound_cidr_allowlist,
+                replicas=replicas,
+                replica=replica,
+                wait=wait,
+                ready_timeout=ready_timeout,
+                poll_interval=poll_interval,
+                probe_exec=probe_exec,
+                force_build=force_build,
+                idempotency_key=idempotency_key,
+            )
+        )
+
+    @classmethod
+    async def _create_if_not_exists(
+        cls,
+        client: AsyncHedra,
+        name: str,
+        *,
+        image: str | Image = _DEFAULT_SANDBOX_IMAGE,
+        gpu: str | Sequence[str] | None = None,
+        cpu: int | None = None,
+        memory_gb: int | None = None,
+        scratch_gb: int | None = None,
+        shm_gb: int | None = None,
+        command: Sequence[str] | None = None,
+        idle: bool | None = None,
+        env: Mapping[str, str | Mapping[str, str] | Secret] | None = None,
+        secrets: Sequence[Secret | str] | None = None,
+        labels: Mapping[str, str] | None = None,
+        timeout: int | None = None,
+        idle_timeout: int | None = None,
+        egress: Mapping[str, Any] | None = None,
+        block_network: bool = False,
+        cidr_allowlist: Sequence[str] | None = None,
+        host_allowlist: Sequence[str] | None = None,
+        spot: bool = False,
+        dind: bool = False,
+        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = None,
+        ports: Sequence[Mapping[str, Any]] | None = None,
+        encrypted_ports: Sequence[int] | None = None,
+        h2_ports: Sequence[int] | None = None,
+        unencrypted_ports: Sequence[int] | None = None,
+        inbound_cidr_allowlist: Sequence[str] | None = None,
+        replicas: int = 1,
+        replica: int = 0,
+        wait: bool = True,
+        ready_timeout: float = 600.0,
+        poll_interval: float = 1.0,
+        probe_exec: bool = True,
+        force_build: bool = False,
+        idempotency_key: str | None = None,
+    ) -> AsyncSandbox:
+        existing: AsyncSandbox | None = None
+        try:
+            existing = await cls.from_name(client, name, replica=replica)
+        except SandboxStreamError as exc:
+            if exc.code != "not_found" and exc.details.get("http_status") != 404:
+                raise
+        if existing is not None and existing.status not in _TERMINAL_SANDBOX_STATUSES:
+            if wait:
+                await existing.wait_until_active(
+                    timeout=ready_timeout,
+                    poll_interval=poll_interval,
+                    probe_exec=probe_exec,
+                )
+            return existing
+
+        try:
+            return await cls._create(
+                client,
+                image=image,
+                name=name,
+                gpu=gpu,
+                cpu=cpu,
+                memory_gb=memory_gb,
+                scratch_gb=scratch_gb,
+                shm_gb=shm_gb,
+                command=command,
+                idle=idle,
+                env=env,
+                secrets=secrets,
+                labels=labels,
+                timeout=timeout,
+                idle_timeout=idle_timeout,
+                egress=egress,
+                block_network=block_network,
+                cidr_allowlist=cidr_allowlist,
+                host_allowlist=host_allowlist,
+                spot=spot,
+                dind=dind,
+                volumes=volumes,
+                ports=ports,
+                encrypted_ports=encrypted_ports,
+                h2_ports=h2_ports,
+                unencrypted_ports=unencrypted_ports,
+                inbound_cidr_allowlist=inbound_cidr_allowlist,
+                replicas=replicas,
+                replica=replica,
+                wait=wait,
+                ready_timeout=ready_timeout,
+                poll_interval=poll_interval,
+                probe_exec=probe_exec,
+                force_build=force_build,
+                idempotency_key=idempotency_key,
+            )
+        except SandboxStreamError as exc:
+            is_conflict = (
+                exc.code in ("conflict", "already_exists")
+                or exc.details.get("http_status") == 409
+            )
+            if not is_conflict:
+                raise
+            raced = await cls.from_name(client, name, replica=replica)
+            if wait:
+                await raced.wait_until_active(
+                    timeout=ready_timeout,
+                    poll_interval=poll_interval,
+                    probe_exec=probe_exec,
+                )
+            return raced
+
+    @overload
+    @classmethod
+    def resume(
+        cls,
+        client: AsyncHedra,
+        snapshot: SandboxSnapshot | str,
+        *,
+        name: str | None = None,
+        gpu: str | Sequence[str] | None = None,
+        cpu: int | None = None,
+        memory_gb: int | None = None,
+        scratch_gb: int | None = None,
+        shm_gb: int | None = None,
+        command: Sequence[str] | None = None,
+        idle: bool | None = None,
+        env: Mapping[str, str | Mapping[str, str] | Secret] | None = None,
+        secrets: Sequence[Secret | str] | None = None,
+        labels: Mapping[str, str] | None = None,
+        timeout: int | None = None,
+        idle_timeout: int | None = None,
+        egress: Mapping[str, Any] | None = None,
+        block_network: bool = False,
+        cidr_allowlist: Sequence[str] | None = None,
+        host_allowlist: Sequence[str] | None = None,
+        spot: bool = False,
+        dind: bool = False,
+        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = None,
+        ports: Sequence[Mapping[str, Any]] | None = None,
+        encrypted_ports: Sequence[int] | None = None,
+        h2_ports: Sequence[int] | None = None,
+        unencrypted_ports: Sequence[int] | None = None,
+        inbound_cidr_allowlist: Sequence[str] | None = None,
+        replicas: int = 1,
+        replica: int = 0,
+        wait: bool = True,
+        ready_timeout: float = 600.0,
+        poll_interval: float = 1.0,
+        probe_exec: bool = True,
+        idempotency_key: str | None = None,
+    ) -> _SandboxCreateContext: ...
+
+    @overload
+    @classmethod
+    def resume(
+        cls,
+        client: SandboxSnapshot | str,
+        /,
+        *,
+        name: str | None = None,
+        gpu: str | Sequence[str] | None = None,
+        cpu: int | None = None,
+        memory_gb: int | None = None,
+        scratch_gb: int | None = None,
+        shm_gb: int | None = None,
+        command: Sequence[str] | None = None,
+        idle: bool | None = None,
+        env: Mapping[str, str | Mapping[str, str] | Secret] | None = None,
+        secrets: Sequence[Secret | str] | None = None,
+        labels: Mapping[str, str] | None = None,
+        timeout: int | None = None,
+        idle_timeout: int | None = None,
+        egress: Mapping[str, Any] | None = None,
+        block_network: bool = False,
+        cidr_allowlist: Sequence[str] | None = None,
+        host_allowlist: Sequence[str] | None = None,
+        spot: bool = False,
+        dind: bool = False,
+        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = None,
+        ports: Sequence[Mapping[str, Any]] | None = None,
+        encrypted_ports: Sequence[int] | None = None,
+        h2_ports: Sequence[int] | None = None,
+        unencrypted_ports: Sequence[int] | None = None,
+        inbound_cidr_allowlist: Sequence[str] | None = None,
+        replicas: int = 1,
+        replica: int = 0,
+        wait: bool = True,
+        ready_timeout: float = 600.0,
+        poll_interval: float = 1.0,
+        probe_exec: bool = True,
+        idempotency_key: str | None = None,
+    ) -> _SandboxCreateContext: ...
+
+    @overload
+    @classmethod
+    def resume(
+        cls,
+        *,
+        snapshot: SandboxSnapshot | str,
+        client: AsyncHedra | None = None,
+        name: str | None = None,
+        gpu: str | Sequence[str] | None = None,
+        cpu: int | None = None,
+        memory_gb: int | None = None,
+        scratch_gb: int | None = None,
+        shm_gb: int | None = None,
+        command: Sequence[str] | None = None,
+        idle: bool | None = None,
+        env: Mapping[str, str | Mapping[str, str] | Secret] | None = None,
+        secrets: Sequence[Secret | str] | None = None,
+        labels: Mapping[str, str] | None = None,
+        timeout: int | None = None,
+        idle_timeout: int | None = None,
+        egress: Mapping[str, Any] | None = None,
+        block_network: bool = False,
+        cidr_allowlist: Sequence[str] | None = None,
+        host_allowlist: Sequence[str] | None = None,
+        spot: bool = False,
+        dind: bool = False,
+        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = None,
+        ports: Sequence[Mapping[str, Any]] | None = None,
+        encrypted_ports: Sequence[int] | None = None,
+        h2_ports: Sequence[int] | None = None,
+        unencrypted_ports: Sequence[int] | None = None,
+        inbound_cidr_allowlist: Sequence[str] | None = None,
+        replicas: int = 1,
+        replica: int = 0,
+        wait: bool = True,
+        ready_timeout: float = 600.0,
+        poll_interval: float = 1.0,
+        probe_exec: bool = True,
+        idempotency_key: str | None = None,
+    ) -> _SandboxCreateContext: ...
+
+    @classmethod
+    def resume(
+        cls,
+        client: AsyncHedra | SandboxSnapshot | str | None = None,
+        snapshot: SandboxSnapshot | str | None = None,
+        *,
+        name: str | None = None,
+        gpu: str | Sequence[str] | None = None,
+        cpu: int | None = None,
+        memory_gb: int | None = None,
+        scratch_gb: int | None = None,
+        shm_gb: int | None = None,
+        command: Sequence[str] | None = None,
+        idle: bool | None = None,
+        env: Mapping[str, str | Mapping[str, str] | Secret] | None = None,
+        secrets: Sequence[Secret | str] | None = None,
+        labels: Mapping[str, str] | None = None,
+        timeout: int | None = None,
+        idle_timeout: int | None = None,
+        egress: Mapping[str, Any] | None = None,
+        block_network: bool = False,
+        cidr_allowlist: Sequence[str] | None = None,
+        host_allowlist: Sequence[str] | None = None,
+        spot: bool = False,
+        dind: bool = False,
+        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = None,
+        ports: Sequence[Mapping[str, Any]] | None = None,
+        encrypted_ports: Sequence[int] | None = None,
+        h2_ports: Sequence[int] | None = None,
+        unencrypted_ports: Sequence[int] | None = None,
+        inbound_cidr_allowlist: Sequence[str] | None = None,
+        replicas: int = 1,
+        replica: int = 0,
+        wait: bool = True,
+        ready_timeout: float = 600.0,
+        poll_interval: float = 1.0,
+        probe_exec: bool = True,
+        idempotency_key: str | None = None,
+    ) -> _SandboxCreateContext:
+        """Start a new sandbox from a filesystem snapshot captured via ``pause()`` or ``snapshot_filesystem()``.
+
+        Accepts either a ``SandboxSnapshot`` or a snapshot ID string (``snap_...``).
+        Filesystem state is restored; RAM and running processes from the paused
+        sandbox are not preserved.
+        """
+        if isinstance(client, (SandboxSnapshot, str)):
+            if snapshot is not None:
+                raise TypeError("resume() received duplicate 'snapshot' arguments")
+            resolved_client = _resolve_async_client(None)
+            resolved_snap: SandboxSnapshot | str = client
+        else:
+            if snapshot is None:
+                raise TypeError("resume() missing required argument: 'snapshot'")
+            resolved_client = _resolve_async_client(client)
+            resolved_snap = snapshot
+
+        return _SandboxCreateContext(
+            cls._resume(
+                resolved_client,
+                resolved_snap,
+                name=name,
+                gpu=gpu,
+                cpu=cpu,
+                memory_gb=memory_gb,
+                scratch_gb=scratch_gb,
+                shm_gb=shm_gb,
+                command=command,
+                idle=idle,
+                env=env,
+                secrets=secrets,
+                labels=labels,
+                timeout=timeout,
+                idle_timeout=idle_timeout,
+                egress=egress,
+                block_network=block_network,
+                cidr_allowlist=cidr_allowlist,
+                host_allowlist=host_allowlist,
+                spot=spot,
+                dind=dind,
+                volumes=volumes,
+                ports=ports,
+                encrypted_ports=encrypted_ports,
+                h2_ports=h2_ports,
+                unencrypted_ports=unencrypted_ports,
+                inbound_cidr_allowlist=inbound_cidr_allowlist,
+                replicas=replicas,
+                replica=replica,
+                wait=wait,
+                ready_timeout=ready_timeout,
+                poll_interval=poll_interval,
+                probe_exec=probe_exec,
+                idempotency_key=idempotency_key,
+            )
+        )
+
+    @classmethod
+    async def _resume(
+        cls,
+        client: AsyncHedra,
+        snapshot: SandboxSnapshot | str,
+        *,
+        name: str | None = None,
+        gpu: str | Sequence[str] | None = None,
+        cpu: int | None = None,
+        memory_gb: int | None = None,
+        scratch_gb: int | None = None,
+        shm_gb: int | None = None,
+        command: Sequence[str] | None = None,
+        idle: bool | None = None,
+        env: Mapping[str, str | Mapping[str, str] | Secret] | None = None,
+        secrets: Sequence[Secret | str] | None = None,
+        labels: Mapping[str, str] | None = None,
+        timeout: int | None = None,
+        idle_timeout: int | None = None,
+        egress: Mapping[str, Any] | None = None,
+        block_network: bool = False,
+        cidr_allowlist: Sequence[str] | None = None,
+        host_allowlist: Sequence[str] | None = None,
+        spot: bool = False,
+        dind: bool = False,
+        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = None,
+        ports: Sequence[Mapping[str, Any]] | None = None,
+        encrypted_ports: Sequence[int] | None = None,
+        h2_ports: Sequence[int] | None = None,
+        unencrypted_ports: Sequence[int] | None = None,
+        inbound_cidr_allowlist: Sequence[str] | None = None,
+        replicas: int = 1,
+        replica: int = 0,
+        wait: bool = True,
+        ready_timeout: float = 600.0,
+        poll_interval: float = 1.0,
+        probe_exec: bool = True,
+        idempotency_key: str | None = None,
+    ) -> AsyncSandbox:
+        if isinstance(snapshot, str):
+            raw = await _get_snapshot_request(client, snapshot)
+            snap_obj = _snapshot_from_dict(raw)
+        elif isinstance(snapshot, SandboxSnapshot):
+            snap_obj = snapshot
+        else:
+            raise TypeError(
+                f"snapshot must be SandboxSnapshot or str, got {type(snapshot).__name__}"
+            )
+        return await cls._create(
+            client,
+            image=snap_obj.to_image(),
+            name=name,
+            gpu=gpu,
+            cpu=cpu,
+            memory_gb=memory_gb,
+            scratch_gb=scratch_gb,
+            shm_gb=shm_gb,
+            command=command,
+            idle=idle,
+            env=env,
+            secrets=secrets,
+            labels=labels,
+            timeout=timeout,
+            idle_timeout=idle_timeout,
+            egress=egress,
+            block_network=block_network,
+            cidr_allowlist=cidr_allowlist,
+            host_allowlist=host_allowlist,
+            spot=spot,
+            dind=dind,
+            volumes=volumes,
+            ports=ports,
+            encrypted_ports=encrypted_ports,
+            h2_ports=h2_ports,
+            unencrypted_ports=unencrypted_ports,
+            inbound_cidr_allowlist=inbound_cidr_allowlist,
+            replicas=replicas,
+            replica=replica,
+            wait=wait,
+            ready_timeout=ready_timeout,
+            poll_interval=poll_interval,
+            probe_exec=probe_exec,
+            idempotency_key=idempotency_key,
+        )
 
     @overload
     @classmethod
@@ -697,11 +1329,21 @@ class AsyncSandbox:
         client: AsyncHedra | None = None,
         *,
         labels: Mapping[str, str] | None = None,
+        name: str | None = None,
+        all: bool = False,
+        members: bool = False,
+        replica: int = 0,
     ) -> list[AsyncSandbox]:
-        """List sandboxes visible to the client's API key (optionally filtered by ``labels``)."""
+        """List sandboxes visible to the client's API key (optionally filtered by ``labels``/``name``)."""
         resolved_client = _resolve_async_client(client)
-        items = await _list_sandboxes_request(resolved_client, labels=labels)
-        return [cls(resolved_client, item) for item in items]
+        items = await _list_sandboxes_request(
+            resolved_client,
+            labels=labels,
+            name=name,
+            include_all=all,
+            members=members,
+        )
+        return [cls(resolved_client, item, replica=replica) for item in items]
 
     @classmethod
     async def list_snapshots(cls, client: AsyncHedra | None = None) -> _List[SandboxSnapshot]:
@@ -1188,6 +1830,45 @@ class AsyncSandbox:
             raw = await _get_snapshot_request(self._client, snap.id)
             snap = _snapshot_from_dict(raw)
 
+    async def pause(
+        self,
+        *,
+        exclude_paths: Sequence[str] | None = None,
+        wait: bool = True,
+        timeout: float = 600.0,
+        poll_interval: float = 1.0,
+    ) -> SandboxSnapshot:
+        """Preserve filesystem state via snapshot and terminate the sandbox to stop billing.
+
+        Note: ``pause()`` preserves filesystem state via ``snapshot_filesystem()``
+        followed by ``terminate()``; RAM and running processes are not preserved.
+        Restore later with ``AsyncSandbox.resume(snapshot, ...)``.
+        """
+        source_config: dict[str, Any] = {
+            "sandbox_id": self.id,
+            "sandbox_name": self.name,
+            "gpu": self.gpu,
+            "labels": self.labels,
+            "volumes": self.volumes,
+        }
+        snap = await self.snapshot_filesystem(
+            exclude_paths=exclude_paths,
+            wait=True,
+            timeout=timeout,
+            poll_interval=poll_interval,
+        )
+        await self.terminate(wait=wait, timeout=timeout, poll_interval=poll_interval)
+        return SandboxSnapshot(
+            id=snap.id,
+            status=snap.status,
+            image=snap.image,
+            size_bytes=snap.size_bytes,
+            created_at=snap.created_at,
+            completed_at=snap.completed_at,
+            failure=snap.failure,
+            source_config=source_config,
+        )
+
     async def terminate(
         self,
         *,
@@ -1252,6 +1933,7 @@ class AsyncSandbox:
         timeout_seconds: int | None = None,
         timeout: int | float | None = None,
         secret_names: Sequence[str] | None = None,
+        secrets: Sequence[Secret | str] | None = None,
     ) -> CommandResult:
         """Run a command inside the sandbox and return a text-first ``CommandResult``.
 
@@ -1269,6 +1951,7 @@ class AsyncSandbox:
             timeout_seconds=timeout_seconds,
             timeout=timeout,
             secret_names=secret_names,
+            secrets=secrets,
         )
         return CommandResult.from_exec_result(raw)
 
@@ -1284,6 +1967,7 @@ class AsyncSandbox:
         timeout_seconds: int | None = None,
         timeout: int | float | None = None,
         secret_names: Sequence[str] | None = None,
+        secrets: Sequence[Secret | str] | None = None,
     ) -> AbstractAsyncContextManager[AsyncTTYSession]:
         """Open an interactive PTY session as an async context manager."""
         return self.stream.exec_tty(
@@ -1296,6 +1980,7 @@ class AsyncSandbox:
             timeout_seconds=timeout_seconds,
             timeout=timeout,
             secret_names=secret_names,
+            secrets=secrets,
         )
 
     def spawn(
@@ -1308,6 +1993,7 @@ class AsyncSandbox:
         timeout_seconds: int | None = None,
         timeout: int | float | None = None,
         secret_names: Sequence[str] | None = None,
+        secrets: Sequence[Secret | str] | None = None,
     ) -> _AsyncProcessSpawnContext:
         """Spawn a detached live process inside the sandbox."""
         return self.stream.spawn(
@@ -1318,7 +2004,67 @@ class AsyncSandbox:
             timeout_seconds=timeout_seconds,
             timeout=timeout,
             secret_names=secret_names,
+            secrets=secrets,
         )
+
+    @overload
+    def logs(
+        self,
+        *,
+        follow: bool = False,
+        since: datetime | None = None,
+        raw: Literal[False] = False,
+        encoding: str = "utf-8",
+        errors: str = "replace",
+    ) -> AsyncIterator[str]: ...
+
+    @overload
+    def logs(
+        self,
+        *,
+        follow: bool = False,
+        since: datetime | None = None,
+        raw: Literal[True],
+        encoding: str = "utf-8",
+        errors: str = "replace",
+    ) -> AsyncIterator[bytes]: ...
+
+    @overload
+    def logs(
+        self,
+        *,
+        follow: bool = False,
+        since: datetime | None = None,
+        raw: bool = False,
+        encoding: str = "utf-8",
+        errors: str = "replace",
+    ) -> AsyncIterator[str | bytes]: ...
+
+    async def logs(
+        self,
+        *,
+        follow: bool = False,
+        since: datetime | None = None,
+        raw: bool = False,
+        encoding: str = "utf-8",
+        errors: str = "replace",
+    ) -> AsyncIterator[str | bytes]:
+        """Stream sandbox container logs incrementally as decoded ``str`` (or ``bytes`` if ``raw=True``)."""
+        if raw:
+            async for chunk in self.stream.logs(follow=follow, since=since):
+                if chunk.data:
+                    yield chunk.data
+            return
+
+        decoder = codecs.getincrementaldecoder(encoding)(errors)
+        async for chunk in self.stream.logs(follow=follow, since=since):
+            if chunk.data:
+                text = decoder.decode(chunk.data, final=False)
+                if text:
+                    yield text
+        tail = decoder.decode(b"", final=True)
+        if tail:
+            yield tail
 
     def open(
         self,
@@ -1667,7 +2413,7 @@ async def _create_sandbox_request(
     *,
     idempotency_key: str | None = None,
 ) -> dict[str, Any]:
-    sandboxes = getattr(client, "sandboxes", None)
+    sandboxes = _raw_sandboxes_client(client)
     fn = getattr(sandboxes, "create", None)
     if callable(fn):
         kwargs: dict[str, Any] = dict(payload)
@@ -1680,17 +2426,22 @@ async def _create_sandbox_request(
 
 
 def _normalize_volumes(
-    volumes: Mapping[str, str] | Sequence[Mapping[str, str]],
+    volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]],
 ) -> list[dict[str, str]]:
-    """Normalize Modal-style ``{mount_path: name}`` or ``[{"name": ..., "path": ...}]``."""
+    """Normalize Modal-style ``{mount_path: name | Volume}`` or ``[{"name": ..., "path": ...}]``."""
     if isinstance(volumes, (str, bytes)):
-        raise ValueError("volumes must be a {mount_path: volume_name} mapping or a list of {name, path} dicts")
+        raise ValueError(
+            "volumes must be a {mount_path: volume_name | Volume} mapping or a list of {name, path} dicts"
+        )
 
     raw_pairs: list[tuple[str, str]] = []
     if isinstance(volumes, Mapping):
-        for mount_path, vol_name in volumes.items():
+        for mount_path, vol_spec in volumes.items():
+            vol_name = vol_spec.name if isinstance(vol_spec, Volume) else vol_spec
             if not isinstance(mount_path, str) or not isinstance(vol_name, str):
-                raise ValueError("volumes mapping keys (mount paths) and values (volume names) must be strings")
+                raise ValueError(
+                    "volumes mapping keys (mount paths) and values (volume names or Volume) must be valid"
+                )
             raw_pairs.append((vol_name, mount_path))
     else:
         for entry in volumes:
@@ -1701,7 +2452,8 @@ def _normalize_volumes(
                 raise ValueError(f"unexpected keys in volume entry: {sorted(extra_keys)}")
             if "name" not in entry or "path" not in entry:
                 raise ValueError("each volumes entry must contain both 'name' and 'path'")
-            vol_name = entry["name"]
+            raw_name = entry["name"]
+            vol_name = raw_name.name if isinstance(raw_name, Volume) else raw_name
             mount_path = entry["path"]
             if not isinstance(vol_name, str) or not isinstance(mount_path, str):
                 raise ValueError("volume 'name' and 'path' must be strings")
@@ -1738,7 +2490,7 @@ async def _get_sandbox_request(
     *,
     wait_seconds: float | None = None,
 ) -> dict[str, Any]:
-    sandboxes = getattr(client, "sandboxes", None)
+    sandboxes = _raw_sandboxes_client(client)
     fn = getattr(sandboxes, "get", None)
     if callable(fn):
         if wait_seconds is not None:
@@ -1757,8 +2509,11 @@ async def _list_sandboxes_request(
     client: Any,
     *,
     labels: Mapping[str, str] | None = None,
+    name: str | None = None,
+    include_all: bool = False,
+    members: bool = False,
 ) -> list[dict[str, Any]]:
-    sandboxes = getattr(client, "sandboxes", None)
+    sandboxes = _raw_sandboxes_client(client)
     fn = getattr(sandboxes, "list", None)
     label_params = [f"{k}={v}" for k, v in labels.items()] if labels else None
 
@@ -1773,6 +2528,12 @@ async def _list_sandboxes_request(
                 kwargs["cursor"] = cursor
             if label_params is not None:
                 kwargs["label"] = label_params
+            if name is not None:
+                kwargs["name"] = name
+            if include_all:
+                kwargs["all"] = True
+            if members:
+                kwargs["members"] = True
             resp = await fn(**kwargs)
             if hasattr(resp, "__aiter__"):
                 async for item in resp:
@@ -1788,6 +2549,12 @@ async def _list_sandboxes_request(
                 params["cursor"] = cursor
             if label_params is not None:
                 params["label"] = label_params
+            if name is not None:
+                params["name"] = name
+            if include_all:
+                params["all"] = True
+            if members:
+                params["members"] = True
             _, data = await _api_request(client, "GET", "sandboxes", params=params or None)
             if isinstance(data, list):
                 results.extend(_to_dict(item) for item in data)
@@ -1811,7 +2578,7 @@ async def _update_sandbox_request(
     sandbox_id: str,
     patch: dict[str, Any],
 ) -> dict[str, Any]:
-    sandboxes = getattr(client, "sandboxes", None)
+    sandboxes = _raw_sandboxes_client(client)
     fn = getattr(sandboxes, "update", None)
     if callable(fn):
         return _to_dict(await fn(sandbox_id, **patch))
@@ -1830,7 +2597,7 @@ async def _update_egress_request(
     sandbox_id: str,
     egress_payload: dict[str, Any],
 ) -> dict[str, Any]:
-    sandboxes = getattr(client, "sandboxes", None)
+    sandboxes = _raw_sandboxes_client(client)
     fn = getattr(sandboxes, "update_egress", None) or getattr(sandboxes, "set_egress", None)
     if callable(fn):
         return _to_dict(await fn(sandbox_id, egress=egress_payload))
@@ -1882,7 +2649,7 @@ async def _list_tunnels_request(
     replica: int = 0,
     timeout: float | None = None,
 ) -> dict[int, SandboxTunnel]:
-    sandboxes = getattr(client, "sandboxes", None)
+    sandboxes = _raw_sandboxes_client(client)
     fn = getattr(sandboxes, "list_tunnels", None) or getattr(sandboxes, "tunnels", None)
     params: dict[str, Any] = {}
     if replica != 0:
@@ -1931,7 +2698,7 @@ async def _create_tunnel_request(
     sandbox_id: str,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
-    sandboxes = getattr(client, "sandboxes", None)
+    sandboxes = _raw_sandboxes_client(client)
     fn = getattr(sandboxes, "create_tunnel", None) or getattr(sandboxes, "open_tunnel", None)
     if callable(fn):
         return _to_dict(await fn(sandbox_id, **payload))
@@ -1952,7 +2719,7 @@ async def _delete_tunnel_request(
     *,
     replica: int = 0,
 ) -> None:
-    sandboxes = getattr(client, "sandboxes", None)
+    sandboxes = _raw_sandboxes_client(client)
     fn = getattr(sandboxes, "delete_tunnel", None) or getattr(sandboxes, "close_tunnel", None)
     if callable(fn):
         if replica != 0:
@@ -1970,7 +2737,7 @@ async def _create_connect_token_request(
     sandbox_id: str,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
-    sandboxes = getattr(client, "sandboxes", None)
+    sandboxes = _raw_sandboxes_client(client)
     fn = getattr(sandboxes, "create_connect_token", None)
     if callable(fn):
         return _to_dict(await fn(sandbox_id, **payload))
@@ -1989,7 +2756,7 @@ async def _create_snapshot_request(
     sandbox_id: str,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
-    sandboxes = getattr(client, "sandboxes", None)
+    sandboxes = _raw_sandboxes_client(client)
     fn = getattr(sandboxes, "create_snapshot", None)
     if callable(fn):
         return _to_dict(await fn(sandbox_id, **payload))
@@ -2004,7 +2771,7 @@ async def _create_snapshot_request(
 
 
 async def _get_snapshot_request(client: Any, snapshot_id: str) -> dict[str, Any]:
-    sandboxes = getattr(client, "sandboxes", None)
+    sandboxes = _raw_sandboxes_client(client)
     fn = getattr(sandboxes, "get_snapshot", None)
     if callable(fn):
         return _to_dict(await fn(snapshot_id))
@@ -2014,7 +2781,7 @@ async def _get_snapshot_request(client: Any, snapshot_id: str) -> dict[str, Any]
 
 
 async def _list_snapshots_request(client: Any) -> list[dict[str, Any]]:
-    sandboxes = getattr(client, "sandboxes", None)
+    sandboxes = _raw_sandboxes_client(client)
     fn = getattr(sandboxes, "list_snapshots", None)
     results: list[dict[str, Any]] = []
     seen_cursors: set[str] = set()
@@ -2050,7 +2817,7 @@ async def _list_snapshots_request(client: Any) -> list[dict[str, Any]]:
 
 
 async def _delete_snapshot_request(client: Any, snapshot_id: str) -> None:
-    sandboxes = getattr(client, "sandboxes", None)
+    sandboxes = _raw_sandboxes_client(client)
     fn = getattr(sandboxes, "delete_snapshot", None)
     if callable(fn):
         await fn(snapshot_id)
@@ -2191,7 +2958,7 @@ async def _create_transfer_request(
     sandbox_id: str,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
-    sandboxes = getattr(client, "sandboxes", None)
+    sandboxes = _raw_sandboxes_client(client)
     fn = getattr(sandboxes, "create_transfer", None)
     if callable(fn):
         return _to_dict(await fn(sandbox_id, **payload))
@@ -2206,7 +2973,7 @@ async def _create_transfer_request(
 
 
 async def _stop_sandbox_request(client: Any, sandbox_id: str) -> dict[str, Any]:
-    sandboxes = getattr(client, "sandboxes", None)
+    sandboxes = _raw_sandboxes_client(client)
     fn = getattr(sandboxes, "stop", None)
     if callable(fn):
         return _to_dict(await fn(sandbox_id))

@@ -19,6 +19,7 @@ import zlib
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from types import TracebackType
 from typing import IO, Any, cast
 
@@ -32,6 +33,7 @@ from .errors import (
 )
 from .filesystem import AsyncSandboxFilesystem
 from .process import AsyncProcess, _AsyncProcessSpawnContext
+from .secret import Secret, _merge_exec_env_and_secrets
 from .session import AsyncSandboxSessionManager, _is_auth_error
 
 _STDIN_CHUNK = 32 << 10
@@ -193,6 +195,45 @@ class CommandResult:
             f"command exited with code {self.exit_code}{suffix}",
             {"exit_code": self.exit_code, "timed_out": False},
         )
+
+
+@dataclass(frozen=True)
+class LogChunk:
+    """One streamed log chunk returned by ``AsyncSandboxStream.logs(...)``."""
+
+    data: bytes
+    stream: str = "stdout"
+    at: datetime | None = None
+    session_id: str | None = None
+    eof: bool = False
+
+    @property
+    def text(self) -> str:
+        """UTF-8 decoded chunk text (replacing invalid byte sequences)."""
+        return self.data.decode("utf-8", errors="replace")
+
+
+def _pb_stream_name(stream_val: int) -> str:
+    if stream_val == session_pb2.STREAM_STDERR:
+        return "stderr"
+    if stream_val == session_pb2.STREAM_STDOUT:
+        return "stdout"
+    return "unspecified"
+
+
+def _log_chunk_from_pb(pb: Any) -> LogChunk:
+    at: datetime | None = None
+    if pb.HasField("at"):
+        ts = pb.at
+        at = datetime.fromtimestamp(ts.seconds + ts.nanos / 1_000_000_000.0, tz=timezone.utc)
+    sid = str(pb.session_id) if pb.session_id else None
+    return LogChunk(
+        data=bytes(pb.data),
+        stream=_pb_stream_name(int(pb.stream)),
+        at=at,
+        session_id=sid,
+        eof=bool(pb.eof),
+    )
 
 
 class AsyncTTYSession:
@@ -1041,6 +1082,7 @@ class AsyncSandboxStream:
         timeout_seconds: int | None = None,
         timeout: int | float | None = None,
         secret_names: Sequence[str] | None = None,
+        secrets: Sequence[Secret | str] | None = None,
     ) -> ExecResult:
         """Run ``argv`` inside the sandbox over ``SessionService.Exec``.
 
@@ -1050,6 +1092,7 @@ class AsyncSandboxStream:
         """
         effective_workdir = _resolve_workdir(workdir, cwd)
         effective_timeout = _resolve_timeout_seconds(timeout_seconds, timeout)
+        merged_env, merged_secret_names = _merge_exec_env_and_secrets(env, secret_names, secrets)
 
         stdin_bytes: bytes | None = None
         stdin_stream: AsyncIterable[bytes] | None = None
@@ -1068,14 +1111,14 @@ class AsyncSandboxStream:
         start_kwargs: dict[str, Any] = {
             "argv": list(argv),
             "tty": False,
-            "env": dict(env) if env else {},
+            "env": merged_env,
         }
         if effective_workdir:
             start_kwargs["workdir"] = effective_workdir
         if effective_timeout is not None and effective_timeout > 0:
             start_kwargs["timeout_seconds"] = effective_timeout
-        if secret_names:
-            start_kwargs["secret_names"] = list(secret_names)
+        if merged_secret_names:
+            start_kwargs["secret_names"] = merged_secret_names
         start_frame = session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**start_kwargs))
 
         stale_token: str | None = None
@@ -1224,17 +1267,19 @@ class AsyncSandboxStream:
         timeout_seconds: int | None = None,
         timeout: int | float | None = None,
         secret_names: Sequence[str] | None = None,
+        secrets: Sequence[Secret | str] | None = None,
     ) -> AsyncIterator[AsyncTTYSession]:
         """Open an interactive PTY session as an async context manager."""
         if rows <= 0 or cols <= 0:
             raise ValueError("rows and cols must be positive integers")
         effective_workdir = _resolve_workdir(workdir, cwd)
         effective_timeout = _resolve_timeout_seconds(timeout_seconds, timeout)
+        merged_env, merged_secret_names = _merge_exec_env_and_secrets(env, secret_names, secrets)
 
         start_kwargs: dict[str, Any] = {
             "argv": list(argv),
             "tty": True,
-            "env": dict(env) if env else {},
+            "env": merged_env,
             "rows": rows,
             "cols": cols,
         }
@@ -1242,8 +1287,8 @@ class AsyncSandboxStream:
             start_kwargs["workdir"] = effective_workdir
         if effective_timeout is not None and effective_timeout > 0:
             start_kwargs["timeout_seconds"] = effective_timeout
-        if secret_names:
-            start_kwargs["secret_names"] = list(secret_names)
+        if merged_secret_names:
+            start_kwargs["secret_names"] = merged_secret_names
         start_frame = session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**start_kwargs))
 
         stale_token: str | None = None
@@ -1648,6 +1693,7 @@ class AsyncSandboxStream:
         timeout_seconds: int | None = None,
         timeout: int | float | None = None,
         secret_names: Sequence[str] | None = None,
+        secrets: Sequence[Secret | str] | None = None,
     ) -> _AsyncProcessSpawnContext:
         """Spawn a detached live process over ``SessionService.Exec``."""
         effective_workdir = _resolve_workdir(workdir, cwd)
@@ -1662,8 +1708,59 @@ class AsyncSandboxStream:
                 workdir=effective_workdir,
                 timeout_seconds=effective_timeout,
                 secret_names=secret_names,
+                secrets=secrets,
             )
         )
+
+    async def logs(
+        self,
+        *,
+        follow: bool = False,
+        since: datetime | None = None,
+    ) -> AsyncIterator[LogChunk]:
+        """Stream sandbox container logs over ``SessionService.Logs``."""
+        req_kwargs: dict[str, Any] = {"follow": bool(follow)}
+        if since is not None:
+            req_kwargs["since"] = (
+                since.replace(tzinfo=timezone.utc)
+                if since.tzinfo is None
+                else since.astimezone(timezone.utc)
+            )
+        req = session_pb2.LogsRequest(**req_kwargs)
+
+        stale_token: str | None = None
+        for attempt in range(2):
+            channel, creds = await self._manager.get_session(
+                self._sandbox,
+                self._replica,
+                force_refresh=(attempt > 0),
+                stale_token=stale_token,
+            )
+            stub = session_pb2_grpc.SessionServiceStub(channel)
+            call = stub.Logs(req, metadata=(("authorization", f"Bearer {creds.token}"),))
+            yielded_any = False
+            try:
+                while True:
+                    chunk_pb = await call.read()
+                    if chunk_pb == grpc.aio.EOF:
+                        return
+                    yielded_any = True
+                    yield _log_chunk_from_pb(chunk_pb)
+            except asyncio.CancelledError:
+                call.cancel()
+                raise
+            except GeneratorExit:
+                call.cancel()
+                return
+            except grpc.aio.AioRpcError as exc:
+                if attempt == 0 and not yielded_any and _is_auth_error(exc):
+                    self._manager.invalidate(self._sandbox, self._replica, token=creds.token)
+                    stale_token = creds.token
+                    continue
+                raise _from_rpc(exc) from None
+            finally:
+                with contextlib.suppress(Exception):
+                    call.cancel()
 
     def port_forward(
         self,
@@ -1689,5 +1786,6 @@ __all__ = [
     "AsyncTTYSession",
     "CommandResult",
     "ExecResult",
+    "LogChunk",
     "OutputCallback",
 ]

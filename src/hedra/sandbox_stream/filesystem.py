@@ -551,6 +551,29 @@ class AsyncSandboxFilesystem:
                 raise _from_rpc(exc) from None
         raise SandboxStreamError("unauthenticated", "authentication failed after session refresh")
 
+    async def rename(self, old_path: str, new_path: str) -> FileInfo | None:
+        """Rename/move ``old_path`` to ``new_path`` inside the sandbox via ``FsRename``."""
+        clean_old = _check_abs_path(old_path)
+        clean_new = _check_abs_path(new_path)
+        req = session_pb2.FsRenameRequest(old_path=clean_old, new_path=clean_new)
+        stale_token: str | None = None
+        for attempt in range(2):
+            stub, metadata, token = await self._get_stub(
+                force_refresh=(attempt > 0), stale_token=stale_token
+            )
+            try:
+                resp = await stub.FsRename(req, metadata=metadata)
+                if resp.HasField("info"):
+                    return _file_info_from_pb(resp.info)
+                return None
+            except grpc.aio.AioRpcError as exc:
+                if attempt == 0 and _is_auth_error(exc):
+                    self._manager.invalidate(self._sandbox, self._replica, token=token)
+                    stale_token = token
+                    continue
+                raise _from_rpc(exc) from None
+        raise SandboxStreamError("unauthenticated", "authentication failed after session refresh")
+
     async def watch(
         self,
         path: str,

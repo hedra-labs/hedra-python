@@ -84,4 +84,22 @@ async def _api_request(
         raise SandboxStreamError("internal", f"invalid JSON from {method} /{path}: {exc}") from exc
 
 
-__all__ = ["_api_request", "_raise_for_http_error", "_to_dict"]
+def _raw_sandboxes_client(client: Any) -> Any:
+    """Return the underlying generated raw sandboxes REST client, never the handle facade.
+
+    Guards against infinite recursion when ``client.sandboxes`` is an
+    ``AsyncSandboxesClient`` / ``SyncSandboxesClient`` handle namespace.
+    """
+    getter = getattr(client, "_get_raw_sandboxes_client", None)
+    if callable(getter):
+        return getter()
+    raw_attr = getattr(client, "sandboxes_raw", None)
+    if raw_attr is not None:
+        return raw_attr
+    candidate = getattr(client, "sandboxes", None)
+    if candidate is None or getattr(candidate, "_is_sandbox_handle_namespace", False):
+        return None
+    return candidate
+
+
+__all__ = ["_api_request", "_raise_for_http_error", "_raw_sandboxes_client", "_to_dict"]

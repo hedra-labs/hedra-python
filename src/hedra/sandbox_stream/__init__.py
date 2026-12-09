@@ -13,6 +13,10 @@ from .filesystem import (
     FileWatchEvent,
 )
 from .image import Image
+from .namespace import (
+    AsyncSandboxesClient,
+    SyncSandboxesClient,
+)
 from .process import (
     AsyncProcess,
     AsyncProcessStream,
@@ -24,6 +28,7 @@ from .sandbox import (
     SandboxSnapshot,
     SandboxTunnel,
 )
+from .secret import Secret
 from .session import (
     AsyncSandboxSessionManager,
     SessionCredentials,
@@ -35,6 +40,7 @@ from .stream import (
     AsyncTTYSession,
     CommandResult,
     ExecResult,
+    LogChunk,
     OutputCallback,
 )
 from .sync import (
@@ -44,6 +50,11 @@ from .sync import (
     SyncSandbox,
     SyncSandboxFile,
     SyncSandboxFilesystem,
+    SyncTTYSession,
+)
+from .volume import (
+    Volume,
+    VolumeFileEntry,
 )
 
 __all__ = [
@@ -55,12 +66,14 @@ __all__ = [
     "AsyncSandboxFilesystem",
     "AsyncSandboxSessionManager",
     "AsyncSandboxStream",
+    "AsyncSandboxesClient",
     "AsyncTTYSession",
     "CommandResult",
     "ExecResult",
     "FileInfo",
     "FileWatchEvent",
     "Image",
+    "LogChunk",
     "OutputCallback",
     "Sandbox",
     "SandboxBuildError",
@@ -70,6 +83,7 @@ __all__ = [
     "SandboxStreamError",
     "SandboxTunnel",
     "SandboxUnreachableError",
+    "Secret",
     "SessionCredentials",
     "SessionMinter",
     "SyncPortForward",
@@ -78,4 +92,8 @@ __all__ = [
     "SyncSandbox",
     "SyncSandboxFile",
     "SyncSandboxFilesystem",
+    "SyncSandboxesClient",
+    "SyncTTYSession",
+    "Volume",
+    "VolumeFileEntry",
 ]

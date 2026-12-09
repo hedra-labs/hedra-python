@@ -22,6 +22,7 @@ from .sandbox_stream import (
     AsyncProcess,
     AsyncProcessStream,
     AsyncSandbox,
+    AsyncSandboxesClient,
     AsyncSandboxFile,
     AsyncSandboxFilesystem,
     AsyncSandboxSessionManager,
@@ -32,6 +33,8 @@ from .sandbox_stream import (
     FileInfo,
     FileWatchEvent,
     Image,
+    LogChunk,
+    Sandbox,
     SandboxBuildError,
     SandboxConnectToken,
     SandboxDisconnectedError,
@@ -39,14 +42,20 @@ from .sandbox_stream import (
     SandboxStreamError,
     SandboxTunnel,
     SandboxUnreachableError,
+    Secret,
     SessionCredentials,
     SyncPortForward,
     SyncProcess,
     SyncProcessStream,
     SyncSandbox,
+    SyncSandboxesClient,
     SyncSandboxFile,
     SyncSandboxFilesystem,
+    SyncTTYSession,
+    Volume,
+    VolumeFileEntry,
 )
+from .sandbox_stream._http import _raw_sandboxes_client
 from .sandbox_stream.sandbox import _SandboxCreateContext
 from .sandbox_stream.sync import _SyncLoopRunner
 
@@ -56,6 +65,7 @@ __all__ = [
     "AsyncProcess",
     "AsyncProcessStream",
     "AsyncSandbox",
+    "AsyncSandboxesClient",
     "AsyncSandboxFile",
     "AsyncSandboxFilesystem",
     "AsyncSandboxSessionManager",
@@ -67,6 +77,8 @@ __all__ = [
     "FileWatchEvent",
     "Hedra",
     "Image",
+    "LogChunk",
+    "Sandbox",
     "SandboxBuildError",
     "SandboxConnectToken",
     "SandboxDisconnectedError",
@@ -74,13 +86,18 @@ __all__ = [
     "SandboxStreamError",
     "SandboxTunnel",
     "SandboxUnreachableError",
+    "Secret",
     "SessionCredentials",
     "SyncPortForward",
     "SyncProcess",
     "SyncProcessStream",
     "SyncSandbox",
+    "SyncSandboxesClient",
     "SyncSandboxFile",
     "SyncSandboxFilesystem",
+    "SyncTTYSession",
+    "Volume",
+    "VolumeFileEntry",
 ]
 
 
@@ -165,6 +182,31 @@ class Hedra(BaseHedra):
         self._sandbox_async_client: typing.Optional["AsyncHedra"] = None
         self._sandbox_owns_async_client: bool = False
         self._sandbox_follow_redirects = follow_redirects
+        self._sandboxes_client: typing.Optional[SyncSandboxesClient] = None
+        self._sandboxes_raw_override: typing.Any = None
+
+    def _get_raw_sandboxes_client(self) -> typing.Any:
+        if self._sandboxes_raw_override is not None:
+            return self._sandboxes_raw_override
+        raw_attr = getattr(super(), "sandboxes_raw", None)
+        if raw_attr is not None:
+            return raw_attr
+        return getattr(super(), "sandboxes", None)
+
+    @property
+    def sandboxes_raw(self) -> typing.Any:
+        return self._get_raw_sandboxes_client()
+
+    @property
+    def sandboxes(self) -> SyncSandboxesClient:
+        """Handle-first sandboxes namespace returning live ``SyncSandbox`` handles."""
+        if self._sandboxes_client is None:
+            self._sandboxes_client = SyncSandboxesClient(self)
+        return self._sandboxes_client
+
+    @sandboxes.setter
+    def sandboxes(self, value: typing.Any) -> None:
+        self._sandboxes_raw_override = value
 
     def _get_sandbox_sync_bridge(self) -> typing.Tuple[_SyncLoopRunner, "AsyncHedra"]:
         with self._sandbox_sync_lock:
@@ -212,7 +254,10 @@ class Hedra(BaseHedra):
         shm_gb: typing.Optional[int] = None,
         command: typing.Optional[typing.Sequence[str]] = None,
         idle: typing.Optional[bool] = None,
-        env: typing.Optional[typing.Mapping[str, typing.Union[str, typing.Mapping[str, str]]]] = None,
+        env: typing.Optional[
+            typing.Mapping[str, typing.Union[str, typing.Mapping[str, str], Secret]]
+        ] = None,
+        secrets: typing.Optional[typing.Sequence[typing.Union[Secret, str]]] = None,
         labels: typing.Optional[typing.Mapping[str, str]] = None,
         timeout: typing.Optional[int] = None,
         idle_timeout: typing.Optional[int] = None,
@@ -224,7 +269,7 @@ class Hedra(BaseHedra):
         dind: bool = False,
         volumes: typing.Optional[
             typing.Union[
-                typing.Mapping[str, str],
+                typing.Mapping[str, typing.Union[str, Volume]],
                 typing.Sequence[typing.Mapping[str, str]],
             ]
         ] = None,
@@ -242,9 +287,8 @@ class Hedra(BaseHedra):
         force_build: bool = False,
         idempotency_key: typing.Optional[str] = None,
     ) -> SyncSandbox:
-        """Create a sandbox synchronously (delegating to ``SyncSandbox.create(self, ...)``)."""
-        return SyncSandbox.create(
-            self,
+        """Create a sandbox synchronously (alias for ``self.sandboxes.create(...)``)."""
+        return self.sandboxes.create(
             image=image,
             name=name,
             gpu=gpu,
@@ -255,6 +299,7 @@ class Hedra(BaseHedra):
             command=command,
             idle=idle,
             env=env,
+            secrets=secrets,
             labels=labels,
             timeout=timeout,
             idle_timeout=idle_timeout,
@@ -325,9 +370,34 @@ class AsyncHedra(AsyncBaseHedra):
         self._sandbox_broker_insecure = sandbox_broker_insecure
         self._sandbox_broker_root_certificates = sandbox_broker_root_certificates
         self._sandbox_session_manager: typing.Optional[AsyncSandboxSessionManager] = None
+        self._sandboxes_client: typing.Optional[AsyncSandboxesClient] = None
+        self._sandboxes_raw_override: typing.Any = None
+
+    def _get_raw_sandboxes_client(self) -> typing.Any:
+        if self._sandboxes_raw_override is not None:
+            return self._sandboxes_raw_override
+        raw_attr = getattr(super(), "sandboxes_raw", None)
+        if raw_attr is not None:
+            return raw_attr
+        return getattr(super(), "sandboxes", None)
+
+    @property
+    def sandboxes_raw(self) -> typing.Any:
+        return self._get_raw_sandboxes_client()
+
+    @property
+    def sandboxes(self) -> AsyncSandboxesClient:
+        """Handle-first sandboxes namespace returning live ``AsyncSandbox`` handles."""
+        if self._sandboxes_client is None:
+            self._sandboxes_client = AsyncSandboxesClient(self)
+        return self._sandboxes_client
+
+    @sandboxes.setter
+    def sandboxes(self, value: typing.Any) -> None:
+        self._sandboxes_raw_override = value
 
     async def _mint_sandbox_session(self, sandbox: str, replica: int) -> SessionCredentials:
-        sandboxes_client = getattr(self, "sandboxes", None)
+        sandboxes_client = _raw_sandboxes_client(self)
         create_session = getattr(sandboxes_client, "create_session", None)
         if callable(create_session):
             session_obj = await create_session(sandbox, replica=replica)
@@ -392,7 +462,10 @@ class AsyncHedra(AsyncBaseHedra):
         shm_gb: typing.Optional[int] = None,
         command: typing.Optional[typing.Sequence[str]] = None,
         idle: typing.Optional[bool] = None,
-        env: typing.Optional[typing.Mapping[str, typing.Union[str, typing.Mapping[str, str]]]] = None,
+        env: typing.Optional[
+            typing.Mapping[str, typing.Union[str, typing.Mapping[str, str], Secret]]
+        ] = None,
+        secrets: typing.Optional[typing.Sequence[typing.Union[Secret, str]]] = None,
         labels: typing.Optional[typing.Mapping[str, str]] = None,
         timeout: typing.Optional[int] = None,
         idle_timeout: typing.Optional[int] = None,
@@ -404,7 +477,7 @@ class AsyncHedra(AsyncBaseHedra):
         dind: bool = False,
         volumes: typing.Optional[
             typing.Union[
-                typing.Mapping[str, str],
+                typing.Mapping[str, typing.Union[str, Volume]],
                 typing.Sequence[typing.Mapping[str, str]],
             ]
         ] = None,
@@ -422,13 +495,12 @@ class AsyncHedra(AsyncBaseHedra):
         force_build: bool = False,
         idempotency_key: typing.Optional[str] = None,
     ) -> _SandboxCreateContext:
-        """Create a sandbox (delegating to ``AsyncSandbox.create(self, ...)``).
+        """Create a sandbox (alias for ``self.sandboxes.create(...)``).
 
         Supports both ``await client.create_sandbox(...)`` and
         ``async with client.create_sandbox(...) as sb:``.
         """
-        return AsyncSandbox.create(
-            self,
+        return self.sandboxes.create(
             image=image,
             name=name,
             gpu=gpu,
@@ -439,6 +511,7 @@ class AsyncHedra(AsyncBaseHedra):
             command=command,
             idle=idle,
             env=env,
+            secrets=secrets,
             labels=labels,
             timeout=timeout,
             idle_timeout=idle_timeout,

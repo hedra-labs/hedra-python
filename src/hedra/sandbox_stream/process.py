@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import math
-from collections.abc import Coroutine, Generator, Mapping, Sequence
+from collections.abc import AsyncIterator, Coroutine, Generator, Mapping, Sequence
 from types import TracebackType
 from typing import Any
 
 import grpc.aio  # type: ignore[import-untyped]
 from ._proto import session_pb2, session_pb2_grpc
 from .errors import SandboxStreamError, _from_rpc
+from .secret import Secret, _merge_exec_env_and_secrets
 from .session import AsyncSandboxSessionManager, _is_auth_error
 
 _STDIN_CHUNK = 32 << 10
@@ -51,6 +53,55 @@ class AsyncProcessStream:
             chunks.append(chunk)
         return b"".join(chunks)
 
+    async def read_text(
+        self,
+        *,
+        encoding: str = "utf-8",
+        errors: str = "replace",
+    ) -> str:
+        """Read and decode all remaining output as text."""
+        raw = await self.read()
+        return raw.decode(encoding, errors=errors)
+
+    async def lines(
+        self,
+        *,
+        encoding: str = "utf-8",
+        errors: str = "replace",
+        keepends: bool = False,
+    ) -> AsyncIterator[str]:
+        """Yield decoded text lines incrementally (safe across split multi-byte UTF-8 chunks)."""
+        decoder = codecs.getincrementaldecoder(encoding)(errors)
+        buf = ""
+        async for chunk in self:
+            buf += decoder.decode(chunk, final=False)
+            while True:
+                idx = buf.find("\n")
+                if idx < 0:
+                    break
+                raw_line = buf[: idx + 1]
+                buf = buf[idx + 1 :]
+                if keepends:
+                    yield raw_line
+                else:
+                    yield raw_line[:-2] if raw_line.endswith("\r\n") else raw_line[:-1]
+        tail = decoder.decode(b"", final=True)
+        if tail:
+            buf += tail
+        if buf:
+            while True:
+                idx = buf.find("\n")
+                if idx < 0:
+                    break
+                raw_line = buf[: idx + 1]
+                buf = buf[idx + 1 :]
+                if keepends:
+                    yield raw_line
+                else:
+                    yield raw_line[:-2] if raw_line.endswith("\r\n") else raw_line[:-1]
+            if buf:
+                yield buf if keepends else (buf[:-1] if buf.endswith("\r") else buf)
+
 
 class AsyncProcess:
     """Live detached process handle backed by a ``SessionService.Exec`` gRPC stream.
@@ -89,6 +140,7 @@ class AsyncProcess:
         timeout_seconds: int | None = None,
         timeout: int | float | None = None,
         secret_names: Sequence[str] | None = None,
+        secrets: Sequence[Secret | str] | None = None,
     ) -> AsyncProcess:
         """Open a ``SessionService.Exec`` stream and return a running ``AsyncProcess``."""
         if workdir is not None and cwd is not None:
@@ -106,17 +158,18 @@ class AsyncProcess:
                 raise ValueError(f"timeout_seconds must be >= 0, got {timeout_seconds!r}")
             effective_timeout = timeout_seconds
 
+        merged_env, merged_secret_names = _merge_exec_env_and_secrets(env, secret_names, secrets)
         start_kwargs: dict[str, Any] = {
             "argv": list(argv),
             "tty": False,
-            "env": dict(env) if env else {},
+            "env": merged_env,
         }
         if effective_workdir:
             start_kwargs["workdir"] = effective_workdir
         if effective_timeout is not None and effective_timeout > 0:
             start_kwargs["timeout_seconds"] = effective_timeout
-        if secret_names:
-            start_kwargs["secret_names"] = list(secret_names)
+        if merged_secret_names:
+            start_kwargs["secret_names"] = merged_secret_names
         start_frame = session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**start_kwargs))
 
         stale_token: str | None = None
