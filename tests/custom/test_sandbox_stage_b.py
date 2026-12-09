@@ -745,7 +745,8 @@ async def test_tunnels_labels_idle_timeout_snapshots_and_egress(
             await sb.set_egress()
 
         # Tunnels (default protocol="encrypted", both `{"data": [...]}` and `{port: {...}}` shapes)
-        tun = await sb.expose_port(
+        assert not hasattr(sb, "expose_port")
+        tun = await sb.open_tunnel(
             8080,
             auth_mode="token",
             inbound_cidr_allowlist=["203.0.113.0/24"],
@@ -764,6 +765,18 @@ async def test_tunnels_labels_idle_timeout_snapshots_and_egress(
 
         tuns_list = await sb.tunnels()
         assert 8080 in tuns_list and tuns_list[8080].id == "tun_1"
+        assert [u for m, u, _ in seen if m == "GET" and "/tunnels" in u][-1].endswith("/tunnels")
+
+        # tunnels(timeout=...) forwards query param and clamps to 50s
+        await sb.tunnels(timeout=15)
+        assert "timeout=15.0" in [u for m, u, _ in seen if m == "GET" and "/tunnels" in u][-1]
+        await sb.tunnels(timeout=120)
+        assert "timeout=50.0" in [u for m, u, _ in seen if m == "GET" and "/tunnels" in u][-1]
+        await sb.tunnels(timeout=0)
+        assert "timeout=0.0" in [u for m, u, _ in seen if m == "GET" and "/tunnels" in u][-1]
+        for bad_timeout in (-1.0, float("nan"), float("inf")):
+            with pytest.raises(ValueError, match="timeout"):
+                await sb.tunnels(timeout=bad_timeout)
 
         tunnel_list_mode = "map"
         tuns_map = await sb.tunnels()
@@ -782,17 +795,18 @@ async def test_tunnels_labels_idle_timeout_snapshots_and_egress(
 
         await sb.close_tunnel(8080)
 
-        # Non-zero replica forwards `replica` on tunnel calls
+        # Non-zero replica forwards `replica` on tunnel calls (including with timeout)
         sb_r2 = AsyncSandbox(client, {"id": "sandbox_b", "name": "sb", "status": "active"}, replica=2)
-        await sb_r2.expose_port(8080, protocol="h2")
+        await sb_r2.open_tunnel(8080, protocol="h2")
         assert [b for m, u, b in seen if m == "POST" and u.endswith("/tunnels")][-1] == {
             "port": 8080,
             "protocol": "h2",
             "auth_mode": "none",
             "replica": 2,
         }
-        await sb_r2.tunnels()
-        assert any(m == "GET" and u.endswith("/tunnels?replica=2") for m, u, _ in seen)
+        await sb_r2.tunnels(timeout=10)
+        last_tun_get = [u for m, u, _ in seen if m == "GET" and "/tunnels" in u][-1]
+        assert "replica=2" in last_tun_get and "timeout=10.0" in last_tun_get
         await sb_r2.create_connect_token(8080, user_metadata="meta-str")
         assert [b for m, u, b in seen if m == "POST" and u.endswith("/connect-token")][-1] == {
             "port": 8080,
@@ -930,10 +944,12 @@ def test_sync_sandbox_stage_b_end_to_end(tmp_path: Path) -> None:
                 assert proc.wait(timeout=5.0) == 0
 
             # Sync tunnels, idle timeout, egress, snapshots
-            t = sb.expose_port(3000)
+            assert not hasattr(sb, "expose_port")
+            t = sb.open_tunnel(3000)
             assert t.protocol == "encrypted"
             assert t.url == "https://t.run"
             assert 3000 in sb.tunnels()
+            assert 3000 in sb.tunnels(timeout=20)
             assert sb.create_connect_token(3000, user_metadata={"user": "alice"}, ttl_seconds=300).token == "tok"
             sb.close_tunnel(3000)
             sb.set_idle_timeout(600)

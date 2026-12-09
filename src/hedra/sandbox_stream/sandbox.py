@@ -8,6 +8,7 @@ import gzip
 import hashlib
 import io
 import json
+import math
 import os
 import posixpath
 import queue
@@ -327,6 +328,10 @@ class AsyncSandbox:
         spot: bool = False,
         dind: bool = False,
         ports: Sequence[Mapping[str, Any]] | None = None,
+        encrypted_ports: Sequence[int] | None = None,
+        h2_ports: Sequence[int] | None = None,
+        unencrypted_ports: Sequence[int] | None = None,
+        inbound_cidr_allowlist: Sequence[str] | None = None,
         replicas: int = 1,
         replica: int = 0,
         wait: bool = True,
@@ -343,6 +348,10 @@ class AsyncSandbox:
         When ``name`` is omitted, ``POST /sandboxes`` auto-generates a name.
         ``gpu`` may be a single shape (``"H100"`` / ``"h100:1"``) or an ordered
         fallback list (``["H100", "A100:2"]``, mapped to ``gpu`` + ``gpu_fallbacks``).
+        ``ports`` configures the routed HTTP endpoint in ``POST /sandboxes``;
+        ``encrypted_ports``, ``h2_ports``, and ``unencrypted_ports`` (with
+        optional ``inbound_cidr_allowlist``) open dynamic tunnels via
+        ``POST /sandboxes/{id}/tunnels`` once the sandbox is created.
         """
         return _SandboxCreateContext(
             cls._create(
@@ -367,6 +376,10 @@ class AsyncSandbox:
                 spot=spot,
                 dind=dind,
                 ports=ports,
+                encrypted_ports=encrypted_ports,
+                h2_ports=h2_ports,
+                unencrypted_ports=unencrypted_ports,
+                inbound_cidr_allowlist=inbound_cidr_allowlist,
                 replicas=replicas,
                 replica=replica,
                 wait=wait,
@@ -403,6 +416,10 @@ class AsyncSandbox:
         spot: bool = False,
         dind: bool = False,
         ports: Sequence[Mapping[str, Any]] | None = None,
+        encrypted_ports: Sequence[int] | None = None,
+        h2_ports: Sequence[int] | None = None,
+        unencrypted_ports: Sequence[int] | None = None,
+        inbound_cidr_allowlist: Sequence[str] | None = None,
         replicas: int = 1,
         replica: int = 0,
         wait: bool = True,
@@ -414,6 +431,13 @@ class AsyncSandbox:
     ) -> AsyncSandbox:
         if dind and gpu is not None:
             raise ValueError("dind=True is only supported on CPU MicroVM sandboxes (omit gpu)")
+
+        tunnel_specs = _collect_tunnel_specs(
+            encrypted_ports=encrypted_ports,
+            h2_ports=h2_ports,
+            unencrypted_ports=unencrypted_ports,
+            inbound_cidr_allowlist=inbound_cidr_allowlist,
+        )
 
         if isinstance(image, Image):
             image_ref = await image.build(client, force=force_build, poll_interval=poll_interval)
@@ -491,13 +515,20 @@ class AsyncSandbox:
         )
         sandbox = cls(client, created_data, replica=replica)
 
-        if wait:
+        if wait or tunnel_specs:
             try:
-                await sandbox.wait_until_active(
-                    timeout=ready_timeout,
-                    poll_interval=poll_interval,
-                    probe_exec=probe_exec,
-                )
+                if wait:
+                    await sandbox.wait_until_active(
+                        timeout=ready_timeout,
+                        poll_interval=poll_interval,
+                        probe_exec=probe_exec,
+                    )
+                for tunnel_port, tunnel_protocol in tunnel_specs:
+                    await sandbox.open_tunnel(
+                        tunnel_port,
+                        protocol=tunnel_protocol,
+                        inbound_cidr_allowlist=inbound_cidr_allowlist,
+                    )
             except BaseException:
                 with contextlib.suppress(BaseException):
                     await asyncio.shield(sandbox.terminate())
@@ -794,11 +825,26 @@ class AsyncSandbox:
 
     # ------------------------------------------------------------ tunnels
 
-    async def tunnels(self) -> dict[int, SandboxTunnel]:
-        """List active dynamic tunnels exposed on this sandbox, keyed by port."""
-        return await _list_tunnels_request(self._client, self.id, replica=self._replica)
+    async def tunnels(self, timeout: float | None = None) -> dict[int, SandboxTunnel]:
+        """List active dynamic tunnels exposed on this sandbox, keyed by port.
 
-    async def expose_port(
+        When ``timeout`` is provided, validates ``timeout >= 0``, clamps to
+        ``50.0`` seconds, and forwards ``timeout`` as a query parameter to
+        ``GET /sandboxes/{id}/tunnels``.
+        """
+        clamped_timeout: float | None = None
+        if timeout is not None:
+            if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout < 0:
+                raise ValueError(f"timeout must be a finite number >= 0, got {timeout!r}")
+            clamped_timeout = min(float(timeout), 50.0)
+        return await _list_tunnels_request(
+            self._client,
+            self.id,
+            replica=self._replica,
+            timeout=clamped_timeout,
+        )
+
+    async def open_tunnel(
         self,
         port: int,
         *,
@@ -806,8 +852,8 @@ class AsyncSandbox:
         auth_mode: str = "none",
         inbound_cidr_allowlist: Sequence[str] | None = None,
     ) -> SandboxTunnel:
-        """Expose a port dynamically via ``POST /sandboxes/{id}/tunnels``."""
-        if not (1 <= port <= 65535):
+        """Open a dynamic inbound tunnel via ``POST /sandboxes/{id}/tunnels``."""
+        if isinstance(port, bool) or not (1 <= port <= 65535):
             raise ValueError(f"port must be between 1 and 65535, got {port}")
         payload: dict[str, Any] = {
             "port": port,
@@ -1398,20 +1444,61 @@ async def _update_egress_request(
     return _to_dict(data)
 
 
+def _collect_tunnel_specs(
+    *,
+    encrypted_ports: Sequence[int] | None,
+    h2_ports: Sequence[int] | None,
+    unencrypted_ports: Sequence[int] | None,
+    inbound_cidr_allowlist: Sequence[str] | None,
+) -> list[tuple[int, str]]:
+    specs: list[tuple[int, str]] = []
+    seen_ports: set[int] = set()
+    for protocol, port_list in (
+        ("encrypted", encrypted_ports),
+        ("h2", h2_ports),
+        ("unencrypted", unencrypted_ports),
+    ):
+        if port_list is None:
+            continue
+        for port in port_list:
+            if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+                raise ValueError(f"{protocol} port must be an integer between 1 and 65535, got {port!r}")
+            if port in seen_ports:
+                raise ValueError(f"duplicate tunnel port {port}")
+            seen_ports.add(port)
+            specs.append((port, protocol))
+    if inbound_cidr_allowlist is not None and not specs:
+        raise ValueError(
+            "inbound_cidr_allowlist requires at least one of encrypted_ports, "
+            "h2_ports, or unencrypted_ports"
+        )
+    return specs
+
+
 async def _list_tunnels_request(
     client: Any,
     sandbox_id: str,
     *,
     replica: int = 0,
+    timeout: float | None = None,
 ) -> dict[int, SandboxTunnel]:
     sandboxes = getattr(client, "sandboxes", None)
     fn = getattr(sandboxes, "list_tunnels", None) or getattr(sandboxes, "tunnels", None)
+    params: dict[str, Any] = {}
+    if replica != 0:
+        params["replica"] = replica
+    if timeout is not None:
+        params["timeout"] = timeout
     if callable(fn):
-        raw = await (fn(sandbox_id, replica=replica) if replica != 0 else fn(sandbox_id))
+        raw = await (fn(sandbox_id, **params) if params else fn(sandbox_id))
     else:
         quoted = urllib.parse.quote(sandbox_id, safe="")
-        params = {"replica": replica} if replica != 0 else None
-        _, raw = await _api_request(client, "GET", f"sandboxes/{quoted}/tunnels", params=params)
+        _, raw = await _api_request(
+            client,
+            "GET",
+            f"sandboxes/{quoted}/tunnels",
+            params=params or None,
+        )
 
     result: dict[int, SandboxTunnel] = {}
     if isinstance(raw, list):
@@ -1445,7 +1532,7 @@ async def _create_tunnel_request(
     payload: dict[str, Any],
 ) -> dict[str, Any]:
     sandboxes = getattr(client, "sandboxes", None)
-    fn = getattr(sandboxes, "create_tunnel", None) or getattr(sandboxes, "expose_port", None)
+    fn = getattr(sandboxes, "create_tunnel", None) or getattr(sandboxes, "open_tunnel", None)
     if callable(fn):
         return _to_dict(await fn(sandbox_id, **payload))
     quoted = urllib.parse.quote(sandbox_id, safe="")

@@ -473,6 +473,10 @@ class SyncSandbox:
         spot: bool = False,
         dind: bool = False,
         ports: Sequence[Mapping[str, Any]] | None = None,
+        encrypted_ports: Sequence[int] | None = None,
+        h2_ports: Sequence[int] | None = None,
+        unencrypted_ports: Sequence[int] | None = None,
+        inbound_cidr_allowlist: Sequence[str] | None = None,
         replicas: int = 1,
         replica: int = 0,
         wait: bool = True,
@@ -507,6 +511,10 @@ class SyncSandbox:
                 spot=spot,
                 dind=dind,
                 ports=ports,
+                encrypted_ports=encrypted_ports,
+                h2_ports=h2_ports,
+                unencrypted_ports=unencrypted_ports,
+                inbound_cidr_allowlist=inbound_cidr_allowlist,
                 replicas=replicas,
                 replica=replica,
                 wait=wait,
@@ -683,11 +691,11 @@ class SyncSandbox:
 
     # ------------------------------------------------------------ tunnels & snapshots
 
-    def tunnels(self) -> dict[int, SandboxTunnel]:
+    def tunnels(self, timeout: float | None = None) -> dict[int, SandboxTunnel]:
         """List active dynamic tunnels exposed on this sandbox, keyed by port."""
-        return self._runner.run(self._inner.tunnels())
+        return self._runner.run(self._inner.tunnels(timeout=timeout))
 
-    def expose_port(
+    def open_tunnel(
         self,
         port: int,
         *,
@@ -695,9 +703,9 @@ class SyncSandbox:
         auth_mode: str = "none",
         inbound_cidr_allowlist: Sequence[str] | None = None,
     ) -> SandboxTunnel:
-        """Expose a port dynamically via ``POST /sandboxes/{id}/tunnels``."""
+        """Open a dynamic inbound tunnel via ``POST /sandboxes/{id}/tunnels``."""
         return self._runner.run(
-            self._inner.expose_port(
+            self._inner.open_tunnel(
                 port,
                 protocol=protocol,
                 auth_mode=auth_mode,

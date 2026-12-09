@@ -1585,3 +1585,151 @@ async def test_sandbox_create_dind_flag_and_gpu_validation() -> None:
         assert len(sync_bodies) == 2
     finally:
         sync_client.close_sandbox_streams()
+
+
+async def test_sandbox_create_modal_tunnel_port_kwargs_and_validation() -> None:
+    seen: list[tuple[str, str, dict[str, Any]]] = []
+    fail_tunnel_port: int | None = None
+
+    def http_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode()) if request.content else {}
+        seen.append((request.method, request.url.path, body))
+        if request.method == "POST" and request.url.path == "/v3/sandboxes":
+            return httpx.Response(
+                201,
+                json={
+                    "id": "sandbox_ports",
+                    "name": "sbx-ports",
+                    "status": "active",
+                    "instances": [{"replica": 0, "status": "running", "restarting": False}],
+                },
+            )
+        if request.method == "POST" and request.url.path == "/v3/sandboxes/sandbox_ports/tunnels":
+            if fail_tunnel_port is not None and body.get("port") == fail_tunnel_port:
+                return httpx.Response(
+                    400,
+                    json={"error": {"code": "INVALID_ARGUMENT", "message": "port refused"}},
+                )
+            return httpx.Response(
+                201,
+                json={
+                    "port": body["port"],
+                    "protocol": body["protocol"],
+                    "auth_mode": body.get("auth_mode", "none"),
+                    "url": f"https://tun-{body['port']}.hedra.run",
+                    "inbound_cidr_allowlist": body.get("inbound_cidr_allowlist", []),
+                },
+            )
+        if request.method == "POST" and request.url.path == "/v3/sandboxes/sandbox_ports/stop":
+            return httpx.Response(
+                200, json={"id": "sandbox_ports", "name": "sbx-ports", "status": "ended"}
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    client = AsyncHedra(
+        api_key="test-key",
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(http_handler)),
+    )
+
+    # Validation errors fail fast before any HTTP request
+    with pytest.raises(ValueError, match="inbound_cidr_allowlist requires"):
+        await AsyncSandbox.create(
+            client,
+            image="python:3.12-slim",
+            inbound_cidr_allowlist=["203.0.113.0/24"],
+            probe_exec=False,
+        )
+    with pytest.raises(ValueError, match="duplicate tunnel port 8080"):
+        await AsyncSandbox.create(
+            client,
+            image="python:3.12-slim",
+            encrypted_ports=[8080],
+            h2_ports=[8080],
+            probe_exec=False,
+        )
+    with pytest.raises(ValueError, match="between 1 and 65535"):
+        await AsyncSandbox.create(
+            client,
+            image="python:3.12-slim",
+            unencrypted_ports=[0],
+            probe_exec=False,
+        )
+    assert seen == []
+
+    # Happy path: POST /sandboxes stays strict (no extra tunnel keys), then opens each tunnel
+    await client.create_sandbox(
+        image="python:3.12-slim",
+        encrypted_ports=[8080],
+        h2_ports=[9090],
+        unencrypted_ports=[6379],
+        inbound_cidr_allowlist=["203.0.113.0/24"],
+        probe_exec=False,
+    )
+    create_reqs = [b for m, p, b in seen if m == "POST" and p == "/v3/sandboxes"]
+    assert len(create_reqs) == 1
+    for forbidden in ("encrypted_ports", "h2_ports", "unencrypted_ports", "inbound_cidr_allowlist"):
+        assert forbidden not in create_reqs[0]
+
+    tunnel_reqs = [b for m, p, b in seen if m == "POST" and p == "/v3/sandboxes/sandbox_ports/tunnels"]
+    assert tunnel_reqs == [
+        {
+            "port": 8080,
+            "protocol": "encrypted",
+            "auth_mode": "none",
+            "inbound_cidr_allowlist": ["203.0.113.0/24"],
+        },
+        {
+            "port": 9090,
+            "protocol": "h2",
+            "auth_mode": "none",
+            "inbound_cidr_allowlist": ["203.0.113.0/24"],
+        },
+        {
+            "port": 6379,
+            "protocol": "unencrypted",
+            "auth_mode": "none",
+            "inbound_cidr_allowlist": ["203.0.113.0/24"],
+        },
+    ]
+
+    # Failure while opening a create-time tunnel terminates the sandbox (no billed leak)
+    seen.clear()
+    fail_tunnel_port = 9090
+    with pytest.raises(SandboxStreamError, match="port refused"):
+        await AsyncSandbox.create(
+            client,
+            image="python:3.12-slim",
+            encrypted_ports=[8080],
+            h2_ports=[9090],
+            probe_exec=False,
+        )
+    assert any(m == "POST" and p == "/v3/sandboxes/sandbox_ports/stop" for m, p, _ in seen)
+
+    # Sync wrapper forwarding
+    seen.clear()
+    fail_tunnel_port = None
+    sync_backend = AsyncHedra(
+        api_key="test-key",
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(http_handler)),
+    )
+    sync_client = Hedra(api_key="test-key", sandbox_async_client=sync_backend)
+    try:
+        sync_client.create_sandbox(
+            image="python:3.12-slim",
+            encrypted_ports=[8000],
+            inbound_cidr_allowlist=["198.51.100.0/24"],
+            probe_exec=False,
+        )
+        sync_tuns = [
+            b for m, p, b in seen if m == "POST" and p == "/v3/sandboxes/sandbox_ports/tunnels"
+        ]
+        assert sync_tuns == [
+            {
+                "port": 8000,
+                "protocol": "encrypted",
+                "auth_mode": "none",
+                "inbound_cidr_allowlist": ["198.51.100.0/24"],
+            }
+        ]
+    finally:
+        sync_client.close_sandbox_streams()
