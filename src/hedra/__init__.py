@@ -1368,6 +1368,7 @@ if typing.TYPE_CHECKING:
         SyncSandboxFilesystem,
         SyncTTYSession,
         Volume,
+        VolumeCommit,
         VolumeFileEntry,
     )
     from .environment import HedraEnvironment
@@ -2732,6 +2733,7 @@ _dynamic_imports: typing.Dict[str, str] = {
     "VoiceListResponse": ".types",
     "VoiceSummary": ".types",
     "Volume": ".sandbox_stream",
+    "VolumeCommit": ".sandbox_stream",
     "VolumeFileEntry": ".sandbox_stream",
     "WebhookBillingTopOffFailedPayloadXHedraWebhookEvent": ".webhooks",
     "WebhookBillingTopOffFailedPayloadXHedraWebhookRedelivery": ".webhooks",
@@ -4134,6 +4136,7 @@ __all__ = [
     "VoiceListResponse",
     "VoiceSummary",
     "Volume",
+    "VolumeCommit",
     "VolumeFileEntry",
     "WebhookBillingTopOffFailedPayloadXHedraWebhookEvent",
     "WebhookBillingTopOffFailedPayloadXHedraWebhookRedelivery",

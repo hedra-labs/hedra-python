@@ -55,6 +55,7 @@ from .sync import (
 )
 from .volume import (
     Volume,
+    VolumeCommit,
     VolumeFileEntry,
 )
 
@@ -97,5 +98,6 @@ __all__ = [
     "SyncSandboxesClient",
     "SyncTTYSession",
     "Volume",
+    "VolumeCommit",
     "VolumeFileEntry",
 ]

@@ -60,16 +60,19 @@ async def _api_request(
     json: Any = None,
     params: Mapping[str, Any] | None = None,
     headers: Mapping[str, str] | None = None,
+    max_retries: int | None = None,
 ) -> tuple[int, Any]:
     """Issue a REST call through ``client._client_wrapper.httpx_client``."""
+    req_kwargs: dict[str, Any] = {
+        "method": method,
+        "json": json,
+        "params": dict(params) if params is not None else None,
+        "headers": dict(headers) if headers is not None else None,
+    }
+    if max_retries is not None:
+        req_kwargs["request_options"] = {"max_retries": max_retries}
     try:
-        response = await client._client_wrapper.httpx_client.request(
-            path,
-            method=method,
-            json=json,
-            params=dict(params) if params is not None else None,
-            headers=dict(headers) if headers is not None else None,
-        )
+        response = await client._client_wrapper.httpx_client.request(path, **req_kwargs)
     except httpx.HTTPError as exc:
         raise SandboxUnreachableError(f"{method} /{path} failed: {exc}") from exc
 

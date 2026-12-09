@@ -54,6 +54,7 @@ from .sandbox_stream import (
     SyncSandboxFilesystem,
     SyncTTYSession,
     Volume,
+    VolumeCommit,
     VolumeFileEntry,
 )
 from .sandbox_stream._http import _generated_sandboxes_client
@@ -99,6 +100,7 @@ __all__ = [
     "SyncSandboxFilesystem",
     "SyncTTYSession",
     "Volume",
+    "VolumeCommit",
     "VolumeFileEntry",
 ]
 

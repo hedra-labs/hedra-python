@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from ._http import _api_request, _generated_sandboxes_client, _to_dict
+from .errors import SandboxStreamError
 from .image import Image
 from .sandbox import (
     _DEFAULT_SANDBOX_IMAGE,
@@ -481,6 +482,33 @@ class AsyncSandboxesClient:
         _, data = await _api_request(self._client, "POST", "sandboxes/signing-key/rotate")
         return _to_dict(data)
 
+    async def metrics(self, *, window: str = "24h") -> dict[str, Any]:
+        """Fetch workspace / GPU sandbox metrics via ``GET /sandboxes/metrics``."""
+        if not isinstance(window, str) or not window.strip():
+            raise ValueError(f"window must be a non-empty string, got {window!r}")
+        clean_window = window.strip()
+        gen = _generated_sandboxes_client(self._client)
+        fn = getattr(gen, "metrics", None) or getattr(gen, "get_metrics", None)
+        try:
+            if callable(fn):
+                return _to_dict(await fn(window=clean_window))
+            _, data = await _api_request(
+                self._client,
+                "GET",
+                "sandboxes/metrics",
+                params={"window": clean_window},
+            )
+            return _to_dict(data)
+        except SandboxStreamError as exc:
+            status = exc.details.get("http_status")
+            if status in (404, 405, 501) or exc.code == "unimplemented":
+                raise SandboxStreamError(
+                    "unimplemented",
+                    "sandbox metrics are not enabled on this server",
+                    exc.details,
+                ) from None
+            raise
+
 
 class SyncSandboxesClient:
     """Handle-first ``client.sandboxes`` namespace on synchronous ``Hedra``."""
@@ -866,6 +894,27 @@ class SyncSandboxesClient:
             return _to_dict(fn())
         runner, async_client = self._client._get_sandbox_sync_bridge()
         return runner.run(async_client.sandboxes.rotate_signing_key())
+
+    def metrics(self, *, window: str = "24h") -> dict[str, Any]:
+        """Fetch workspace / GPU sandbox metrics via ``GET /sandboxes/metrics``."""
+        if not isinstance(window, str) or not window.strip():
+            raise ValueError(f"window must be a non-empty string, got {window!r}")
+        clean_window = window.strip()
+        fn = self._sync_generated_fn("metrics", "get_metrics")
+        if fn is not None:
+            try:
+                return _to_dict(fn(window=clean_window))
+            except SandboxStreamError as exc:
+                status = exc.details.get("http_status")
+                if status in (404, 405, 501) or exc.code == "unimplemented":
+                    raise SandboxStreamError(
+                        "unimplemented",
+                        "sandbox metrics are not enabled on this server",
+                        exc.details,
+                    ) from None
+                raise
+        runner, async_client = self._client._get_sandbox_sync_bridge()
+        return runner.run(async_client.sandboxes.metrics(window=clean_window))
 
 
 __all__ = [
