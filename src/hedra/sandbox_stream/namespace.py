@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import inspect
+import urllib.parse
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
+from ._http import _api_request, _generated_sandboxes_client, _to_dict
 from .image import Image
 from .sandbox import (
     _DEFAULT_SANDBOX_IMAGE,
+    _UNSET,
     AsyncSandbox,
     SandboxSnapshot,
     _SandboxCreateContext,
@@ -20,6 +24,31 @@ if TYPE_CHECKING:
     from ..client import AsyncHedra, Hedra
 
 _List = list
+_VALID_ENV_VAR_TYPES = frozenset({"config", "secret"})
+
+
+def _validate_env_var_name(name: str) -> str:
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("environment variable name must be a non-empty string")
+    return name.strip()
+
+
+def _validate_env_var_type(variable_type: str) -> str:
+    if not isinstance(variable_type, str) or variable_type not in _VALID_ENV_VAR_TYPES:
+        raise ValueError(
+            f"variable_type must be one of {sorted(_VALID_ENV_VAR_TYPES)}, got {variable_type!r}"
+        )
+    return variable_type
+
+
+def _unwrap_data_list(payload: Any) -> list[dict[str, Any]]:
+    if isinstance(payload, list):
+        return [_to_dict(item) for item in payload]
+    dumped = _to_dict(payload)
+    items = dumped.get("data", [])
+    if isinstance(items, list):
+        return [_to_dict(item) for item in items]
+    return []
 
 
 class AsyncSandboxesClient:
@@ -237,26 +266,26 @@ class AsyncSandboxesClient:
         snapshot: SandboxSnapshot | str,
         *,
         name: str | None = None,
-        gpu: str | Sequence[str] | None = None,
-        cpu: int | None = None,
-        memory_gb: int | None = None,
-        scratch_gb: int | None = None,
-        shm_gb: int | None = None,
-        command: Sequence[str] | None = None,
-        idle: bool | None = None,
+        gpu: str | Sequence[str] | None = _UNSET,
+        cpu: int | None = _UNSET,
+        memory_gb: int | None = _UNSET,
+        scratch_gb: int | None = _UNSET,
+        shm_gb: int | None = _UNSET,
+        command: Sequence[str] | None = _UNSET,
+        idle: bool | None = _UNSET,
         env: Mapping[str, str | Mapping[str, str] | Secret] | None = None,
         secrets: Sequence[Secret | str] | None = None,
-        labels: Mapping[str, str] | None = None,
+        labels: Mapping[str, str] | None = _UNSET,
         timeout: int | None = None,
         idle_timeout: int | None = None,
-        egress: Mapping[str, Any] | None = None,
+        egress: Mapping[str, Any] | None = _UNSET,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
         host_allowlist: Sequence[str] | None = None,
         spot: bool = False,
-        dind: bool = False,
-        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = None,
-        ports: Sequence[Mapping[str, Any]] | None = None,
+        dind: bool = _UNSET,
+        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = _UNSET,
+        ports: Sequence[Mapping[str, Any]] | None = _UNSET,
         encrypted_ports: Sequence[int] | None = None,
         h2_ports: Sequence[int] | None = None,
         unencrypted_ports: Sequence[int] | None = None,
@@ -314,6 +343,143 @@ class AsyncSandboxesClient:
     async def delete_snapshot(self, snapshot_id: str) -> None:
         """Delete a filesystem snapshot (idempotent on 404)."""
         await AsyncSandbox.delete_snapshot(self._client, snapshot_id)
+
+    # ------------------------------------------------------------ workspace endpoints
+
+    async def list_gpus(self) -> _List[dict[str, Any]]:
+        """List GPU models available to your workspace via ``GET /sandboxes/gpus``."""
+        gen = _generated_sandboxes_client(self._client)
+        fn = getattr(gen, "list_gpus", None)
+        if callable(fn):
+            return _unwrap_data_list(await fn())
+        _, data = await _api_request(self._client, "GET", "sandboxes/gpus")
+        return _unwrap_data_list(data)
+
+    async def get_quota(self) -> dict[str, Any]:
+        """Get workspace GPU quota status via ``GET /sandboxes/quota``."""
+        gen = _generated_sandboxes_client(self._client)
+        fn = getattr(gen, "get_quota", None)
+        if callable(fn):
+            return _to_dict(await fn())
+        _, data = await _api_request(self._client, "GET", "sandboxes/quota")
+        return _to_dict(data)
+
+    async def list_env_vars(
+        self,
+        *,
+        variable_type: str | None = None,
+    ) -> _List[dict[str, Any]]:
+        """List workspace environment variables via ``GET /sandboxes/environment-variables``."""
+        clean_type = _validate_env_var_type(variable_type) if variable_type is not None else None
+        gen = _generated_sandboxes_client(self._client)
+        fn = getattr(gen, "list_env_vars", None) or getattr(gen, "list_environment_variables", None)
+
+        results: list[dict[str, Any]] = []
+        seen_cursors: set[str] = set()
+        cursor: str | None = None
+
+        while True:
+            if callable(fn):
+                kwargs: dict[str, Any] = {}
+                if clean_type is not None:
+                    kwargs["type"] = clean_type
+                if cursor is not None:
+                    kwargs["cursor"] = cursor
+                try:
+                    resp = await fn(**kwargs)
+                except TypeError:
+                    if clean_type is not None and "type" in kwargs:
+                        kwargs["variable_type"] = kwargs.pop("type")
+                        resp = await fn(**kwargs)
+                    else:
+                        raise
+                if isinstance(resp, list):
+                    results.extend(_to_dict(item) for item in resp)
+                    return results
+                dumped = _to_dict(resp)
+            else:
+                params: dict[str, Any] = {}
+                if clean_type is not None:
+                    params["type"] = clean_type
+                if cursor is not None:
+                    params["cursor"] = cursor
+                _, data = await _api_request(
+                    self._client,
+                    "GET",
+                    "sandboxes/environment-variables",
+                    params=params or None,
+                )
+                if isinstance(data, list):
+                    results.extend(_to_dict(item) for item in data)
+                    return results
+                dumped = _to_dict(data)
+
+            items = dumped.get("data", [])
+            if isinstance(items, list):
+                results.extend(_to_dict(item) for item in items)
+            next_cursor = dumped.get("next_cursor")
+            if not next_cursor or not isinstance(next_cursor, str) or next_cursor in seen_cursors:
+                return results
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+
+    async def get_env_var(self, name: str) -> dict[str, Any]:
+        """Get one workspace environment variable via ``GET /sandboxes/environment-variables/{name}``."""
+        clean_name = _validate_env_var_name(name)
+        gen = _generated_sandboxes_client(self._client)
+        fn = getattr(gen, "get_env_var", None) or getattr(gen, "get_environment_variable", None)
+        if callable(fn):
+            return _to_dict(await fn(clean_name))
+        quoted = urllib.parse.quote(clean_name, safe="")
+        _, data = await _api_request(self._client, "GET", f"sandboxes/environment-variables/{quoted}")
+        return _to_dict(data)
+
+    async def set_env_var(
+        self,
+        name: str,
+        value: str,
+        *,
+        variable_type: str = "config",
+    ) -> dict[str, Any]:
+        """Create or replace a workspace environment variable via ``POST /sandboxes/environment-variables``."""
+        clean_name = _validate_env_var_name(name)
+        clean_type = _validate_env_var_type(variable_type)
+        if not isinstance(value, str):
+            raise TypeError(f"environment variable value must be a str, not {type(value).__name__}")
+        payload = {"name": clean_name, "type": clean_type, "value": value}
+        gen = _generated_sandboxes_client(self._client)
+        fn = getattr(gen, "set_env_var", None) or getattr(gen, "set_environment_variable", None)
+        if callable(fn):
+            return _to_dict(await fn(**payload))
+        _, data = await _api_request(
+            self._client,
+            "POST",
+            "sandboxes/environment-variables",
+            json=payload,
+        )
+        return _to_dict(data)
+
+    async def delete_env_var(self, name: str) -> dict[str, Any]:
+        """Delete a workspace environment variable via ``DELETE /sandboxes/environment-variables/{name}``."""
+        clean_name = _validate_env_var_name(name)
+        gen = _generated_sandboxes_client(self._client)
+        fn = getattr(gen, "delete_env_var", None) or getattr(gen, "delete_environment_variable", None)
+        if callable(fn):
+            return _to_dict(await fn(clean_name))
+        quoted = urllib.parse.quote(clean_name, safe="")
+        _, data = await _api_request(
+            self._client, "DELETE", f"sandboxes/environment-variables/{quoted}"
+        )
+        return _to_dict(data)
+
+    async def rotate_signing_key(self) -> dict[str, Any]:
+        """Rotate the workspace sandbox signing key via ``POST /sandboxes/signing-key/rotate``."""
+        gen = _generated_sandboxes_client(self._client)
+        fn = getattr(gen, "rotate_signing_key", None)
+        if callable(fn):
+            return _to_dict(await fn())
+        _, data = await _api_request(self._client, "POST", "sandboxes/signing-key/rotate")
+        return _to_dict(data)
 
 
 class SyncSandboxesClient:
@@ -525,26 +691,26 @@ class SyncSandboxesClient:
         snapshot: SandboxSnapshot | str,
         *,
         name: str | None = None,
-        gpu: str | Sequence[str] | None = None,
-        cpu: int | None = None,
-        memory_gb: int | None = None,
-        scratch_gb: int | None = None,
-        shm_gb: int | None = None,
-        command: Sequence[str] | None = None,
-        idle: bool | None = None,
+        gpu: str | Sequence[str] | None = _UNSET,
+        cpu: int | None = _UNSET,
+        memory_gb: int | None = _UNSET,
+        scratch_gb: int | None = _UNSET,
+        shm_gb: int | None = _UNSET,
+        command: Sequence[str] | None = _UNSET,
+        idle: bool | None = _UNSET,
         env: Mapping[str, str | Mapping[str, str] | Secret] | None = None,
         secrets: Sequence[Secret | str] | None = None,
-        labels: Mapping[str, str] | None = None,
+        labels: Mapping[str, str] | None = _UNSET,
         timeout: int | None = None,
         idle_timeout: int | None = None,
-        egress: Mapping[str, Any] | None = None,
+        egress: Mapping[str, Any] | None = _UNSET,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
         host_allowlist: Sequence[str] | None = None,
         spot: bool = False,
-        dind: bool = False,
-        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = None,
-        ports: Sequence[Mapping[str, Any]] | None = None,
+        dind: bool = _UNSET,
+        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = _UNSET,
+        ports: Sequence[Mapping[str, Any]] | None = _UNSET,
         encrypted_ports: Sequence[int] | None = None,
         h2_ports: Sequence[int] | None = None,
         unencrypted_ports: Sequence[int] | None = None,
@@ -602,6 +768,104 @@ class SyncSandboxesClient:
     def delete_snapshot(self, snapshot_id: str) -> None:
         """Delete a filesystem snapshot (idempotent on 404)."""
         SyncSandbox.delete_snapshot(self._client, snapshot_id)
+
+    # ------------------------------------------------------------ workspace endpoints
+
+    def _sync_generated_fn(self, *names: str) -> Any:
+        gen = self._generated
+        if gen is None:
+            return None
+        for attr in names:
+            fn = getattr(gen, attr, None)
+            if callable(fn) and not inspect.iscoroutinefunction(fn):
+                return fn
+        return None
+
+    def list_gpus(self) -> _List[dict[str, Any]]:
+        """List GPU models available to your workspace via ``GET /sandboxes/gpus``."""
+        fn = self._sync_generated_fn("list_gpus")
+        if fn is not None:
+            return _unwrap_data_list(fn())
+        runner, async_client = self._client._get_sandbox_sync_bridge()
+        return runner.run(async_client.sandboxes.list_gpus())
+
+    def get_quota(self) -> dict[str, Any]:
+        """Get workspace GPU quota status via ``GET /sandboxes/quota``."""
+        fn = self._sync_generated_fn("get_quota")
+        if fn is not None:
+            return _to_dict(fn())
+        runner, async_client = self._client._get_sandbox_sync_bridge()
+        return runner.run(async_client.sandboxes.get_quota())
+
+    def list_env_vars(
+        self,
+        *,
+        variable_type: str | None = None,
+    ) -> _List[dict[str, Any]]:
+        """List workspace environment variables via ``GET /sandboxes/environment-variables``."""
+        clean_type = _validate_env_var_type(variable_type) if variable_type is not None else None
+        fn = self._sync_generated_fn("list_env_vars", "list_environment_variables")
+        if fn is not None:
+            kwargs: dict[str, Any] = {}
+            if clean_type is not None:
+                kwargs["type"] = clean_type
+            try:
+                resp = fn(**kwargs)
+            except TypeError:
+                if clean_type is not None and "type" in kwargs:
+                    kwargs["variable_type"] = kwargs.pop("type")
+                    resp = fn(**kwargs)
+                else:
+                    raise
+            return _unwrap_data_list(resp)
+        runner, async_client = self._client._get_sandbox_sync_bridge()
+        return runner.run(async_client.sandboxes.list_env_vars(variable_type=clean_type))
+
+    def get_env_var(self, name: str) -> dict[str, Any]:
+        """Get one workspace environment variable via ``GET /sandboxes/environment-variables/{name}``."""
+        clean_name = _validate_env_var_name(name)
+        fn = self._sync_generated_fn("get_env_var", "get_environment_variable")
+        if fn is not None:
+            return _to_dict(fn(clean_name))
+        runner, async_client = self._client._get_sandbox_sync_bridge()
+        return runner.run(async_client.sandboxes.get_env_var(clean_name))
+
+    def set_env_var(
+        self,
+        name: str,
+        value: str,
+        *,
+        variable_type: str = "config",
+    ) -> dict[str, Any]:
+        """Create or replace a workspace environment variable via ``POST /sandboxes/environment-variables``."""
+        clean_name = _validate_env_var_name(name)
+        clean_type = _validate_env_var_type(variable_type)
+        if not isinstance(value, str):
+            raise TypeError(f"environment variable value must be a str, not {type(value).__name__}")
+        fn = self._sync_generated_fn("set_env_var", "set_environment_variable")
+        if fn is not None:
+            return _to_dict(fn(name=clean_name, type=clean_type, value=value))
+        runner, async_client = self._client._get_sandbox_sync_bridge()
+        return runner.run(
+            async_client.sandboxes.set_env_var(clean_name, value, variable_type=clean_type)
+        )
+
+    def delete_env_var(self, name: str) -> dict[str, Any]:
+        """Delete a workspace environment variable via ``DELETE /sandboxes/environment-variables/{name}``."""
+        clean_name = _validate_env_var_name(name)
+        fn = self._sync_generated_fn("delete_env_var", "delete_environment_variable")
+        if fn is not None:
+            return _to_dict(fn(clean_name))
+        runner, async_client = self._client._get_sandbox_sync_bridge()
+        return runner.run(async_client.sandboxes.delete_env_var(clean_name))
+
+    def rotate_signing_key(self) -> dict[str, Any]:
+        """Rotate the workspace sandbox signing key via ``POST /sandboxes/signing-key/rotate``."""
+        fn = self._sync_generated_fn("rotate_signing_key")
+        if fn is not None:
+            return _to_dict(fn())
+        runner, async_client = self._client._get_sandbox_sync_bridge()
+        return runner.run(async_client.sandboxes.rotate_signing_key())
 
 
 __all__ = [

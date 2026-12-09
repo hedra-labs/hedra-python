@@ -25,6 +25,7 @@ from .sandbox import (
     AsyncSandbox,
     Sandbox,
     SandboxConnectToken,
+    SandboxEvent,
     SandboxSnapshot,
     SandboxTunnel,
 )
@@ -79,6 +80,7 @@ __all__ = [
     "SandboxBuildError",
     "SandboxConnectToken",
     "SandboxDisconnectedError",
+    "SandboxEvent",
     "SandboxSnapshot",
     "SandboxStreamError",
     "SandboxTunnel",

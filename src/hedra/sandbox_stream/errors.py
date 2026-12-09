@@ -144,6 +144,18 @@ def _from_rpc(exc: grpc.aio.AioRpcError) -> SandboxStreamError:
         return SandboxStreamError("unauthenticated", message or "unauthenticated")
     if code == grpc.StatusCode.PERMISSION_DENIED:
         return SandboxStreamError("permission_denied", message or "permission denied")
+    if code == grpc.StatusCode.NOT_FOUND:
+        return SandboxStreamError("not_found", message or "not found")
+    if code == grpc.StatusCode.INVALID_ARGUMENT:
+        return SandboxStreamError("invalid_argument", message or "invalid argument")
+    if code == grpc.StatusCode.ALREADY_EXISTS:
+        return SandboxStreamError("already_exists", message or "already exists")
+    if code == grpc.StatusCode.FAILED_PRECONDITION:
+        return SandboxStreamError("failed_precondition", message or "failed precondition")
+    if code == grpc.StatusCode.UNIMPLEMENTED:
+        return SandboxStreamError("unimplemented", message or "unimplemented")
+    if code == grpc.StatusCode.RESOURCE_EXHAUSTED:
+        return SandboxStreamError("resource_exhausted", message or "resource exhausted")
     code_name = code.name if hasattr(code, "name") else str(code)
     return SandboxStreamError("internal", f"{code_name}: {message}" if message else code_name)
 

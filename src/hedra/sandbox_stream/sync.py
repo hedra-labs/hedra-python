@@ -29,6 +29,7 @@ from .sandbox import (
     _UNSET,
     AsyncSandbox,
     SandboxConnectToken,
+    SandboxEvent,
     SandboxSnapshot,
     SandboxTunnel,
 )
@@ -248,6 +249,9 @@ class SyncSandboxFilesystem:
 
     def stat(self, path: str) -> FileInfo:
         return self._runner.run(self._inner.stat(path))
+
+    def exists(self, path: str) -> bool:
+        return self._runner.run(self._inner.exists(path))
 
     def list_files(
         self,
@@ -882,26 +886,26 @@ class SyncSandbox:
         snapshot: SandboxSnapshot | str,
         *,
         name: str | None = None,
-        gpu: str | Sequence[str] | None = None,
-        cpu: int | None = None,
-        memory_gb: int | None = None,
-        scratch_gb: int | None = None,
-        shm_gb: int | None = None,
-        command: Sequence[str] | None = None,
-        idle: bool | None = None,
+        gpu: str | Sequence[str] | None = _UNSET,
+        cpu: int | None = _UNSET,
+        memory_gb: int | None = _UNSET,
+        scratch_gb: int | None = _UNSET,
+        shm_gb: int | None = _UNSET,
+        command: Sequence[str] | None = _UNSET,
+        idle: bool | None = _UNSET,
         env: Mapping[str, str | Mapping[str, str] | Secret] | None = None,
         secrets: Sequence[Secret | str] | None = None,
-        labels: Mapping[str, str] | None = None,
+        labels: Mapping[str, str] | None = _UNSET,
         timeout: int | None = None,
         idle_timeout: int | None = None,
-        egress: Mapping[str, Any] | None = None,
+        egress: Mapping[str, Any] | None = _UNSET,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
         host_allowlist: Sequence[str] | None = None,
         spot: bool = False,
-        dind: bool = False,
-        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = None,
-        ports: Sequence[Mapping[str, Any]] | None = None,
+        dind: bool = _UNSET,
+        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = _UNSET,
+        ports: Sequence[Mapping[str, Any]] | None = _UNSET,
         encrypted_ports: Sequence[int] | None = None,
         h2_ports: Sequence[int] | None = None,
         unencrypted_ports: Sequence[int] | None = None,
@@ -923,26 +927,26 @@ class SyncSandbox:
         /,
         *,
         name: str | None = None,
-        gpu: str | Sequence[str] | None = None,
-        cpu: int | None = None,
-        memory_gb: int | None = None,
-        scratch_gb: int | None = None,
-        shm_gb: int | None = None,
-        command: Sequence[str] | None = None,
-        idle: bool | None = None,
+        gpu: str | Sequence[str] | None = _UNSET,
+        cpu: int | None = _UNSET,
+        memory_gb: int | None = _UNSET,
+        scratch_gb: int | None = _UNSET,
+        shm_gb: int | None = _UNSET,
+        command: Sequence[str] | None = _UNSET,
+        idle: bool | None = _UNSET,
         env: Mapping[str, str | Mapping[str, str] | Secret] | None = None,
         secrets: Sequence[Secret | str] | None = None,
-        labels: Mapping[str, str] | None = None,
+        labels: Mapping[str, str] | None = _UNSET,
         timeout: int | None = None,
         idle_timeout: int | None = None,
-        egress: Mapping[str, Any] | None = None,
+        egress: Mapping[str, Any] | None = _UNSET,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
         host_allowlist: Sequence[str] | None = None,
         spot: bool = False,
-        dind: bool = False,
-        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = None,
-        ports: Sequence[Mapping[str, Any]] | None = None,
+        dind: bool = _UNSET,
+        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = _UNSET,
+        ports: Sequence[Mapping[str, Any]] | None = _UNSET,
         encrypted_ports: Sequence[int] | None = None,
         h2_ports: Sequence[int] | None = None,
         unencrypted_ports: Sequence[int] | None = None,
@@ -964,26 +968,26 @@ class SyncSandbox:
         snapshot: SandboxSnapshot | str,
         client: Hedra | None = None,
         name: str | None = None,
-        gpu: str | Sequence[str] | None = None,
-        cpu: int | None = None,
-        memory_gb: int | None = None,
-        scratch_gb: int | None = None,
-        shm_gb: int | None = None,
-        command: Sequence[str] | None = None,
-        idle: bool | None = None,
+        gpu: str | Sequence[str] | None = _UNSET,
+        cpu: int | None = _UNSET,
+        memory_gb: int | None = _UNSET,
+        scratch_gb: int | None = _UNSET,
+        shm_gb: int | None = _UNSET,
+        command: Sequence[str] | None = _UNSET,
+        idle: bool | None = _UNSET,
         env: Mapping[str, str | Mapping[str, str] | Secret] | None = None,
         secrets: Sequence[Secret | str] | None = None,
-        labels: Mapping[str, str] | None = None,
+        labels: Mapping[str, str] | None = _UNSET,
         timeout: int | None = None,
         idle_timeout: int | None = None,
-        egress: Mapping[str, Any] | None = None,
+        egress: Mapping[str, Any] | None = _UNSET,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
         host_allowlist: Sequence[str] | None = None,
         spot: bool = False,
-        dind: bool = False,
-        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = None,
-        ports: Sequence[Mapping[str, Any]] | None = None,
+        dind: bool = _UNSET,
+        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = _UNSET,
+        ports: Sequence[Mapping[str, Any]] | None = _UNSET,
         encrypted_ports: Sequence[int] | None = None,
         h2_ports: Sequence[int] | None = None,
         unencrypted_ports: Sequence[int] | None = None,
@@ -1004,26 +1008,26 @@ class SyncSandbox:
         snapshot: SandboxSnapshot | str | None = None,
         *,
         name: str | None = None,
-        gpu: str | Sequence[str] | None = None,
-        cpu: int | None = None,
-        memory_gb: int | None = None,
-        scratch_gb: int | None = None,
-        shm_gb: int | None = None,
-        command: Sequence[str] | None = None,
-        idle: bool | None = None,
+        gpu: str | Sequence[str] | None = _UNSET,
+        cpu: int | None = _UNSET,
+        memory_gb: int | None = _UNSET,
+        scratch_gb: int | None = _UNSET,
+        shm_gb: int | None = _UNSET,
+        command: Sequence[str] | None = _UNSET,
+        idle: bool | None = _UNSET,
         env: Mapping[str, str | Mapping[str, str] | Secret] | None = None,
         secrets: Sequence[Secret | str] | None = None,
-        labels: Mapping[str, str] | None = None,
+        labels: Mapping[str, str] | None = _UNSET,
         timeout: int | None = None,
         idle_timeout: int | None = None,
-        egress: Mapping[str, Any] | None = None,
+        egress: Mapping[str, Any] | None = _UNSET,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
         host_allowlist: Sequence[str] | None = None,
         spot: bool = False,
-        dind: bool = False,
-        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = None,
-        ports: Sequence[Mapping[str, Any]] | None = None,
+        dind: bool = _UNSET,
+        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = _UNSET,
+        ports: Sequence[Mapping[str, Any]] | None = _UNSET,
         encrypted_ports: Sequence[int] | None = None,
         h2_ports: Sequence[int] | None = None,
         unencrypted_ports: Sequence[int] | None = None,
@@ -1387,6 +1391,31 @@ class SyncSandbox:
         )
         return self
 
+    def restart(
+        self,
+        *,
+        replica: int | None = None,
+        wait: bool = False,
+        ready_timeout: float = 600.0,
+        poll_interval: float = 1.0,
+        probe_exec: bool = True,
+    ) -> SyncSandbox:
+        """Restart one replica's container in place via ``POST /sandboxes/{id}/restart``."""
+        self._runner.run(
+            self._inner.restart(
+                replica=replica,
+                wait=wait,
+                ready_timeout=ready_timeout,
+                poll_interval=poll_interval,
+                probe_exec=probe_exec,
+            )
+        )
+        return self
+
+    def events(self, *, replica: int | None = None) -> _List[SandboxEvent]:
+        """List lifecycle events for a sandbox replica via ``GET /sandboxes/{id}/events``."""
+        return self._runner.run(self._inner.events(replica=replica))
+
     def pause(
         self,
         *,
@@ -1501,7 +1530,7 @@ class SyncSandbox:
         argv: str | Sequence[str],
         *,
         env: Mapping[str, str] | None = None,
-        stdin: bytes | Iterable[bytes] | None = None,
+        stdin: str | bytes | Iterable[bytes] | None = None,
         on_stdout: Callable[[bytes], None] | None = None,
         on_stderr: Callable[[bytes], None] | None = None,
         workdir: str | None = None,
@@ -1515,11 +1544,16 @@ class SyncSandbox:
         async_stdin: Any = None
         if stdin is not None:
             if isinstance(stdin, str):
-                raise TypeError("stdin must be bytes or an Iterable of bytes, not str")
-            if isinstance(stdin, (bytes, bytearray, memoryview)):
+                async_stdin = stdin.encode("utf-8")
+            elif isinstance(stdin, (bytes, bytearray, memoryview)):
                 async_stdin = bytes(stdin)
-            else:
+            elif hasattr(stdin, "__iter__"):
                 async_stdin = _bridge_sync_stdin(stdin)
+            else:
+                raise TypeError(
+                    "stdin must be str, bytes, or an Iterable of bytes, "
+                    f"not {type(stdin).__name__}"
+                )
 
         return self._runner.run(
             self._inner.exec(
@@ -1600,6 +1634,8 @@ class SyncSandbox:
         follow: bool = False,
         since: datetime | None = None,
         raw: Literal[False] = False,
+        lines: bool = False,
+        keepends: bool = False,
         encoding: str = "utf-8",
         errors: str = "replace",
     ) -> Iterator[str]: ...
@@ -1611,6 +1647,8 @@ class SyncSandbox:
         follow: bool = False,
         since: datetime | None = None,
         raw: Literal[True],
+        lines: Literal[False] = False,
+        keepends: bool = False,
         encoding: str = "utf-8",
         errors: str = "replace",
     ) -> Iterator[bytes]: ...
@@ -1622,6 +1660,8 @@ class SyncSandbox:
         follow: bool = False,
         since: datetime | None = None,
         raw: bool = False,
+        lines: bool = False,
+        keepends: bool = False,
         encoding: str = "utf-8",
         errors: str = "replace",
     ) -> Iterator[str | bytes]: ...
@@ -1632,26 +1672,40 @@ class SyncSandbox:
         follow: bool = False,
         since: datetime | None = None,
         raw: bool = False,
+        lines: bool = False,
+        keepends: bool = False,
         encoding: str = "utf-8",
         errors: str = "replace",
     ) -> Iterator[str | bytes]:
-        """Stream sandbox container logs synchronously as decoded ``str`` (or ``bytes`` if ``raw=True``)."""
-        agen: Any = self._inner.logs(
-            follow=follow,
-            since=since,
-            raw=raw,
-            encoding=encoding,
-            errors=errors,
-        )
-        try:
-            while True:
-                try:
-                    yield self._runner.run(agen.__anext__())
-                except StopAsyncIteration:
-                    return
-        finally:
-            with contextlib.suppress(Exception):
-                self._runner.run(agen.aclose())
+        """Stream sandbox container logs synchronously as decoded ``str`` (or ``bytes`` if ``raw=True``).
+
+        When ``lines=True``, yields one line at a time (safe across split multi-byte UTF-8 chunks).
+        Raises ``ValueError`` if both ``lines=True`` and ``raw=True`` are set.
+        """
+        if lines and raw:
+            raise ValueError("cannot combine lines=True with raw=True")
+
+        def _iter() -> Iterator[str | bytes]:
+            agen: Any = self._inner.logs(
+                follow=follow,
+                since=since,
+                raw=raw,
+                lines=lines,
+                keepends=keepends,
+                encoding=encoding,
+                errors=errors,
+            )
+            try:
+                while True:
+                    try:
+                        yield self._runner.run(agen.__anext__())
+                    except StopAsyncIteration:
+                        return
+            finally:
+                with contextlib.suppress(Exception):
+                    self._runner.run(agen.aclose())
+
+        return _iter()
 
     def open(
         self,

@@ -248,8 +248,8 @@ async def test_top_level_exports_and_sandboxes_namespace_no_recursion(
         # No public `sandboxes_raw` or `.raw` attribute anywhere
         assert not hasattr(client, "sandboxes_raw")
         assert not hasattr(client.sandboxes, "raw")
-        with pytest.raises(AttributeError, match="no attribute 'list_gpus'"):
-            _ = client.sandboxes.list_gpus
+        with pytest.raises(AttributeError, match="no attribute 'some_future_endpoint'"):
+            _ = client.sandboxes.some_future_endpoint
 
         # Live handle methods work with ZERO recursion
         sb = await client.sandboxes.create(name="ns-box", wait=False)
@@ -274,22 +274,31 @@ async def test_top_level_exports_and_sandboxes_namespace_no_recursion(
         # Delegation to private generated client when present (zero recursion, still no `.raw`!)
         generated_calls: list[str] = []
 
-        async def fake_list_gpus() -> list[str]:
+        async def fake_list_gpus() -> list[dict[str, str]]:
             generated_calls.append("list_gpus")
-            return ["h100:1"]
+            return [{"model": "h100"}]
+
+        async def fake_future_endpoint() -> str:
+            generated_calls.append("future_endpoint")
+            return "ok"
 
         async def fake_create(**kwargs: Any) -> dict[str, Any]:
             generated_calls.append("generated_create")
             return {"id": "sandbox_ns", "name": kwargs.get("name", "gen"), "status": "active"}
 
-        fake_generated = SimpleNamespace(list_gpus=fake_list_gpus, create=fake_create)
+        fake_generated = SimpleNamespace(
+            list_gpus=fake_list_gpus,
+            some_future_endpoint=fake_future_endpoint,
+            create=fake_create,
+        )
         client.sandboxes = fake_generated  # type: ignore[assignment]
         assert not hasattr(client, "sandboxes_raw")
         assert not hasattr(client.sandboxes, "raw")
-        assert await client.sandboxes.list_gpus() == ["h100:1"]
+        assert await client.sandboxes.list_gpus() == [{"model": "h100"}]
+        assert await client.sandboxes.some_future_endpoint() == "ok"
         sb2 = await client.sandboxes.create(name="via-gen", wait=False)
         assert isinstance(sb2, AsyncSandbox) and sb2.name == "via-gen"
-        assert generated_calls == ["list_gpus", "generated_create"]
+        assert generated_calls == ["list_gpus", "future_endpoint", "generated_create"]
     finally:
         await client.aclose_sandbox_streams()
 
@@ -300,8 +309,8 @@ async def test_top_level_exports_and_sandboxes_namespace_no_recursion(
         assert isinstance(sync_client.sandboxes, SyncSandboxesClient)
         assert not hasattr(sync_client, "sandboxes_raw")
         assert not hasattr(sync_client.sandboxes, "raw")
-        with pytest.raises(AttributeError, match="no attribute 'get_quota'"):
-            _ = sync_client.sandboxes.get_quota
+        with pytest.raises(AttributeError, match="no attribute 'some_future_endpoint'"):
+            _ = sync_client.sandboxes.some_future_endpoint
         sb_sync = sync_client.sandboxes.create(name="ns-box", wait=False)
         assert isinstance(sb_sync, SyncSandbox) and sb_sync.id == "sandbox_ns"
         assert sync_client.sandboxes.get("sandbox_ns").id == "sandbox_ns"

@@ -1074,7 +1074,7 @@ class AsyncSandboxStream:
         argv: Sequence[str],
         *,
         env: Mapping[str, str] | None = None,
-        stdin: bytes | AsyncIterable[bytes] | None = None,
+        stdin: str | bytes | AsyncIterable[bytes] | None = None,
         on_stdout: OutputCallback | None = None,
         on_stderr: OutputCallback | None = None,
         workdir: str | None = None,
@@ -1088,7 +1088,8 @@ class AsyncSandboxStream:
 
         When ``on_stdout`` or ``on_stderr`` is provided, chunks are delivered
         live to the callback instead of being buffered in
-        ``ExecResult.stdout`` / ``ExecResult.stderr``.
+        ``ExecResult.stdout`` / ``ExecResult.stderr``. ``stdin`` accepts a
+        UTF-8 ``str``, ``bytes``, or an ``AsyncIterable[bytes]``.
         """
         effective_workdir = _resolve_workdir(workdir, cwd)
         effective_timeout = _resolve_timeout_seconds(timeout_seconds, timeout)
@@ -1098,14 +1099,15 @@ class AsyncSandboxStream:
         stdin_stream: AsyncIterable[bytes] | None = None
         if stdin is not None:
             if isinstance(stdin, str):
-                raise TypeError("stdin must be bytes or an AsyncIterable of bytes, not str")
-            if isinstance(stdin, (bytes, bytearray, memoryview)):
+                stdin_bytes = stdin.encode("utf-8")
+            elif isinstance(stdin, (bytes, bytearray, memoryview)):
                 stdin_bytes = bytes(stdin)
             elif hasattr(stdin, "__aiter__"):
                 stdin_stream = stdin
             else:
                 raise TypeError(
-                    f"stdin must be bytes or an AsyncIterable of bytes, not {type(stdin).__name__}"
+                    "stdin must be str, bytes, or an AsyncIterable of bytes, "
+                    f"not {type(stdin).__name__}"
                 )
 
         start_kwargs: dict[str, Any] = {

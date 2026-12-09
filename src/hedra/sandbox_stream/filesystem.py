@@ -338,6 +338,16 @@ class AsyncSandboxFilesystem:
                 raise _from_rpc(exc) from None
         raise SandboxStreamError("unauthenticated", "authentication failed after session refresh")
 
+    async def exists(self, path: str) -> bool:
+        """Return ``True`` if ``path`` exists inside the sandbox, ``False`` only on ``not_found``."""
+        try:
+            await self.stat(path)
+            return True
+        except SandboxStreamError as exc:
+            if exc.code == "not_found":
+                return False
+            raise
+
     async def list_files(
         self,
         path: str,

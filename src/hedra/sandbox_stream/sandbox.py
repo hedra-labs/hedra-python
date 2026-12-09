@@ -21,7 +21,7 @@ import urllib.parse
 import zlib
 from collections.abc import AsyncIterable, AsyncIterator, Coroutine, Generator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Literal, overload
@@ -36,7 +36,7 @@ from .errors import (
 from .filesystem import AsyncSandboxFilesystem, _AsyncFileOpenContext
 from .image import Image
 from .process import _AsyncProcessSpawnContext
-from .secret import Secret, _merge_create_env_and_secrets
+from .secret import Secret, _has_named_workspace_secret_ref, _merge_create_env_and_secrets
 from .stream import (
     _QUEUE_DEPTH,
     AsyncPortForward,
@@ -60,6 +60,11 @@ if TYPE_CHECKING:
 _List = list
 
 _DEFAULT_SANDBOX_IMAGE = "python:3.12-slim"
+_CPU_SECRET_HINT = (
+    "Hint: CPU MicroVM sandboxes do not support workspace Secret refs at create time; "
+    "use Secret.from_config(...) for non-sensitive configs, or pass "
+    "secrets=[Secret.from_name(...)] to sb.exec()/sb.spawn() instead."
+)
 
 
 def _resolve_async_client(client: AsyncHedra | None) -> AsyncHedra:
@@ -203,6 +208,17 @@ def _build_egress_payload(
 
 
 @dataclass(frozen=True)
+class SandboxEvent:
+    """One lifecycle event for a sandbox instance."""
+
+    kind: str
+    at: datetime | None = None
+    message: str | None = None
+    replica: int | None = None
+    data: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class SandboxTunnel:
     """Dynamic inbound tunnel exposed on a running sandbox."""
 
@@ -257,6 +273,26 @@ class SandboxSnapshot:
                 {"snapshot_id": self.id, "status": self.status},
             )
         return Image.from_registry(self.image)
+
+
+def _event_from_dict(
+    raw: Mapping[str, Any], *, default_replica: int | None = None
+) -> SandboxEvent:
+    msg_raw = raw.get("message")
+    rep_raw = raw.get("replica")
+    replica_val: int | None = default_replica
+    if rep_raw is not None and not isinstance(rep_raw, bool):
+        try:
+            replica_val = int(rep_raw)
+        except (TypeError, ValueError):
+            replica_val = default_replica
+    return SandboxEvent(
+        kind=str(raw.get("kind") or ""),
+        at=_parse_optional_dt(raw.get("at") or raw.get("created_at") or raw.get("timestamp")),
+        message=str(msg_raw) if msg_raw is not None else None,
+        replica=replica_val,
+        data=dict(raw),
+    )
 
 
 def _tunnel_from_dict(raw: Mapping[str, Any], *, default_port: int | None = None) -> SandboxTunnel:
@@ -351,11 +387,13 @@ class AsyncSandbox:
         data: Mapping[str, Any],
         *,
         replica: int = 0,
+        create_config: Mapping[str, Any] | None = None,
     ) -> None:
         self._client = client
         self._data: dict[str, Any] = dict(data)
         self._replica = replica
         self._stream: AsyncSandboxStream | None = None
+        self._create_config: dict[str, Any] = dict(create_config) if create_config else {}
 
     # ------------------------------------------------------------ constructors
 
@@ -577,10 +615,57 @@ class AsyncSandbox:
         if replicas != 1:
             payload["replicas"] = replicas
 
-        created_data = await _create_sandbox_request(
-            resolved_client, payload, idempotency_key=idempotency_key
+        has_workspace_secret_ref = _has_named_workspace_secret_ref(env, secrets)
+        try:
+            created_data = await _create_sandbox_request(
+                resolved_client, payload, idempotency_key=idempotency_key
+            )
+        except SandboxStreamError as exc:
+            http_status = exc.details.get("http_status")
+            is_client_error = http_status in (400, 422) or (
+                http_status is None
+                and exc.code
+                in ("invalid_argument", "failed_precondition", "bad_request", "unprocessable_entity")
+            )
+            if gpu is None and has_workspace_secret_ref and is_client_error:
+                raise SandboxStreamError(
+                    exc.code,
+                    f"{exc.message} {_CPU_SECRET_HINT}",
+                    exc.details,
+                ) from exc
+            raise
+
+        create_config: dict[str, Any] = {}
+        if "gpu" in payload:
+            create_config["gpu"] = payload["gpu"]
+        if cpu is not None:
+            create_config["cpu"] = cpu
+        if memory_gb is not None:
+            create_config["memory_gb"] = memory_gb
+        if scratch_gb is not None:
+            create_config["scratch_gb"] = scratch_gb
+        if shm_gb is not None:
+            create_config["shm_gb"] = shm_gb
+        if labels is not None:
+            create_config["labels"] = dict(labels)
+        if dind:
+            create_config["dind"] = True
+        if normalized_volumes:
+            create_config["volumes"] = [dict(v) for v in normalized_volumes]
+        create_config["idle"] = effective_idle
+        if command is not None:
+            create_config["command"] = list(command)
+        if egress_payload is not None:
+            create_config["egress"] = dict(egress_payload)
+        if ports is not None:
+            create_config["ports"] = [dict(p) for p in ports]
+
+        sandbox = cls(
+            resolved_client,
+            created_data,
+            replica=replica,
+            create_config=create_config,
         )
-        sandbox = cls(resolved_client, created_data, replica=replica)
 
         if wait or tunnel_specs:
             try:
@@ -934,26 +1019,26 @@ class AsyncSandbox:
         snapshot: SandboxSnapshot | str,
         *,
         name: str | None = None,
-        gpu: str | Sequence[str] | None = None,
-        cpu: int | None = None,
-        memory_gb: int | None = None,
-        scratch_gb: int | None = None,
-        shm_gb: int | None = None,
-        command: Sequence[str] | None = None,
-        idle: bool | None = None,
+        gpu: str | Sequence[str] | None = _UNSET,
+        cpu: int | None = _UNSET,
+        memory_gb: int | None = _UNSET,
+        scratch_gb: int | None = _UNSET,
+        shm_gb: int | None = _UNSET,
+        command: Sequence[str] | None = _UNSET,
+        idle: bool | None = _UNSET,
         env: Mapping[str, str | Mapping[str, str] | Secret] | None = None,
         secrets: Sequence[Secret | str] | None = None,
-        labels: Mapping[str, str] | None = None,
+        labels: Mapping[str, str] | None = _UNSET,
         timeout: int | None = None,
         idle_timeout: int | None = None,
-        egress: Mapping[str, Any] | None = None,
+        egress: Mapping[str, Any] | None = _UNSET,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
         host_allowlist: Sequence[str] | None = None,
         spot: bool = False,
-        dind: bool = False,
-        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = None,
-        ports: Sequence[Mapping[str, Any]] | None = None,
+        dind: bool = _UNSET,
+        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = _UNSET,
+        ports: Sequence[Mapping[str, Any]] | None = _UNSET,
         encrypted_ports: Sequence[int] | None = None,
         h2_ports: Sequence[int] | None = None,
         unencrypted_ports: Sequence[int] | None = None,
@@ -975,26 +1060,26 @@ class AsyncSandbox:
         /,
         *,
         name: str | None = None,
-        gpu: str | Sequence[str] | None = None,
-        cpu: int | None = None,
-        memory_gb: int | None = None,
-        scratch_gb: int | None = None,
-        shm_gb: int | None = None,
-        command: Sequence[str] | None = None,
-        idle: bool | None = None,
+        gpu: str | Sequence[str] | None = _UNSET,
+        cpu: int | None = _UNSET,
+        memory_gb: int | None = _UNSET,
+        scratch_gb: int | None = _UNSET,
+        shm_gb: int | None = _UNSET,
+        command: Sequence[str] | None = _UNSET,
+        idle: bool | None = _UNSET,
         env: Mapping[str, str | Mapping[str, str] | Secret] | None = None,
         secrets: Sequence[Secret | str] | None = None,
-        labels: Mapping[str, str] | None = None,
+        labels: Mapping[str, str] | None = _UNSET,
         timeout: int | None = None,
         idle_timeout: int | None = None,
-        egress: Mapping[str, Any] | None = None,
+        egress: Mapping[str, Any] | None = _UNSET,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
         host_allowlist: Sequence[str] | None = None,
         spot: bool = False,
-        dind: bool = False,
-        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = None,
-        ports: Sequence[Mapping[str, Any]] | None = None,
+        dind: bool = _UNSET,
+        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = _UNSET,
+        ports: Sequence[Mapping[str, Any]] | None = _UNSET,
         encrypted_ports: Sequence[int] | None = None,
         h2_ports: Sequence[int] | None = None,
         unencrypted_ports: Sequence[int] | None = None,
@@ -1016,26 +1101,26 @@ class AsyncSandbox:
         snapshot: SandboxSnapshot | str,
         client: AsyncHedra | None = None,
         name: str | None = None,
-        gpu: str | Sequence[str] | None = None,
-        cpu: int | None = None,
-        memory_gb: int | None = None,
-        scratch_gb: int | None = None,
-        shm_gb: int | None = None,
-        command: Sequence[str] | None = None,
-        idle: bool | None = None,
+        gpu: str | Sequence[str] | None = _UNSET,
+        cpu: int | None = _UNSET,
+        memory_gb: int | None = _UNSET,
+        scratch_gb: int | None = _UNSET,
+        shm_gb: int | None = _UNSET,
+        command: Sequence[str] | None = _UNSET,
+        idle: bool | None = _UNSET,
         env: Mapping[str, str | Mapping[str, str] | Secret] | None = None,
         secrets: Sequence[Secret | str] | None = None,
-        labels: Mapping[str, str] | None = None,
+        labels: Mapping[str, str] | None = _UNSET,
         timeout: int | None = None,
         idle_timeout: int | None = None,
-        egress: Mapping[str, Any] | None = None,
+        egress: Mapping[str, Any] | None = _UNSET,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
         host_allowlist: Sequence[str] | None = None,
         spot: bool = False,
-        dind: bool = False,
-        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = None,
-        ports: Sequence[Mapping[str, Any]] | None = None,
+        dind: bool = _UNSET,
+        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = _UNSET,
+        ports: Sequence[Mapping[str, Any]] | None = _UNSET,
         encrypted_ports: Sequence[int] | None = None,
         h2_ports: Sequence[int] | None = None,
         unencrypted_ports: Sequence[int] | None = None,
@@ -1056,26 +1141,26 @@ class AsyncSandbox:
         snapshot: SandboxSnapshot | str | None = None,
         *,
         name: str | None = None,
-        gpu: str | Sequence[str] | None = None,
-        cpu: int | None = None,
-        memory_gb: int | None = None,
-        scratch_gb: int | None = None,
-        shm_gb: int | None = None,
-        command: Sequence[str] | None = None,
-        idle: bool | None = None,
+        gpu: str | Sequence[str] | None = _UNSET,
+        cpu: int | None = _UNSET,
+        memory_gb: int | None = _UNSET,
+        scratch_gb: int | None = _UNSET,
+        shm_gb: int | None = _UNSET,
+        command: Sequence[str] | None = _UNSET,
+        idle: bool | None = _UNSET,
         env: Mapping[str, str | Mapping[str, str] | Secret] | None = None,
         secrets: Sequence[Secret | str] | None = None,
-        labels: Mapping[str, str] | None = None,
+        labels: Mapping[str, str] | None = _UNSET,
         timeout: int | None = None,
         idle_timeout: int | None = None,
-        egress: Mapping[str, Any] | None = None,
+        egress: Mapping[str, Any] | None = _UNSET,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
         host_allowlist: Sequence[str] | None = None,
         spot: bool = False,
-        dind: bool = False,
-        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = None,
-        ports: Sequence[Mapping[str, Any]] | None = None,
+        dind: bool = _UNSET,
+        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = _UNSET,
+        ports: Sequence[Mapping[str, Any]] | None = _UNSET,
         encrypted_ports: Sequence[int] | None = None,
         h2_ports: Sequence[int] | None = None,
         unencrypted_ports: Sequence[int] | None = None,
@@ -1091,8 +1176,12 @@ class AsyncSandbox:
         """Start a new sandbox from a filesystem snapshot captured via ``pause()`` or ``snapshot_filesystem()``.
 
         Accepts either a ``SandboxSnapshot`` or a snapshot ID string (``snap_...``).
-        Filesystem state is restored; RAM and running processes from the paused
-        sandbox are not preserved.
+        When ``snapshot`` carries ``source_config`` (populated by ``pause()``),
+        omitted shape kwargs (``gpu``, ``cpu``, ``memory_gb``, ``scratch_gb``,
+        ``shm_gb``, ``labels``, ``dind``, ``volumes``, ``idle``, ``command``,
+        ``egress``, ``ports``) are inherited automatically, while any explicit
+        kwarg (including ``None``) overrides it. Filesystem state is restored;
+        RAM and running processes from the paused sandbox are not preserved.
         """
         if isinstance(client, (SandboxSnapshot, str)):
             if snapshot is not None:
@@ -1151,26 +1240,26 @@ class AsyncSandbox:
         snapshot: SandboxSnapshot | str,
         *,
         name: str | None = None,
-        gpu: str | Sequence[str] | None = None,
-        cpu: int | None = None,
-        memory_gb: int | None = None,
-        scratch_gb: int | None = None,
-        shm_gb: int | None = None,
-        command: Sequence[str] | None = None,
-        idle: bool | None = None,
+        gpu: str | Sequence[str] | None = _UNSET,
+        cpu: int | None = _UNSET,
+        memory_gb: int | None = _UNSET,
+        scratch_gb: int | None = _UNSET,
+        shm_gb: int | None = _UNSET,
+        command: Sequence[str] | None = _UNSET,
+        idle: bool | None = _UNSET,
         env: Mapping[str, str | Mapping[str, str] | Secret] | None = None,
         secrets: Sequence[Secret | str] | None = None,
-        labels: Mapping[str, str] | None = None,
+        labels: Mapping[str, str] | None = _UNSET,
         timeout: int | None = None,
         idle_timeout: int | None = None,
-        egress: Mapping[str, Any] | None = None,
+        egress: Mapping[str, Any] | None = _UNSET,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
         host_allowlist: Sequence[str] | None = None,
         spot: bool = False,
-        dind: bool = False,
-        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = None,
-        ports: Sequence[Mapping[str, Any]] | None = None,
+        dind: bool = _UNSET,
+        volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = _UNSET,
+        ports: Sequence[Mapping[str, Any]] | None = _UNSET,
         encrypted_ports: Sequence[int] | None = None,
         h2_ports: Sequence[int] | None = None,
         unencrypted_ports: Sequence[int] | None = None,
@@ -1192,30 +1281,94 @@ class AsyncSandbox:
             raise TypeError(
                 f"snapshot must be SandboxSnapshot or str, got {type(snapshot).__name__}"
             )
+
+        src = snap_obj.source_config if isinstance(snap_obj.source_config, Mapping) else {}
+        effective_gpu: str | Sequence[str] | None = src.get("gpu") if gpu is _UNSET else gpu
+        effective_cpu: int | None = src.get("cpu") if cpu is _UNSET else cpu
+        effective_memory_gb: int | None = (
+            src.get("memory_gb") if memory_gb is _UNSET else memory_gb
+        )
+        effective_scratch_gb: int | None = (
+            src.get("scratch_gb") if scratch_gb is _UNSET else scratch_gb
+        )
+        effective_shm_gb: int | None = src.get("shm_gb") if shm_gb is _UNSET else shm_gb
+
+        if labels is _UNSET:
+            src_labels = src.get("labels")
+            effective_labels: Mapping[str, str] | None = (
+                dict(src_labels) if isinstance(src_labels, Mapping) and src_labels else None
+            )
+        else:
+            effective_labels = labels
+
+        if dind is _UNSET:
+            effective_dind = bool(src.get("dind", False)) if effective_gpu is None else False
+        else:
+            effective_dind = dind
+
+        if volumes is _UNSET:
+            src_volumes = src.get("volumes")
+            effective_volumes: Mapping[str, str | Volume] | Sequence[Mapping[str, str]] | None = (
+                src_volumes if src_volumes else None
+            )
+        else:
+            effective_volumes = volumes
+
+        if command is _UNSET:
+            effective_command: Sequence[str] | None = (
+                None if idle is True else src.get("command")
+            )
+        else:
+            effective_command = command
+
+        if idle is _UNSET:
+            if command is not _UNSET and command is not None:
+                effective_idle: bool | None = None
+            else:
+                effective_idle = src.get("idle")
+        else:
+            effective_idle = idle
+
+        has_egress_shorthand = (
+            block_network or cidr_allowlist is not None or host_allowlist is not None
+        )
+        if egress is _UNSET:
+            effective_egress: Mapping[str, Any] | None = (
+                None if has_egress_shorthand else src.get("egress")
+            )
+        else:
+            effective_egress = egress
+
+        if ports is _UNSET:
+            src_ports = src.get("ports")
+            effective_ports: Sequence[Mapping[str, Any]] | None = src_ports if src_ports else None
+        else:
+            effective_ports = ports
+
         return await cls._create(
             client,
             image=snap_obj.to_image(),
             name=name,
-            gpu=gpu,
-            cpu=cpu,
-            memory_gb=memory_gb,
-            scratch_gb=scratch_gb,
-            shm_gb=shm_gb,
-            command=command,
-            idle=idle,
+            gpu=effective_gpu,
+            cpu=effective_cpu,
+            memory_gb=effective_memory_gb,
+            scratch_gb=effective_scratch_gb,
+            shm_gb=effective_shm_gb,
+            command=effective_command,
+            idle=effective_idle,
             env=env,
             secrets=secrets,
-            labels=labels,
+            labels=effective_labels,
             timeout=timeout,
             idle_timeout=idle_timeout,
-            egress=egress,
+            egress=effective_egress,
             block_network=block_network,
             cidr_allowlist=cidr_allowlist,
             host_allowlist=host_allowlist,
             spot=spot,
-            dind=dind,
-            volumes=volumes,
-            ports=ports,
+            dind=effective_dind,
+            volumes=effective_volumes,
+            ports=effective_ports,
             encrypted_ports=encrypted_ports,
             h2_ports=h2_ports,
             unencrypted_ports=unencrypted_ports,
@@ -1461,7 +1614,12 @@ class AsyncSandbox:
         """Return a new ``AsyncSandbox`` handle bound to ``replica`` on the same sandbox."""
         if isinstance(replica, bool) or not isinstance(replica, int) or replica < 0:
             raise ValueError(f"replica must be a non-negative integer, got {replica!r}")
-        return AsyncSandbox(self._client, dict(self._data), replica=replica)
+        return AsyncSandbox(
+            self._client,
+            dict(self._data),
+            replica=replica,
+            create_config=dict(self._create_config),
+        )
 
     # ------------------------------------------------------------ lifecycle
 
@@ -1714,7 +1872,51 @@ class AsyncSandbox:
         updated = await _update_egress_request(self._client, self.id, egress_payload)
         if isinstance(updated, Mapping) and "id" in updated:
             self._data = dict(updated)
+        self._create_config["egress"] = dict(egress_payload)
         return self
+
+    async def restart(
+        self,
+        *,
+        replica: int | None = None,
+        wait: bool = False,
+        ready_timeout: float = 600.0,
+        poll_interval: float = 1.0,
+        probe_exec: bool = True,
+    ) -> AsyncSandbox:
+        """Restart one replica's container in place via ``POST /sandboxes/{id}/restart``."""
+        target_replica = self._replica if replica is None else replica
+        if isinstance(target_replica, bool) or not isinstance(target_replica, int) or target_replica < 0:
+            raise ValueError(f"replica must be a non-negative integer, got {target_replica!r}")
+        restarted = await _restart_sandbox_request(self._client, self.id, replica=target_replica)
+        if isinstance(restarted, Mapping) and "id" in restarted:
+            self._data = dict(restarted)
+        else:
+            await self.refresh()
+        if wait:
+            if target_replica == self._replica:
+                await self.wait_until_active(
+                    timeout=ready_timeout,
+                    poll_interval=poll_interval,
+                    probe_exec=probe_exec,
+                )
+            else:
+                other = self.with_replica(target_replica)
+                await other.wait_until_active(
+                    timeout=ready_timeout,
+                    poll_interval=poll_interval,
+                    probe_exec=probe_exec,
+                )
+                self._data = dict(other._data)
+        return self
+
+    async def events(self, *, replica: int | None = None) -> _List[SandboxEvent]:
+        """List lifecycle events for a sandbox replica via ``GET /sandboxes/{id}/events``."""
+        target_replica = self._replica if replica is None else replica
+        if isinstance(target_replica, bool) or not isinstance(target_replica, int) or target_replica < 0:
+            raise ValueError(f"replica must be a non-negative integer, got {target_replica!r}")
+        raw_items = await _list_events_request(self._client, self.id, replica=target_replica)
+        return [_event_from_dict(item, default_replica=target_replica) for item in raw_items]
 
     # ------------------------------------------------------------ tunnels
 
@@ -1830,6 +2032,66 @@ class AsyncSandbox:
             raw = await _get_snapshot_request(self._client, snap.id)
             snap = _snapshot_from_dict(raw)
 
+    def _extract_source_config(self) -> dict[str, Any]:
+        """Extract non-sensitive creation defaults from live state and original create config.
+
+        NEVER includes environment variable values or secrets.
+        """
+        cfg: dict[str, Any] = {
+            "sandbox_id": self.id,
+            "sandbox_name": self.name,
+        }
+        # Start from non-sensitive create-time defaults (if created in this process).
+        for key in (
+            "gpu",
+            "cpu",
+            "memory_gb",
+            "scratch_gb",
+            "shm_gb",
+            "labels",
+            "dind",
+            "volumes",
+            "idle",
+            "command",
+            "egress",
+            "ports",
+        ):
+            if key in self._create_config:
+                val = self._create_config[key]
+                if isinstance(val, Mapping):
+                    cfg[key] = dict(val)
+                elif isinstance(val, list):
+                    cfg[key] = [dict(x) if isinstance(x, Mapping) else x for x in val]
+                else:
+                    cfg[key] = val
+
+        # Overlay live values from self._data.
+        if "gpu" in self._data:
+            cfg["gpu"] = self.gpu
+        resources = self._data.get("resources")
+        res_map = resources if isinstance(resources, Mapping) else {}
+        for rk in ("cpu", "memory_gb", "scratch_gb", "shm_gb"):
+            if rk in res_map and res_map[rk] is not None:
+                cfg[rk] = int(res_map[rk])
+            elif rk in self._data and self._data[rk] is not None:
+                cfg[rk] = int(self._data[rk])
+        if "labels" in self._data or "labels" in cfg:
+            cfg["labels"] = self.labels
+        if "dind" in self._data and self._data["dind"] is not None:
+            cfg["dind"] = bool(self._data["dind"])
+        if "volumes" in self._data or "volumes" in cfg:
+            cfg["volumes"] = self.volumes
+        if "idle" in self._data and self._data["idle"] is not None:
+            cfg["idle"] = bool(self._data["idle"])
+        if "command" in self._data and isinstance(self._data["command"], list):
+            cfg["command"] = [str(c) for c in self._data["command"]]
+        if "egress" in self._data and isinstance(self._data["egress"], Mapping):
+            cfg["egress"] = dict(self._data["egress"])
+        if "ports" in self._data and isinstance(self._data["ports"], list):
+            cfg["ports"] = [dict(p) for p in self._data["ports"] if isinstance(p, Mapping)]
+
+        return cfg
+
     async def pause(
         self,
         *,
@@ -1844,13 +2106,7 @@ class AsyncSandbox:
         followed by ``terminate()``; RAM and running processes are not preserved.
         Restore later with ``AsyncSandbox.resume(snapshot, ...)``.
         """
-        source_config: dict[str, Any] = {
-            "sandbox_id": self.id,
-            "sandbox_name": self.name,
-            "gpu": self.gpu,
-            "labels": self.labels,
-            "volumes": self.volumes,
-        }
+        source_config = self._extract_source_config()
         snap = await self.snapshot_filesystem(
             exclude_paths=exclude_paths,
             wait=True,
@@ -1925,7 +2181,7 @@ class AsyncSandbox:
         argv: str | Sequence[str],
         *,
         env: Mapping[str, str] | None = None,
-        stdin: bytes | AsyncIterable[bytes] | None = None,
+        stdin: str | bytes | AsyncIterable[bytes] | None = None,
         on_stdout: OutputCallback | None = None,
         on_stderr: OutputCallback | None = None,
         workdir: str | None = None,
@@ -2014,6 +2270,8 @@ class AsyncSandbox:
         follow: bool = False,
         since: datetime | None = None,
         raw: Literal[False] = False,
+        lines: bool = False,
+        keepends: bool = False,
         encoding: str = "utf-8",
         errors: str = "replace",
     ) -> AsyncIterator[str]: ...
@@ -2025,6 +2283,8 @@ class AsyncSandbox:
         follow: bool = False,
         since: datetime | None = None,
         raw: Literal[True],
+        lines: Literal[False] = False,
+        keepends: bool = False,
         encoding: str = "utf-8",
         errors: str = "replace",
     ) -> AsyncIterator[bytes]: ...
@@ -2036,35 +2296,83 @@ class AsyncSandbox:
         follow: bool = False,
         since: datetime | None = None,
         raw: bool = False,
+        lines: bool = False,
+        keepends: bool = False,
         encoding: str = "utf-8",
         errors: str = "replace",
     ) -> AsyncIterator[str | bytes]: ...
 
-    async def logs(
+    def logs(
         self,
         *,
         follow: bool = False,
         since: datetime | None = None,
         raw: bool = False,
+        lines: bool = False,
+        keepends: bool = False,
         encoding: str = "utf-8",
         errors: str = "replace",
     ) -> AsyncIterator[str | bytes]:
-        """Stream sandbox container logs incrementally as decoded ``str`` (or ``bytes`` if ``raw=True``)."""
-        if raw:
+        """Stream sandbox container logs incrementally as decoded ``str`` (or ``bytes`` if ``raw=True``).
+
+        When ``lines=True``, incrementally splits decoded text on ``\\r\\n`` / ``\\n``
+        (safe across split multi-byte UTF-8 chunks and trailing partial lines on EOF).
+        Raises ``ValueError`` if both ``lines=True`` and ``raw=True`` are set.
+        """
+        if lines and raw:
+            raise ValueError("cannot combine lines=True with raw=True")
+
+        async def _iter() -> AsyncIterator[str | bytes]:
+            if raw:
+                async for chunk in self.stream.logs(follow=follow, since=since):
+                    if chunk.data:
+                        yield chunk.data
+                return
+
+            decoder = codecs.getincrementaldecoder(encoding)(errors)
+            if not lines:
+                async for chunk in self.stream.logs(follow=follow, since=since):
+                    if chunk.data:
+                        text = decoder.decode(chunk.data, final=False)
+                        if text:
+                            yield text
+                tail = decoder.decode(b"", final=True)
+                if tail:
+                    yield tail
+                return
+
+            buf = ""
             async for chunk in self.stream.logs(follow=follow, since=since):
                 if chunk.data:
-                    yield chunk.data
-            return
+                    buf += decoder.decode(chunk.data, final=False)
+                    while True:
+                        idx = buf.find("\n")
+                        if idx < 0:
+                            break
+                        raw_line = buf[: idx + 1]
+                        buf = buf[idx + 1 :]
+                        if keepends:
+                            yield raw_line
+                        else:
+                            yield raw_line[:-2] if raw_line.endswith("\r\n") else raw_line[:-1]
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                buf += tail
+            if buf:
+                while True:
+                    idx = buf.find("\n")
+                    if idx < 0:
+                        break
+                    raw_line = buf[: idx + 1]
+                    buf = buf[idx + 1 :]
+                    if keepends:
+                        yield raw_line
+                    else:
+                        yield raw_line[:-2] if raw_line.endswith("\r\n") else raw_line[:-1]
+                if buf:
+                    yield buf if keepends else (buf[:-1] if buf.endswith("\r") else buf)
 
-        decoder = codecs.getincrementaldecoder(encoding)(errors)
-        async for chunk in self.stream.logs(follow=follow, since=since):
-            if chunk.data:
-                text = decoder.decode(chunk.data, final=False)
-                if text:
-                    yield text
-        tail = decoder.decode(b"", final=True)
-        if tail:
-            yield tail
+        return _iter()
 
     def open(
         self,
@@ -2972,6 +3280,74 @@ async def _create_transfer_request(
     return _to_dict(data)
 
 
+async def _restart_sandbox_request(
+    client: Any,
+    sandbox_id: str,
+    *,
+    replica: int = 0,
+) -> dict[str, Any]:
+    sandboxes = _generated_sandboxes_client(client)
+    fn = getattr(sandboxes, "restart", None)
+    if callable(fn):
+        return _to_dict(await fn(sandbox_id, replica=replica))
+    quoted = urllib.parse.quote(sandbox_id, safe="")
+    _, data = await _api_request(
+        client,
+        "POST",
+        f"sandboxes/{quoted}/restart",
+        params={"replica": replica},
+    )
+    return _to_dict(data)
+
+
+async def _list_events_request(
+    client: Any,
+    sandbox_id: str,
+    *,
+    replica: int = 0,
+) -> list[dict[str, Any]]:
+    sandboxes = _generated_sandboxes_client(client)
+    fn = getattr(sandboxes, "list_events", None) or getattr(sandboxes, "events", None)
+    results: list[dict[str, Any]] = []
+    seen_cursors: set[str] = set()
+    cursor: str | None = None
+    quoted = urllib.parse.quote(sandbox_id, safe="")
+
+    while True:
+        if callable(fn):
+            kwargs: dict[str, Any] = {"replica": replica}
+            if cursor is not None:
+                kwargs["cursor"] = cursor
+            resp = await fn(sandbox_id, **kwargs)
+            if isinstance(resp, list):
+                results.extend(_to_dict(item) for item in resp)
+                return results
+            dumped = _to_dict(resp)
+        else:
+            params: dict[str, Any] = {"replica": replica}
+            if cursor is not None:
+                params["cursor"] = cursor
+            _, data = await _api_request(
+                client,
+                "GET",
+                f"sandboxes/{quoted}/events",
+                params=params,
+            )
+            if isinstance(data, list):
+                results.extend(_to_dict(item) for item in data)
+                return results
+            dumped = _to_dict(data)
+
+        items = dumped.get("data", [])
+        results.extend(_to_dict(item) for item in items)
+
+        next_cursor = dumped.get("next_cursor")
+        if not next_cursor or not isinstance(next_cursor, str) or next_cursor in seen_cursors:
+            return results
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+
+
 async def _stop_sandbox_request(client: Any, sandbox_id: str) -> dict[str, Any]:
     sandboxes = _generated_sandboxes_client(client)
     fn = getattr(sandboxes, "stop", None)
@@ -2990,6 +3366,7 @@ __all__ = [
     "AsyncSandbox",
     "Sandbox",
     "SandboxConnectToken",
+    "SandboxEvent",
     "SandboxSnapshot",
     "SandboxTunnel",
 ]

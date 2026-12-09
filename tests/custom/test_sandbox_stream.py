@@ -295,9 +295,16 @@ async def test_exec_live_callbacks_and_stdin(grpc_broker: tuple[str, _FakeSessio
         assert bytes(received_stdin) == b"part-1-part-2"
         assert got_eof is True
 
-        # 3. str stdin rejected
-        with pytest.raises(TypeError, match="not str"):
-            await stream.exec(["cat"], stdin="nope")  # type: ignore[arg-type]
+        # 3. str stdin UTF-8 encoded + invalid stdin type rejected
+        received_stdin.clear()
+        got_eof = False
+        res3 = await stream.exec(["cat"], stdin="hello UTF-8 🚀")
+        assert res3.exit_code == 0
+        assert bytes(received_stdin) == "hello UTF-8 🚀".encode("utf-8")
+        assert got_eof is True
+
+        with pytest.raises(TypeError, match="not int"):
+            await stream.exec(["cat"], stdin=123)  # type: ignore[arg-type]
     finally:
         await manager.aclose()
 

@@ -18,6 +18,7 @@ import contextlib
 import fnmatch
 import gzip
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -50,6 +51,13 @@ _URL_CREDENTIAL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/@\s]*:[^/@\s]*@")
 _CONTROL_OR_LINE_BREAK_RE = re.compile(r"[\x00-\x1f\x7f\u0085\u2028\u2029]")
 _SUPPORTED_PLATFORMS = frozenset({"linux/amd64", "linux/arm64"})
 _STAGING_ROOT = ".hedra_ctx"
+_PYTHON_SOURCE_DEFAULT_IGNORES = (
+    "__pycache__",
+    "*.pyc",
+    "*.pyo",
+    ".git",
+    ".pytest_cache",
+)
 
 
 def _check_no_url_credentials(value: str, what: str) -> None:
@@ -171,7 +179,9 @@ def _parse_ignore_patterns(patterns: Sequence[str]) -> list[tuple[bool, str]]:
             continue
         negated = line.startswith("!")
         pattern = line[1:].strip() if negated else line
-        pattern = pattern.lstrip("./").rstrip("/")
+        while pattern.startswith("./"):
+            pattern = pattern[2:]
+        pattern = pattern.lstrip("/").rstrip("/")
         if not pattern:
             continue
         rules.append((negated, pattern))
@@ -574,6 +584,94 @@ class Image:
                     raise ValueError("ignore patterns must be strings")
         return self._append("add_local_dir", (local_str, remote_clean, ignore_tuple))
 
+    def add_local_python_source(
+        self,
+        *modules: str,
+        remote_dir: str = "/root",
+        ignore: Sequence[str] | None = None,
+    ) -> Image:
+        """Copy local Python modules or packages into ``remote_dir`` and configure ``PYTHONPATH``.
+
+        Resolves each module via ``importlib.util.find_spec`` (rejecting built-in,
+        frozen, non-``.py``, or unresolvable modules), stages package directories
+        with ``add_local_dir`` (ignoring ``__pycache__``, ``*.pyc``, ``*.pyo``,
+        ``.git``, ``.pytest_cache`` plus any user ``ignore`` patterns) or
+        single-file ``.py`` modules with ``add_local_file``, and appends
+        ``ENV PYTHONPATH=<remote_dir>:${PYTHONPATH:-}`` once per ``remote_dir``.
+        """
+        if not modules:
+            raise ValueError("add_local_python_source requires at least one module name")
+
+        clean_remote = _check_stripped_text(remote_dir, "remote_dir")
+        clean_remote = posixpath.normpath(clean_remote)
+        if clean_remote.startswith("//"):
+            clean_remote = "/" + clean_remote.lstrip("/")
+        if not _WORKDIR_RE.fullmatch(clean_remote):
+            raise ValueError(
+                "remote_dir must be an absolute path without whitespace or special characters"
+            )
+
+        extra_ignores: list[str] = []
+        if ignore is not None:
+            if isinstance(ignore, (str, bytes)):
+                raise TypeError("ignore must be a sequence of patterns, not str/bytes")
+            for pat in ignore:
+                if not isinstance(pat, str):
+                    raise ValueError("ignore patterns must be strings")
+                cleaned_pat = _check_text(pat, "ignore pattern").strip()
+                if cleaned_pat:
+                    extra_ignores.append(cleaned_pat)
+
+        merged_ignores = tuple(dict.fromkeys((*_PYTHON_SOURCE_DEFAULT_IGNORES, *extra_ignores)))
+
+        img = self
+        for mod in modules:
+            if not isinstance(mod, str) or not mod.strip():
+                raise ValueError(f"module name must be a non-empty string, got {mod!r}")
+            mod_name = mod.strip()
+            parts = mod_name.split(".")
+            if not all(part.isidentifier() for part in parts):
+                raise ValueError(f"invalid Python module name {mod!r}")
+
+            spec = importlib.util.find_spec(mod_name)
+            if spec is None:
+                raise ModuleNotFoundError(f"No module named {mod_name!r}", name=mod_name)
+
+            origin = spec.origin
+            if spec.submodule_search_locations is not None:
+                locations = list(spec.submodule_search_locations)
+                if not locations:
+                    raise ValueError(
+                        f"cannot add module {mod_name!r}: package has no filesystem locations"
+                    )
+                pkg_dir = locations[0]
+                if not os.path.isdir(pkg_dir):
+                    raise ValueError(
+                        f"cannot add module {mod_name!r}: package location {pkg_dir!r} is not a directory"
+                    )
+                target_dir = posixpath.join(clean_remote, *parts)
+                img = img.add_local_dir(pkg_dir, target_dir, ignore=merged_ignores)
+            else:
+                if (
+                    origin in (None, "built-in", "frozen")
+                    or not isinstance(origin, str)
+                    or not origin.endswith(".py")
+                ):
+                    raise ValueError(
+                        f"cannot add module {mod_name!r}: built-in, frozen, or non-.py module "
+                        f"(origin={origin!r})"
+                    )
+                if not os.path.isfile(origin):
+                    raise ValueError(
+                        f"cannot add module {mod_name!r}: source file {origin!r} does not exist"
+                    )
+                target_file = posixpath.join(clean_remote, *parts[:-1], f"{parts[-1]}.py")
+                img = img.add_local_file(origin, target_file)
+
+        if ("pythonpath", clean_remote) not in img._steps:
+            img = img._append("pythonpath", clean_remote)
+        return img
+
     def _collect_staged_sources(self) -> list[tuple[str, str, str, tuple[str, ...]]]:
         staged: list[tuple[str, str, str, tuple[str, ...]]] = []
         stage_idx = 0
@@ -658,6 +756,8 @@ class Image:
                 stage_src = f"{_STAGING_ROOT}/d{stage_idx}/"
                 stage_idx += 1
                 lines.append(f"COPY {json.dumps([stage_src, remote_path])}")
+            elif kind == "pythonpath":
+                lines.append(f"ENV PYTHONPATH={payload}:${{PYTHONPATH:-}}")
 
         return "\n".join(lines) + "\n"
 

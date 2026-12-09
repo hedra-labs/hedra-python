@@ -6,7 +6,7 @@ import os
 import urllib.parse
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from ._http import _api_request, _generated_sandboxes_client, _to_dict
 from .errors import SandboxStreamError
@@ -72,7 +72,7 @@ class Secret:
     secret name or environment variable keys.
     """
 
-    __slots__ = ("_name", "_env_var", "_values")
+    __slots__ = ("_name", "_env_var", "_values", "_kind")
 
     def __init__(
         self,
@@ -80,12 +80,24 @@ class Secret:
         name: str | None = None,
         env_var: str | None = None,
         values: tuple[tuple[str, str], ...] | None = None,
+        kind: Literal["secret", "config", "inline"] | None = None,
     ) -> None:
         if (name is None) == (values is None):
             raise ValueError("Secret requires either a workspace name or inline values")
+        if name is not None:
+            resolved_kind: Literal["secret", "config", "inline"] = (
+                "secret" if kind is None else kind
+            )
+            if resolved_kind not in ("secret", "config"):
+                raise ValueError(f"named Secret kind must be 'secret' or 'config', got {kind!r}")
+        else:
+            resolved_kind = "inline" if kind is None else kind
+            if resolved_kind != "inline":
+                raise ValueError(f"inline Secret kind must be 'inline', got {kind!r}")
         self._name = name
         self._env_var = env_var
         self._values = values
+        self._kind: Literal["secret", "config", "inline"] = resolved_kind
 
     # ------------------------------------------------------------ constructors
 
@@ -100,7 +112,23 @@ class Secret:
             if not isinstance(env_var, str) or not env_var.strip() or "=" in env_var:
                 raise ValueError(f"invalid env_var {env_var!r}")
             clean_env_var = env_var.strip()
-        return cls(name=clean_name, env_var=clean_env_var)
+        return cls(name=clean_name, env_var=clean_env_var, kind="secret")
+
+    @classmethod
+    def from_config(cls, name: str, *, env_var: str | None = None) -> Secret:
+        """Reference a non-sensitive workspace Config variable stored in Hedra (``{"ref": name}``).
+
+        Works on both CPU MicroVM and GPU sandboxes at create time.
+        """
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("config variable name must be a non-empty string")
+        clean_name = name.strip()
+        clean_env_var: str | None = None
+        if env_var is not None:
+            if not isinstance(env_var, str) or not env_var.strip() or "=" in env_var:
+                raise ValueError(f"invalid env_var {env_var!r}")
+            clean_env_var = env_var.strip()
+        return cls(name=clean_name, env_var=clean_env_var, kind="config")
 
     @classmethod
     def from_dict(cls, values: Mapping[str, str]) -> Secret:
@@ -159,6 +187,11 @@ class Secret:
     @property
     def env_var(self) -> str | None:
         return self._env_var
+
+    @property
+    def kind(self) -> Literal["secret", "config", "inline"]:
+        """Reference kind: ``"secret"``, ``"config"``, or ``"inline"``."""
+        return self._kind
 
     @property
     def is_named(self) -> bool:
@@ -325,9 +358,10 @@ class Secret:
 
     def __repr__(self) -> str:
         if self._name is not None:
+            ctor = "Secret.from_config" if self._kind == "config" else "Secret.from_name"
             if self._env_var is not None:
-                return f"Secret.from_name({self._name!r}, env_var={self._env_var!r})"
-            return f"Secret.from_name({self._name!r})"
+                return f"{ctor}({self._name!r}, env_var={self._env_var!r})"
+            return f"{ctor}({self._name!r})"
         return f"Secret(keys={list(self.keys)!r}, values=<redacted>)"
 
     def __str__(self) -> str:
@@ -339,10 +373,11 @@ class Secret:
             and self._name == other._name
             and self._env_var == other._env_var
             and self._values == other._values
+            and self._kind == other._kind
         )
 
     def __hash__(self) -> int:
-        return hash(("Secret", self._name, self._env_var, self._values))
+        return hash(("Secret", self._name, self._env_var, self._values, self._kind))
 
 
 def _merge_create_env_and_secrets(
@@ -371,8 +406,8 @@ def _merge_create_env_and_secrets(
             if isinstance(v, Secret):
                 if not v.is_named or v.name is None:
                     raise ValueError(
-                        f"env[{k!r}] only accepts named Secret.from_name(...) references; "
-                        "pass inline Secret.from_dict(...) via secrets=[...]"
+                        f"env[{k!r}] only accepts named Secret.from_name(...) / Secret.from_config(...) "
+                        "references; pass inline Secret.from_dict(...) via secrets=[...]"
                     )
                 merged[k] = {"ref": v.name}
             elif isinstance(v, Mapping):
@@ -381,6 +416,24 @@ def _merge_create_env_and_secrets(
                 merged[k] = v
 
     return merged
+
+
+def _has_named_workspace_secret_ref(
+    env: Mapping[str, str | Mapping[str, str] | Secret] | None,
+    secrets: Sequence[Secret | str] | None,
+) -> bool:
+    """Return ``True`` if ``env`` or ``secrets`` contains any workspace Secret ref (``kind == "secret"``)."""
+    if secrets is not None and not isinstance(secrets, (str, bytes)):
+        for item in secrets:
+            if isinstance(item, str):
+                return True
+            if isinstance(item, Secret) and item.is_named and item.kind == "secret":
+                return True
+    if env is not None:
+        for val in env.values():
+            if isinstance(val, Secret) and val.is_named and val.kind == "secret":
+                return True
+    return False
 
 
 def _merge_exec_env_and_secrets(
@@ -422,6 +475,7 @@ def _merge_exec_env_and_secrets(
 
 __all__ = [
     "Secret",
+    "_has_named_workspace_secret_ref",
     "_merge_create_env_and_secrets",
     "_merge_exec_env_and_secrets",
 ]
