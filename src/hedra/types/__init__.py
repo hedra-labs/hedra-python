@@ -1518,9 +1518,7 @@ if typing.TYPE_CHECKING:
     from .job_log_source import JobLogSource
     from .job_status import JobStatus
     from .job_summary import JobSummary
-    from .key_create_response import KeyCreateResponse
     from .key_list_response import KeyListResponse
-    from .key_rotate_response import KeyRotateResponse
     from .key_status import KeyStatus
     from .key_summary import KeySummary
     from .log_drain_config import LogDrainConfig
@@ -2837,9 +2835,7 @@ _dynamic_imports: typing.Dict[str, str] = {
     "JobLogSource": ".job_log_source",
     "JobStatus": ".job_status",
     "JobSummary": ".job_summary",
-    "KeyCreateResponse": ".key_create_response",
     "KeyListResponse": ".key_list_response",
-    "KeyRotateResponse": ".key_rotate_response",
     "KeyStatus": ".key_status",
     "KeySummary": ".key_summary",
     "LogDrainConfig": ".log_drain_config",
@@ -4180,9 +4176,7 @@ __all__ = [
     "JobLogSource",
     "JobStatus",
     "JobSummary",
-    "KeyCreateResponse",
     "KeyListResponse",
-    "KeyRotateResponse",
     "KeyStatus",
     "KeySummary",
     "LogDrainConfig",
