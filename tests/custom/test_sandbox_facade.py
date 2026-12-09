@@ -1733,3 +1733,326 @@ async def test_sandbox_create_modal_tunnel_port_kwargs_and_validation() -> None:
         ]
     finally:
         sync_client.close_sandbox_streams()
+
+
+async def test_sandbox_volumes_mapping_list_property_and_validation() -> None:
+    captured: list[dict[str, Any]] = []
+
+    def http_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode()) if request.content else {}
+        captured.append(body)
+        return httpx.Response(
+            201,
+            json={
+                "id": f"sandbox_vol_{len(captured)}",
+                "name": f"sbx-vol-{len(captured)}",
+                "status": "active",
+                "volumes": body.get("volumes", []),
+            },
+        )
+
+    client = AsyncHedra(
+        api_key="test-key",
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(http_handler)),
+    )
+
+    # 1. Modal-style mapping `{mount_path: volume_name}`
+    sb_map = await AsyncSandbox.create(
+        client,
+        image="python:3.12-slim",
+        volumes={"/vol": "state", "/cache/": "pip-cache"},
+        wait=False,
+    )
+    assert captured[0]["volumes"] == [
+        {"name": "state", "path": "/vol"},
+        {"name": "pip-cache", "path": "/cache"},
+    ]
+    assert sb_map.volumes == [
+        {"name": "state", "path": "/vol"},
+        {"name": "pip-cache", "path": "/cache"},
+    ]
+
+    # 2. Explicit list of dicts `[{"name": ..., "path": ...}]`
+    sb_list = await client.create_sandbox(
+        image="python:3.12-slim",
+        volumes=[{"name": "weights", "path": "/models"}],
+        wait=False,
+    )
+    assert captured[1]["volumes"] == [{"name": "weights", "path": "/models"}]
+    assert sb_list.volumes == [{"name": "weights", "path": "/models"}]
+
+    # 3. Empty/None omits `volumes`
+    sb_none = await client.create_sandbox(image="python:3.12-slim", volumes={}, wait=False)
+    assert "volumes" not in captured[2]
+    assert sb_none.volumes == []
+
+    # 4. Validation errors fail before any HTTP call
+    bad_cases: list[Any] = [
+        {"vol": "state"},  # relative path
+        {"/vol/../etc": "state"},  # traversal
+        {"/vol": "   "},  # empty name
+        {"/a": "dup", "/b": "dup"},  # duplicate name
+        {"/vol": "a", "/vol/": "b"},  # duplicate normalized path
+        [{"name": "a"}],  # missing path
+        [{"name": "a", "path": "/a", "extra": "1"}],  # unexpected key
+        "not-a-volume-spec",  # bare string
+    ]
+    for bad in bad_cases:
+        with pytest.raises(ValueError):
+            await AsyncSandbox.create(client, image="python:3.12-slim", volumes=bad, wait=False)
+    assert len(captured) == 3
+
+    # 5. Sync client forwarding + `.volumes` property
+    sync_backend = AsyncHedra(
+        api_key="test-key",
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(http_handler)),
+    )
+    sync_client = Hedra(api_key="test-key", sandbox_async_client=sync_backend)
+    try:
+        sb_sync = sync_client.create_sandbox(
+            image="python:3.12-slim",
+            volumes={"/data": "dataset"},
+            wait=False,
+        )
+        assert captured[-1]["volumes"] == [{"name": "dataset", "path": "/data"}]
+        assert sb_sync.volumes == [{"name": "dataset", "path": "/data"}]
+    finally:
+        sync_client.close_sandbox_streams()
+
+
+async def test_sandbox_set_labels_from_name_poll_and_terminate_wait() -> None:
+    patch_bodies: list[dict[str, Any]] = []
+    status_seq = iter(["creating", "active", "stopping", "ended"])
+    current_status = "active"
+    current_labels: dict[str, str] = {"init": "1"}
+    stop_polls = 0
+    return_404_on_get = False
+    stay_stopping = False
+
+    def http_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal current_status, current_labels, stop_polls
+        body = json.loads(request.content.decode()) if request.content else {}
+        path = request.url.path
+        if request.method == "GET" and path in ("/v3/sandboxes/my-named-box", "/v3/sandboxes/sandbox_modal"):
+            if return_404_on_get:
+                return httpx.Response(404, json={"error": {"code": "NOT_FOUND", "message": "gone"}})
+            if path == "/v3/sandboxes/sandbox_modal" and stop_polls > 0 and not stay_stopping:
+                stop_polls += 1
+                if stop_polls >= 3:
+                    current_status = "ended"
+            return httpx.Response(
+                200,
+                json={
+                    "id": "sandbox_modal",
+                    "name": "my-named-box",
+                    "status": current_status,
+                    "labels": current_labels,
+                },
+            )
+        if request.method == "PATCH" and path == "/v3/sandboxes/sandbox_modal":
+            patch_bodies.append(body)
+            if "labels" in body:
+                current_labels = dict(body["labels"])
+            return httpx.Response(
+                200,
+                json={
+                    "id": "sandbox_modal",
+                    "name": "my-named-box",
+                    "status": current_status,
+                    "labels": current_labels,
+                },
+            )
+        if request.method == "POST" and path == "/v3/sandboxes/sandbox_modal/stop":
+            current_status = "stopping"
+            stop_polls = 1
+            return httpx.Response(
+                200,
+                json={
+                    "id": "sandbox_modal",
+                    "name": "my-named-box",
+                    "status": "stopping",
+                    "labels": current_labels,
+                },
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    client = AsyncHedra(
+        api_key="test-key",
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(http_handler)),
+    )
+
+    # 1. from_name
+    sb = await AsyncSandbox.from_name(client, "my-named-box")
+    assert sb.id == "sandbox_modal"
+    assert sb.name == "my-named-box"
+    assert sb.labels == {"init": "1"}
+
+    # 2. set_labels (replace and clear with {})
+    await sb.set_labels({"env": "prod", "tier": "gpu"})
+    assert sb.labels == {"env": "prod", "tier": "gpu"}
+    await sb.set_labels({})
+    assert sb.labels == {}
+    assert patch_bodies == [
+        {"labels": {"env": "prod", "tier": "gpu"}},
+        {"labels": {}},
+    ]
+
+    # 3. poll() returns None until terminal status
+    for expected in (None, None, None, "ended"):
+        current_status = next(status_seq)
+        assert await sb.poll() == expected
+
+    # 4. terminate(wait=True) polls until terminal status
+    current_status = "active"
+    await sb.terminate(wait=True, timeout=5.0, poll_interval=0.01)
+    assert sb.status == "ended"
+    assert stop_polls >= 3
+
+    # 5. terminate(wait=True) treats 404 during wait as terminated
+    current_status = "active"
+    stop_polls = 0
+    return_404_on_get = True
+    await sb.stop(wait=True, timeout=5.0, poll_interval=0.01)
+
+    # 6. terminate(wait=True) timeout raises SandboxStreamError(code="timeout")
+    return_404_on_get = False
+    stay_stopping = True
+    current_status = "active"
+    with pytest.raises(SandboxStreamError) as exc_info:
+        await sb.terminate(wait=True, timeout=0.04, poll_interval=0.01)
+    assert exc_info.value.code == "timeout"
+
+    # 7. Sync equivalents
+    stay_stopping = False
+    current_status = "active"
+    stop_polls = 0
+    sync_backend = AsyncHedra(
+        api_key="test-key",
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(http_handler)),
+    )
+    sync_client = Hedra(api_key="test-key", sandbox_async_client=sync_backend)
+    try:
+        sb_sync = SyncSandbox.from_name(sync_client, "my-named-box")
+        assert sb_sync.id == "sandbox_modal"
+        sb_sync.set_labels({"sync": "true"})
+        assert sb_sync.labels == {"sync": "true"}
+        assert sb_sync.poll() is None
+        current_status = "failed"
+        assert sb_sync.poll() == "failed"
+        current_status = "active"
+        sb_sync.terminate(wait=True, timeout=5.0, poll_interval=0.01)
+        assert sb_sync.status == "ended"
+    finally:
+        sync_client.close_sandbox_streams()
+
+
+async def test_wait_until_active_long_poll_wait_seconds_and_zero_jitter() -> None:
+    seen_wait_seconds: list[float] = []
+    calls = 0
+
+    async def slow_long_poll_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        if request.method == "POST" and request.url.path == "/v3/sandboxes":
+            return httpx.Response(
+                201,
+                json={"id": "sandbox_lp", "name": "lp", "status": "active", "instances": None},
+            )
+        if request.method == "GET" and request.url.path == "/v3/sandboxes/sandbox_lp":
+            calls += 1
+            ws = request.url.params.get("wait_seconds")
+            assert ws is not None
+            seen_wait_seconds.append(float(ws))
+            if calls == 1:
+                # Simulate long-poll returning after 0.05s with still-starting state
+                await asyncio.sleep(0.05)
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "sandbox_lp",
+                        "name": "lp",
+                        "status": "active",
+                        "instances": [{"replica": 0, "status": "starting", "restarting": False}],
+                    },
+                )
+            # Second long-poll returns ready after 0.05s
+            await asyncio.sleep(0.05)
+            return httpx.Response(
+                200,
+                json={
+                    "id": "sandbox_lp",
+                    "name": "lp",
+                    "status": "active",
+                    "instances": [{"replica": 0, "status": "running", "restarting": False}],
+                },
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    client = AsyncHedra(
+        api_key="test-key",
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(slow_long_poll_handler)),
+    )
+
+    import time as _time
+
+    t0 = _time.monotonic()
+    sb = await AsyncSandbox.create(
+        client,
+        image="python:3.12-slim",
+        ready_timeout=120.0,
+        poll_interval=0.04,
+        probe_exec=False,
+    )
+    elapsed = _time.monotonic() - t0
+    assert sb.status == "active"
+    assert calls == 2
+    # Wait seconds must be capped to 15.0s even though ready_timeout=120.0
+    assert all(0 < ws <= 15.0 for ws in seen_wait_seconds)
+    assert seen_wait_seconds[0] == 15.0
+    # Zero jitter: server held 0.05s >= poll_interval=0.04s, so client added NO extra sleep
+    assert elapsed < 0.5
+
+    # Anti-busy-spin floor: older server ignoring wait_seconds returns instantly
+    fast_calls = 0
+
+    def fast_legacy_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal fast_calls
+        if request.method == "POST" and request.url.path == "/v3/sandboxes":
+            return httpx.Response(
+                201,
+                json={"id": "sandbox_fast", "name": "fast", "status": "creating"},
+            )
+        if request.method == "GET" and request.url.path == "/v3/sandboxes/sandbox_fast":
+            fast_calls += 1
+            ws = request.url.params.get("wait_seconds")
+            assert ws is not None and float(ws) <= 3.0
+            if fast_calls < 3:
+                return httpx.Response(
+                    200,
+                    json={"id": "sandbox_fast", "name": "fast", "status": "creating"},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "id": "sandbox_fast",
+                    "name": "fast",
+                    "status": "active",
+                    "instances": [{"replica": 0, "status": "running", "restarting": False}],
+                },
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    client2 = AsyncHedra(
+        api_key="test-key",
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(fast_legacy_handler)),
+    )
+    t1 = _time.monotonic()
+    await AsyncSandbox.create(
+        client2,
+        image="python:3.12-slim",
+        ready_timeout=3.0,
+        poll_interval=0.03,
+        probe_exec=False,
+    )
+    # 2 intermediate sleeps of ~0.03s -> at least ~0.05s elapsed (no busy-spin)
+    assert _time.monotonic() - t1 >= 0.045
+    assert fast_calls == 3

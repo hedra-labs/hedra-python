@@ -472,6 +472,7 @@ class SyncSandbox:
         host_allowlist: Sequence[str] | None = None,
         spot: bool = False,
         dind: bool = False,
+        volumes: Mapping[str, str] | Sequence[Mapping[str, str]] | None = None,
         ports: Sequence[Mapping[str, Any]] | None = None,
         encrypted_ports: Sequence[int] | None = None,
         h2_ports: Sequence[int] | None = None,
@@ -510,6 +511,7 @@ class SyncSandbox:
                 host_allowlist=host_allowlist,
                 spot=spot,
                 dind=dind,
+                volumes=volumes,
                 ports=ports,
                 encrypted_ports=encrypted_ports,
                 h2_ports=h2_ports,
@@ -539,6 +541,17 @@ class SyncSandbox:
         runner, async_client = _get_sync_bridge(client)
         inner = runner.run(AsyncSandbox.from_id(async_client, sandbox_id, replica=replica))
         return cls(client, runner, inner)
+
+    @classmethod
+    def from_name(
+        cls,
+        client: Hedra,
+        name: str,
+        *,
+        replica: int = 0,
+    ) -> SyncSandbox:
+        """Fetch an existing sandbox by name (Modal-style alias for ``from_id``)."""
+        return cls.from_id(client, name, replica=replica)
 
     @classmethod
     def list(
@@ -607,6 +620,11 @@ class SyncSandbox:
         return self._inner.labels
 
     @property
+    def volumes(self) -> _List[dict[str, str]]:
+        """Attached volumes as ``[{"name": ..., "path": ...}, ...]``."""
+        return self._inner.volumes
+
+    @property
     def fs(self) -> SyncSandboxFilesystem:
         """Native gRPC ``Fs*`` filesystem client for this sandbox."""
         if self._fs is None:
@@ -620,6 +638,12 @@ class SyncSandbox:
         self._runner.run(self._inner.refresh())
         return self
 
+    def poll(self) -> str | None:
+        """Refresh sandbox state and return ``None`` while active/starting, or its
+        terminal status once finished.
+        """
+        return self._runner.run(self._inner.poll())
+
     def wait_until_active(
         self,
         *,
@@ -627,7 +651,7 @@ class SyncSandbox:
         poll_interval: float = 1.0,
         probe_exec: bool = True,
     ) -> SyncSandbox:
-        """Poll ``GET /sandboxes/{id}`` until the target replica instance is ``running``."""
+        """Long-poll ``GET /sandboxes/{id}`` until the target replica instance is ``running``."""
         self._runner.run(
             self._inner.wait_until_active(
                 timeout=timeout,
@@ -642,12 +666,14 @@ class SyncSandbox:
         *,
         ttl_ends_at: datetime | None = _UNSET,
         stop_after_inactive_seconds: int | None = _UNSET,
+        labels: Mapping[str, str] = _UNSET,
     ) -> SyncSandbox:
         """Update mutable sandbox settings via ``PATCH /sandboxes/{id}``."""
         self._runner.run(
             self._inner.update(
                 ttl_ends_at=ttl_ends_at,
                 stop_after_inactive_seconds=stop_after_inactive_seconds,
+                labels=labels,
             )
         )
         return self
@@ -660,6 +686,11 @@ class SyncSandbox:
     def set_idle_timeout(self, seconds: int | None) -> SyncSandbox:
         """Update or clear ``stop_after_inactive_seconds`` via ``PATCH /sandboxes/{id}``."""
         self._runner.run(self._inner.set_idle_timeout(seconds))
+        return self
+
+    def set_labels(self, labels: Mapping[str, str]) -> SyncSandbox:
+        """Replace sandbox labels via ``PATCH /sandboxes/{id}`` (pass ``{}`` to clear)."""
+        self._runner.run(self._inner.set_labels(labels))
         return self
 
     def set_egress(
@@ -681,13 +712,27 @@ class SyncSandbox:
         )
         return self
 
-    def terminate(self) -> None:
+    def terminate(
+        self,
+        *,
+        wait: bool = False,
+        timeout: float = 60.0,
+        poll_interval: float = 0.5,
+    ) -> None:
         """Stop the sandbox via ``POST /sandboxes/{id}/stop`` (idempotent on 404)."""
-        self._runner.run(self._inner.terminate())
+        self._runner.run(
+            self._inner.terminate(wait=wait, timeout=timeout, poll_interval=poll_interval)
+        )
 
-    def stop(self) -> None:
+    def stop(
+        self,
+        *,
+        wait: bool = False,
+        timeout: float = 60.0,
+        poll_interval: float = 0.5,
+    ) -> None:
         """Alias for ``terminate()``."""
-        self.terminate()
+        self.terminate(wait=wait, timeout=timeout, poll_interval=poll_interval)
 
     # ------------------------------------------------------------ tunnels & snapshots
 

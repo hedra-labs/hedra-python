@@ -59,6 +59,10 @@ _List = list
 _TERMINAL_SANDBOX_STATUSES = frozenset(
     {"ended", "failed", "stopping", "stopped", "terminated", "error", "deleted"}
 )
+_FINAL_SANDBOX_STATUSES = frozenset(
+    {"ended", "failed", "stopped", "terminated", "error", "deleted"}
+)
+_LONG_POLL_MAX_SECONDS = 15.0
 _TRANSIENT_PROBE_ERROR_CODES = frozenset(
     {
         "sandbox_disconnected",
@@ -327,6 +331,7 @@ class AsyncSandbox:
         host_allowlist: Sequence[str] | None = None,
         spot: bool = False,
         dind: bool = False,
+        volumes: Mapping[str, str] | Sequence[Mapping[str, str]] | None = None,
         ports: Sequence[Mapping[str, Any]] | None = None,
         encrypted_ports: Sequence[int] | None = None,
         h2_ports: Sequence[int] | None = None,
@@ -375,6 +380,7 @@ class AsyncSandbox:
                 host_allowlist=host_allowlist,
                 spot=spot,
                 dind=dind,
+                volumes=volumes,
                 ports=ports,
                 encrypted_ports=encrypted_ports,
                 h2_ports=h2_ports,
@@ -415,6 +421,7 @@ class AsyncSandbox:
         host_allowlist: Sequence[str] | None = None,
         spot: bool = False,
         dind: bool = False,
+        volumes: Mapping[str, str] | Sequence[Mapping[str, str]] | None = None,
         ports: Sequence[Mapping[str, Any]] | None = None,
         encrypted_ports: Sequence[int] | None = None,
         h2_ports: Sequence[int] | None = None,
@@ -438,6 +445,7 @@ class AsyncSandbox:
             unencrypted_ports=unencrypted_ports,
             inbound_cidr_allowlist=inbound_cidr_allowlist,
         )
+        normalized_volumes = _normalize_volumes(volumes) if volumes is not None else []
 
         if isinstance(image, Image):
             image_ref = await image.build(client, force=force_build, poll_interval=poll_interval)
@@ -505,6 +513,8 @@ class AsyncSandbox:
             payload["spot"] = {}
         if dind:
             payload["dind"] = True
+        if normalized_volumes:
+            payload["volumes"] = normalized_volumes
         if ports is not None:
             payload["ports"] = [dict(p) for p in ports]
         if replicas != 1:
@@ -547,6 +557,17 @@ class AsyncSandbox:
         """Fetch an existing sandbox by id or name and return an ``AsyncSandbox`` handle."""
         data = await _get_sandbox_request(client, sandbox_id)
         return cls(client, data, replica=replica)
+
+    @classmethod
+    async def from_name(
+        cls,
+        client: AsyncHedra,
+        name: str,
+        *,
+        replica: int = 0,
+    ) -> AsyncSandbox:
+        """Fetch an existing sandbox by name (Modal-style alias for ``from_id``)."""
+        return await cls.from_id(client, name, replica=replica)
 
     @classmethod
     async def list(
@@ -624,6 +645,20 @@ class AsyncSandbox:
         return {}
 
     @property
+    def volumes(self) -> _List[dict[str, str]]:
+        """Attached volumes as ``[{"name": ..., "path": ...}, ...]``."""
+        raw = self._data.get("volumes")
+        if isinstance(raw, list):
+            out: list[dict[str, str]] = []
+            for entry in raw:
+                if isinstance(entry, Mapping) and "name" in entry and "path" in entry:
+                    out.append({"name": str(entry["name"]), "path": str(entry["path"])})
+            return out
+        if isinstance(raw, Mapping):
+            return [{"name": str(name), "path": str(path)} for path, name in raw.items()]
+        return []
+
+    @property
     def stream(self) -> AsyncSandboxStream:
         """Lazily bound ``AsyncSandboxStream`` for this sandbox and replica."""
         if self._stream is None:
@@ -637,10 +672,22 @@ class AsyncSandbox:
 
     # ------------------------------------------------------------ lifecycle
 
-    async def refresh(self) -> AsyncSandbox:
+    async def refresh(self, *, wait_seconds: float | None = None) -> AsyncSandbox:
         """Reload the sandbox state from ``GET /sandboxes/{id}``."""
-        self._data = await _get_sandbox_request(self._client, self.id)
+        self._data = await _get_sandbox_request(
+            self._client, self.id, wait_seconds=wait_seconds
+        )
         return self
+
+    async def poll(self) -> str | None:
+        """Refresh sandbox state and return ``None`` while active/starting, or its
+        terminal status (``"ended"``, ``"stopped"``, ``"failed"``, etc.) once finished.
+        """
+        await self.refresh()
+        st = self.status
+        if st in _FINAL_SANDBOX_STATUSES:
+            return st
+        return None
 
     async def wait_until_active(
         self,
@@ -649,11 +696,13 @@ class AsyncSandbox:
         poll_interval: float = 1.0,
         probe_exec: bool = True,
     ) -> AsyncSandbox:
-        """Poll ``GET /sandboxes/{id}`` until the target replica instance is ``running``,
-        then optionally probe ``exec(["true"])`` so the broker stream is ready.
+        """Long-poll ``GET /sandboxes/{id}?wait_seconds=...`` until the target replica
+        instance is ``running``, then optionally probe ``exec(["true"])`` so the broker
+        stream is ready.
         """
         deadline = time.monotonic() + timeout
         refreshed_once = False
+        last_get_elapsed: float | None = None
 
         while True:
             st = self.status
@@ -675,8 +724,12 @@ class AsyncSandbox:
                 instances = self._data.get("instances")
                 if instances is None and not refreshed_once:
                     # `POST /sandboxes` returns `status="active", instances=None` while the
-                    # replica is still starting; refresh once to inspect replica state.
-                    await self.refresh()
+                    # replica is still starting; long-poll immediately to inspect replica state.
+                    remaining = deadline - time.monotonic()
+                    wait_s = min(remaining, _LONG_POLL_MAX_SECONDS) if remaining > 0 else None
+                    t0 = time.monotonic()
+                    await self.refresh(wait_seconds=wait_s)
+                    last_get_elapsed = time.monotonic() - t0
                     refreshed_once = True
                     continue
 
@@ -731,8 +784,24 @@ class AsyncSandbox:
                     f"sandbox {self.id} did not become ready within {timeout}s (status={st!r})",
                     {"sandbox_id": self.id, "status": st},
                 )
-            await asyncio.sleep(min(poll_interval, remaining))
-            await self.refresh()
+            # Only sleep if the previous GET returned faster than `poll_interval`
+            # (e.g. an older server that ignores `?wait_seconds=`), preventing busy-spin
+            # while giving zero jitter against long-polling servers.
+            if last_get_elapsed is not None and last_get_elapsed < poll_interval:
+                sleep_for = min(poll_interval - last_get_elapsed, remaining)
+                if sleep_for > 0:
+                    await asyncio.sleep(sleep_for)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise SandboxStreamError(
+                        "timeout",
+                        f"sandbox {self.id} did not become ready within {timeout}s (status={st!r})",
+                        {"sandbox_id": self.id, "status": st},
+                    )
+            wait_s = min(remaining, _LONG_POLL_MAX_SECONDS)
+            t0 = time.monotonic()
+            await self.refresh(wait_seconds=wait_s)
+            last_get_elapsed = time.monotonic() - t0
             refreshed_once = True
 
         if probe_exec:
@@ -777,6 +846,7 @@ class AsyncSandbox:
         *,
         ttl_ends_at: datetime | None = _UNSET,
         stop_after_inactive_seconds: int | None = _UNSET,
+        labels: Mapping[str, str] = _UNSET,
     ) -> AsyncSandbox:
         """Update mutable sandbox settings via ``PATCH /sandboxes/{id}``."""
         patch: dict[str, Any] = {}
@@ -786,6 +856,8 @@ class AsyncSandbox:
             )
         if stop_after_inactive_seconds is not _UNSET:
             patch["stop_after_inactive_seconds"] = stop_after_inactive_seconds
+        if labels is not _UNSET:
+            patch["labels"] = dict(labels)
         if not patch:
             raise ValueError("update requires at least one field to update")
         self._data = await _update_sandbox_request(self._client, self.id, patch)
@@ -798,6 +870,10 @@ class AsyncSandbox:
     async def set_idle_timeout(self, seconds: int | None) -> AsyncSandbox:
         """Update or clear ``stop_after_inactive_seconds`` via ``PATCH /sandboxes/{id}``."""
         return await self.update(stop_after_inactive_seconds=seconds)
+
+    async def set_labels(self, labels: Mapping[str, str]) -> AsyncSandbox:
+        """Replace sandbox labels via ``PATCH /sandboxes/{id}`` (pass ``{}`` to clear)."""
+        return await self.update(labels=dict(labels))
 
     async def set_egress(
         self,
@@ -937,8 +1013,18 @@ class AsyncSandbox:
             raw = await _get_snapshot_request(self._client, snap.id)
             snap = _snapshot_from_dict(raw)
 
-    async def terminate(self) -> None:
-        """Stop the sandbox via ``POST /sandboxes/{id}/stop`` (idempotent on 404)."""
+    async def terminate(
+        self,
+        *,
+        wait: bool = False,
+        timeout: float = 60.0,
+        poll_interval: float = 0.5,
+    ) -> None:
+        """Stop the sandbox via ``POST /sandboxes/{id}/stop`` (idempotent on 404).
+
+        When ``wait=True``, polls ``GET /sandboxes/{id}`` until the sandbox
+        reaches a terminal state (or returns 404).
+        """
         try:
             self._data = await _stop_sandbox_request(self._client, self.id)
         except SandboxStreamError as exc:
@@ -946,9 +1032,35 @@ class AsyncSandbox:
                 return
             raise
 
-    async def stop(self) -> None:
+        if not wait:
+            return
+
+        deadline = time.monotonic() + timeout
+        while self.status not in _FINAL_SANDBOX_STATUSES:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SandboxStreamError(
+                    "timeout",
+                    f"sandbox {self.id} did not terminate within {timeout}s (status={self.status!r})",
+                    {"sandbox_id": self.id, "status": self.status},
+                )
+            await asyncio.sleep(min(poll_interval, remaining))
+            try:
+                await self.refresh()
+            except SandboxStreamError as exc:
+                if exc.code == "not_found" or exc.details.get("http_status") == 404:
+                    return
+                raise
+
+    async def stop(
+        self,
+        *,
+        wait: bool = False,
+        timeout: float = 60.0,
+        poll_interval: float = 0.5,
+    ) -> None:
         """Alias for ``terminate()``."""
-        await self.terminate()
+        await self.terminate(wait=wait, timeout=timeout, poll_interval=poll_interval)
 
     # ------------------------------------------------------------ streaming
 
@@ -1343,13 +1455,77 @@ async def _create_sandbox_request(
     return _to_dict(data)
 
 
-async def _get_sandbox_request(client: Any, sandbox_id: str) -> dict[str, Any]:
+def _normalize_volumes(
+    volumes: Mapping[str, str] | Sequence[Mapping[str, str]],
+) -> list[dict[str, str]]:
+    """Normalize Modal-style ``{mount_path: name}`` or ``[{"name": ..., "path": ...}]``."""
+    if isinstance(volumes, (str, bytes)):
+        raise ValueError("volumes must be a {mount_path: volume_name} mapping or a list of {name, path} dicts")
+
+    raw_pairs: list[tuple[str, str]] = []
+    if isinstance(volumes, Mapping):
+        for mount_path, vol_name in volumes.items():
+            if not isinstance(mount_path, str) or not isinstance(vol_name, str):
+                raise ValueError("volumes mapping keys (mount paths) and values (volume names) must be strings")
+            raw_pairs.append((vol_name, mount_path))
+    else:
+        for entry in volumes:
+            if not isinstance(entry, Mapping):
+                raise ValueError("each volumes entry must be a mapping with 'name' and 'path'")
+            extra_keys = set(entry.keys()) - {"name", "path"}
+            if extra_keys:
+                raise ValueError(f"unexpected keys in volume entry: {sorted(extra_keys)}")
+            if "name" not in entry or "path" not in entry:
+                raise ValueError("each volumes entry must contain both 'name' and 'path'")
+            vol_name = entry["name"]
+            mount_path = entry["path"]
+            if not isinstance(vol_name, str) or not isinstance(mount_path, str):
+                raise ValueError("volume 'name' and 'path' must be strings")
+            raw_pairs.append((vol_name, mount_path))
+
+    normalized: list[dict[str, str]] = []
+    seen_names: set[str] = set()
+    seen_paths: set[str] = set()
+    for vol_name, mount_path in raw_pairs:
+        clean_name = vol_name.strip()
+        if not clean_name:
+            raise ValueError("volume name must be a non-empty string")
+        if not mount_path or "\x00" in mount_path or not mount_path.startswith("/"):
+            raise ValueError(f"volume mount path must be an absolute POSIX path starting with '/': {mount_path!r}")
+        if ".." in mount_path.split("/"):
+            raise ValueError(f"volume mount path must not contain '..': {mount_path!r}")
+        clean_path = posixpath.normpath(mount_path)
+        if clean_path.startswith("//"):
+            clean_path = "/" + clean_path.lstrip("/")
+        if clean_name in seen_names:
+            raise ValueError(f"duplicate volume name {clean_name!r}")
+        if clean_path in seen_paths:
+            raise ValueError(f"duplicate volume mount path {clean_path!r}")
+        seen_names.add(clean_name)
+        seen_paths.add(clean_path)
+        normalized.append({"name": clean_name, "path": clean_path})
+
+    return normalized
+
+
+async def _get_sandbox_request(
+    client: Any,
+    sandbox_id: str,
+    *,
+    wait_seconds: float | None = None,
+) -> dict[str, Any]:
     sandboxes = getattr(client, "sandboxes", None)
     fn = getattr(sandboxes, "get", None)
     if callable(fn):
+        if wait_seconds is not None:
+            try:
+                return _to_dict(await fn(sandbox_id, wait_seconds=round(wait_seconds, 3)))
+            except TypeError:
+                return _to_dict(await fn(sandbox_id))
         return _to_dict(await fn(sandbox_id))
     quoted = urllib.parse.quote(sandbox_id, safe="")
-    _, data = await _api_request(client, "GET", f"sandboxes/{quoted}")
+    params = {"wait_seconds": round(wait_seconds, 3)} if wait_seconds is not None else None
+    _, data = await _api_request(client, "GET", f"sandboxes/{quoted}", params=params)
     return _to_dict(data)
 
 

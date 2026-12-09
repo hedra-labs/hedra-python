@@ -220,6 +220,12 @@ class Hedra(BaseHedra):
         host_allowlist: typing.Optional[typing.Sequence[str]] = None,
         spot: bool = False,
         dind: bool = False,
+        volumes: typing.Optional[
+            typing.Union[
+                typing.Mapping[str, str],
+                typing.Sequence[typing.Mapping[str, str]],
+            ]
+        ] = None,
         ports: typing.Optional[typing.Sequence[typing.Mapping[str, typing.Any]]] = None,
         encrypted_ports: typing.Optional[typing.Sequence[int]] = None,
         h2_ports: typing.Optional[typing.Sequence[int]] = None,
@@ -256,6 +262,7 @@ class Hedra(BaseHedra):
             host_allowlist=host_allowlist,
             spot=spot,
             dind=dind,
+            volumes=volumes,
             ports=ports,
             encrypted_ports=encrypted_ports,
             h2_ports=h2_ports,
@@ -393,6 +400,12 @@ class AsyncHedra(AsyncBaseHedra):
         host_allowlist: typing.Optional[typing.Sequence[str]] = None,
         spot: bool = False,
         dind: bool = False,
+        volumes: typing.Optional[
+            typing.Union[
+                typing.Mapping[str, str],
+                typing.Sequence[typing.Mapping[str, str]],
+            ]
+        ] = None,
         ports: typing.Optional[typing.Sequence[typing.Mapping[str, typing.Any]]] = None,
         encrypted_ports: typing.Optional[typing.Sequence[int]] = None,
         h2_ports: typing.Optional[typing.Sequence[int]] = None,
@@ -433,6 +446,7 @@ class AsyncHedra(AsyncBaseHedra):
             host_allowlist=host_allowlist,
             spot=spot,
             dind=dind,
+            volumes=volumes,
             ports=ports,
             encrypted_ports=encrypted_ports,
             h2_ports=h2_ports,
