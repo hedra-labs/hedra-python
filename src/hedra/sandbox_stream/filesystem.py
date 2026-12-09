@@ -1,0 +1,643 @@
+"""Native gRPC ``Fs*`` filesystem client (``sb.fs.*`` and ``sb.open()``)."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+from collections.abc import AsyncIterator, Coroutine, Generator, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from types import TracebackType
+from typing import Any
+
+import grpc.aio  # type: ignore[import-untyped]
+from ._proto import session_pb2, session_pb2_grpc
+from .errors import SandboxStreamError, _from_rpc
+from .session import AsyncSandboxSessionManager, _is_auth_error
+
+_FS_WRITE_CHUNK = 256 << 10
+_VALID_OPEN_MODES = frozenset({"r", "rb", "w", "wb", "a", "ab"})
+
+_FILE_TYPE_TO_STR: dict[int, str] = {
+    session_pb2.FS_FILE_TYPE_UNSPECIFIED: "unspecified",
+    session_pb2.FS_FILE_TYPE_FILE: "file",
+    session_pb2.FS_FILE_TYPE_DIRECTORY: "directory",
+    session_pb2.FS_FILE_TYPE_SYMLINK: "symlink",
+    session_pb2.FS_FILE_TYPE_OTHER: "other",
+}
+
+_WATCH_EVENT_TO_STR: dict[int, str] = {
+    session_pb2.FS_WATCH_EVENT_TYPE_UNSPECIFIED: "unspecified",
+    session_pb2.FS_WATCH_EVENT_TYPE_CREATE: "create",
+    session_pb2.FS_WATCH_EVENT_TYPE_MODIFY: "modify",
+    session_pb2.FS_WATCH_EVENT_TYPE_DELETE: "delete",
+    session_pb2.FS_WATCH_EVENT_TYPE_RENAME: "rename",
+    session_pb2.FS_WATCH_EVENT_TYPE_OVERFLOW: "overflow",
+}
+
+_STR_TO_WATCH_EVENT: dict[str, int] = {
+    "create": session_pb2.FS_WATCH_EVENT_TYPE_CREATE,
+    "modify": session_pb2.FS_WATCH_EVENT_TYPE_MODIFY,
+    "delete": session_pb2.FS_WATCH_EVENT_TYPE_DELETE,
+    "rename": session_pb2.FS_WATCH_EVENT_TYPE_RENAME,
+    "overflow": session_pb2.FS_WATCH_EVENT_TYPE_OVERFLOW,
+}
+
+
+def _ts_to_datetime(ts: Any) -> datetime | None:
+    if ts is None:
+        return None
+    seconds = int(getattr(ts, "seconds", 0))
+    nanos = int(getattr(ts, "nanos", 0))
+    if seconds == 0 and nanos == 0:
+        return None
+    return datetime.fromtimestamp(seconds + nanos / 1_000_000_000.0, tz=timezone.utc)
+
+
+def _file_info_from_pb(pb: Any) -> FileInfo:
+    has_mtime = pb.HasField("modified_time") if hasattr(pb, "HasField") else False
+    modified = _ts_to_datetime(pb.modified_time) if has_mtime else None
+    symlink_target = str(pb.symlink_target) if pb.symlink_target else None
+    return FileInfo(
+        path=str(pb.path),
+        name=str(pb.name),
+        file_type=_FILE_TYPE_TO_STR.get(int(pb.type), "unspecified"),
+        size=int(pb.size),
+        mode=int(pb.mode),
+        modified_time=modified,
+        symlink_target=symlink_target,
+    )
+
+
+def _watch_event_from_pb(pb: Any) -> FileWatchEvent:
+    has_at = pb.HasField("at") if hasattr(pb, "HasField") else False
+    at = _ts_to_datetime(pb.at) if has_at else None
+    return FileWatchEvent(
+        event_type=_WATCH_EVENT_TO_STR.get(int(pb.type), "unspecified"),
+        paths=tuple(str(p) for p in pb.paths),
+        at=at,
+    )
+
+
+def _check_abs_path(path: str) -> str:
+    if not isinstance(path, str) or not path.startswith("/"):
+        raise ValueError(f"sandbox filesystem path must be absolute, got {path!r}")
+    if "\x00" in path:
+        raise ValueError("sandbox filesystem path must not contain NUL bytes")
+    return path
+
+
+@dataclass(frozen=True)
+class FileInfo:
+    """Metadata for a file, directory, or symlink inside a sandbox."""
+
+    path: str
+    name: str
+    file_type: str
+    size: int
+    mode: int
+    modified_time: datetime | None = None
+    symlink_target: str | None = None
+
+    @property
+    def is_file(self) -> bool:
+        return self.file_type == "file"
+
+    @property
+    def is_dir(self) -> bool:
+        return self.file_type == "directory"
+
+    @property
+    def is_symlink(self) -> bool:
+        return self.file_type == "symlink"
+
+
+@dataclass(frozen=True)
+class FileWatchEvent:
+    """One filesystem mutation event yielded by ``AsyncSandboxFilesystem.watch``."""
+
+    event_type: str
+    paths: tuple[str, ...]
+    at: datetime | None = None
+
+
+class AsyncSandboxFile:
+    """Async file-like handle backed by native ``FsRead`` / ``FsWrite`` RPCs."""
+
+    def __init__(
+        self,
+        fs: AsyncSandboxFilesystem,
+        path: str,
+        mode: str = "r",
+        *,
+        encoding: str = "utf-8",
+        create_parents: bool = True,
+    ) -> None:
+        if mode not in _VALID_OPEN_MODES:
+            raise ValueError(
+                f"unsupported file mode {mode!r}; expected one of {sorted(_VALID_OPEN_MODES)}"
+            )
+        self._fs = fs
+        self._path = _check_abs_path(path)
+        self._mode = mode
+        self._binary = "b" in mode
+        self._readable = "r" in mode
+        self._writable = "w" in mode or "a" in mode
+        self._append = "a" in mode
+        self._encoding = encoding
+        self._create_parents = create_parents
+        self._closed = False
+
+        # Read state
+        self._byte_pos = 0
+        self._text_buf: str | None = None
+        self._text_pos = 0
+
+        # Write state
+        self._write_buf = bytearray()
+        self._flushed_once = False
+
+    @property
+    def path(self) -> str:
+        return self._path
+
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise ValueError("I/O operation on closed sandbox file")
+
+    async def read(self, size: int = -1) -> str | bytes:
+        """Read up to ``size`` bytes (binary mode) or characters (text mode), or to EOF if ``size < 0``."""
+        self._ensure_open()
+        if not self._readable:
+            raise OSError(f"file {self._path!r} is not open for reading (mode={self._mode!r})")
+
+        if self._binary:
+            if size == 0:
+                return b""
+            length = 0 if size < 0 else size
+            data = await self._fs.read_bytes(self._path, offset=self._byte_pos, length=length)
+            self._byte_pos += len(data)
+            return data
+
+        if self._text_buf is None:
+            raw = await self._fs.read_bytes(self._path)
+            self._text_buf = raw.decode(self._encoding)
+            self._text_pos = 0
+
+        if size == 0:
+            return ""
+        if size < 0:
+            out = self._text_buf[self._text_pos :]
+            self._text_pos = len(self._text_buf)
+            return out
+        end = self._text_pos + size
+        out = self._text_buf[self._text_pos : end]
+        self._text_pos = min(end, len(self._text_buf))
+        return out
+
+    async def write(self, data: str | bytes | bytearray | memoryview) -> int:
+        """Buffer data to be written to the remote file on ``flush()`` / ``aclose()``."""
+        self._ensure_open()
+        if not self._writable:
+            raise OSError(f"file {self._path!r} is not open for writing (mode={self._mode!r})")
+
+        if self._binary:
+            if isinstance(data, str) or not isinstance(data, (bytes, bytearray, memoryview)):
+                raise TypeError(f"a bytes-like object is required, not {type(data).__name__}")
+            raw = bytes(data)
+            self._write_buf.extend(raw)
+            return len(raw)
+
+        if not isinstance(data, str):
+            raise TypeError(f"write() argument must be str, not {type(data).__name__}")
+        self._write_buf.extend(data.encode(self._encoding))
+        return len(data)
+
+    async def flush(self) -> None:
+        """Flush buffered write data to the sandbox via ``FsWrite``."""
+        self._ensure_open()
+        if not self._writable:
+            return
+        if not self._write_buf and (self._flushed_once or self._append):
+            return
+        payload = bytes(self._write_buf)
+        self._write_buf.clear()
+        use_append = self._append or self._flushed_once
+        await self._fs.write_bytes(
+            self._path,
+            payload,
+            create_parents=self._create_parents,
+            append=use_append,
+        )
+        self._flushed_once = True
+
+    async def aclose(self) -> None:
+        """Flush pending writes (if any) and close the file handle."""
+        if self._closed:
+            return
+        try:
+            if self._writable:
+                await self.flush()
+        finally:
+            self._closed = True
+
+    async def __aenter__(self) -> AsyncSandboxFile:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        await self.aclose()
+
+
+class _AsyncFileOpenContext:
+    """Awaitable and async context manager returned by ``fs.open(...)`` / ``sb.open(...)``."""
+
+    def __init__(self, coro: Coroutine[Any, Any, AsyncSandboxFile]) -> None:
+        self._coro = coro
+        self._file: AsyncSandboxFile | None = None
+
+    def __await__(self) -> Generator[Any, None, AsyncSandboxFile]:
+        return self._coro.__await__()
+
+    async def __aenter__(self) -> AsyncSandboxFile:
+        self._file = await self._coro
+        return await self._file.__aenter__()
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        if self._file is not None:
+            await self._file.__aexit__(exc_type, exc_val, exc_tb)
+
+
+class AsyncSandboxFilesystem:
+    """Native gRPC ``SessionService.Fs*`` client bound to one sandbox replica."""
+
+    def __init__(
+        self,
+        manager: AsyncSandboxSessionManager,
+        sandbox: str,
+        *,
+        replica: int = 0,
+    ) -> None:
+        self._manager = manager
+        self._sandbox = sandbox
+        self._replica = replica
+
+    async def _get_stub(
+        self,
+        *,
+        force_refresh: bool = False,
+        stale_token: str | None = None,
+    ) -> tuple[session_pb2_grpc.SessionServiceStub, tuple[tuple[str, str], ...], str]:
+        channel, creds = await self._manager.get_session(
+            self._sandbox,
+            self._replica,
+            force_refresh=force_refresh,
+            stale_token=stale_token,
+        )
+        return (
+            session_pb2_grpc.SessionServiceStub(channel),
+            (("authorization", f"Bearer {creds.token}"),),
+            creds.token,
+        )
+
+    async def stat(self, path: str) -> FileInfo:
+        """Inspect ``path`` inside the sandbox (``lstat`` semantics)."""
+        clean = _check_abs_path(path)
+        req = session_pb2.FsStatRequest(path=clean)
+        stale_token: str | None = None
+        for attempt in range(2):
+            stub, metadata, token = await self._get_stub(
+                force_refresh=(attempt > 0), stale_token=stale_token
+            )
+            try:
+                resp = await stub.FsStat(req, metadata=metadata)
+                return _file_info_from_pb(resp.info)
+            except grpc.aio.AioRpcError as exc:
+                if attempt == 0 and _is_auth_error(exc):
+                    self._manager.invalidate(self._sandbox, self._replica, token=token)
+                    stale_token = token
+                    continue
+                raise _from_rpc(exc) from None
+        raise SandboxStreamError("unauthenticated", "authentication failed after session refresh")
+
+    async def list_files(
+        self,
+        path: str,
+        *,
+        recursive: bool = False,
+        max_entries: int = 0,
+    ) -> list[FileInfo]:
+        """List directory entries under ``path``."""
+        clean = _check_abs_path(path)
+        if max_entries < 0:
+            raise ValueError("max_entries must be >= 0")
+        req = session_pb2.FsListRequest(
+            path=clean,
+            recursive=recursive,
+            max_entries=max_entries,
+        )
+        stale_token: str | None = None
+        for attempt in range(2):
+            stub, metadata, token = await self._get_stub(
+                force_refresh=(attempt > 0), stale_token=stale_token
+            )
+            call = stub.FsList(req, metadata=metadata)
+            entries: list[FileInfo] = []
+            try:
+                while True:
+                    chunk = await call.read()
+                    if chunk == grpc.aio.EOF:
+                        return entries
+                    for entry in chunk.entries:
+                        entries.append(_file_info_from_pb(entry))
+            except asyncio.CancelledError:
+                call.cancel()
+                raise
+            except grpc.aio.AioRpcError as exc:
+                if attempt == 0 and not entries and _is_auth_error(exc):
+                    self._manager.invalidate(self._sandbox, self._replica, token=token)
+                    stale_token = token
+                    continue
+                raise _from_rpc(exc) from None
+        raise SandboxStreamError("unauthenticated", "authentication failed after session refresh")
+
+    async def read_bytes(
+        self,
+        path: str,
+        *,
+        offset: int = 0,
+        length: int = 0,
+    ) -> bytes:
+        """Read bytes from ``path`` starting at ``offset`` (``length=0`` reads to EOF)."""
+        clean = _check_abs_path(path)
+        if offset < 0 or length < 0:
+            raise ValueError("offset and length must be >= 0")
+        req = session_pb2.FsReadRequest(path=clean, offset=offset, length=length)
+        stale_token: str | None = None
+        for attempt in range(2):
+            stub, metadata, token = await self._get_stub(
+                force_refresh=(attempt > 0), stale_token=stale_token
+            )
+            call = stub.FsRead(req, metadata=metadata)
+            buf = bytearray()
+            try:
+                while True:
+                    chunk = await call.read()
+                    if chunk == grpc.aio.EOF:
+                        return bytes(buf)
+                    if chunk.data:
+                        buf.extend(chunk.data)
+            except asyncio.CancelledError:
+                call.cancel()
+                raise
+            except grpc.aio.AioRpcError as exc:
+                if attempt == 0 and not buf and _is_auth_error(exc):
+                    self._manager.invalidate(self._sandbox, self._replica, token=token)
+                    stale_token = token
+                    continue
+                raise _from_rpc(exc) from None
+        raise SandboxStreamError("unauthenticated", "authentication failed after session refresh")
+
+    async def read_text(self, path: str, *, encoding: str = "utf-8") -> str:
+        """Read a UTF-8 (or ``encoding``) text file from the sandbox."""
+        return (await self.read_bytes(path)).decode(encoding)
+
+    async def write_bytes(
+        self,
+        path: str,
+        data: bytes | bytearray | memoryview,
+        *,
+        create_parents: bool = True,
+        mode: int = 0,
+        append: bool = False,
+        atomic: bool = False,
+    ) -> FileInfo:
+        """Stream bytes into ``path`` inside the sandbox via ``FsWrite``."""
+        clean = _check_abs_path(path)
+        if isinstance(data, str) or not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError(f"data must be bytes-like, not {type(data).__name__}")
+        raw = bytes(data)
+        header = session_pb2.FsWriteHeader(
+            path=clean,
+            create_parents=create_parents,
+            mode=mode,
+            append=append,
+            atomic=atomic,
+        )
+
+        stale_token: str | None = None
+        for attempt in range(2):
+            stub, metadata, token = await self._get_stub(
+                force_refresh=(attempt > 0), stale_token=stale_token
+            )
+            call = stub.FsWrite(metadata=metadata)
+            try:
+                await call.write(session_pb2.FsWriteChunk(header=header))
+                for offset in range(0, len(raw), _FS_WRITE_CHUNK):
+                    await call.write(
+                        session_pb2.FsWriteChunk(data=raw[offset : offset + _FS_WRITE_CHUNK])
+                    )
+                await call.done_writing()
+                resp = await call
+                if resp.HasField("info"):
+                    return _file_info_from_pb(resp.info)
+                name = clean.rsplit("/", 1)[-1] or "/"
+                return FileInfo(
+                    path=clean,
+                    name=name,
+                    file_type="file",
+                    size=int(resp.bytes_written),
+                    mode=mode or 0o644,
+                )
+            except asyncio.CancelledError:
+                call.cancel()
+                raise
+            except grpc.aio.AioRpcError as exc:
+                if attempt == 0 and _is_auth_error(exc):
+                    self._manager.invalidate(self._sandbox, self._replica, token=token)
+                    stale_token = token
+                    continue
+                raise _from_rpc(exc) from None
+        raise SandboxStreamError("unauthenticated", "authentication failed after session refresh")
+
+    async def write_text(
+        self,
+        path: str,
+        text: str,
+        *,
+        encoding: str = "utf-8",
+        create_parents: bool = True,
+        mode: int = 0,
+        append: bool = False,
+        atomic: bool = False,
+    ) -> FileInfo:
+        """Encode ``text`` and write it to ``path`` inside the sandbox."""
+        if not isinstance(text, str):
+            raise TypeError(f"text must be str, not {type(text).__name__}")
+        return await self.write_bytes(
+            path,
+            text.encode(encoding),
+            create_parents=create_parents,
+            mode=mode,
+            append=append,
+            atomic=atomic,
+        )
+
+    async def mkdir(
+        self,
+        path: str,
+        *,
+        create_parents: bool = True,
+        mode: int = 0,
+    ) -> FileInfo:
+        """Create directory ``path`` inside the sandbox."""
+        clean = _check_abs_path(path)
+        req = session_pb2.FsMkdirRequest(
+            path=clean,
+            create_parents=create_parents,
+            mode=mode,
+        )
+        stale_token: str | None = None
+        for attempt in range(2):
+            stub, metadata, token = await self._get_stub(
+                force_refresh=(attempt > 0), stale_token=stale_token
+            )
+            try:
+                resp = await stub.FsMkdir(req, metadata=metadata)
+                return _file_info_from_pb(resp.info)
+            except grpc.aio.AioRpcError as exc:
+                if attempt == 0 and _is_auth_error(exc):
+                    self._manager.invalidate(self._sandbox, self._replica, token=token)
+                    stale_token = token
+                    continue
+                raise _from_rpc(exc) from None
+        raise SandboxStreamError("unauthenticated", "authentication failed after session refresh")
+
+    async def remove(self, path: str, *, recursive: bool = False) -> None:
+        """Remove file, symlink, or directory ``path`` inside the sandbox."""
+        clean = _check_abs_path(path)
+        req = session_pb2.FsRemoveRequest(path=clean, recursive=recursive)
+        stale_token: str | None = None
+        for attempt in range(2):
+            stub, metadata, token = await self._get_stub(
+                force_refresh=(attempt > 0), stale_token=stale_token
+            )
+            try:
+                await stub.FsRemove(req, metadata=metadata)
+                return
+            except grpc.aio.AioRpcError as exc:
+                if attempt == 0 and _is_auth_error(exc):
+                    self._manager.invalidate(self._sandbox, self._replica, token=token)
+                    stale_token = token
+                    continue
+                raise _from_rpc(exc) from None
+        raise SandboxStreamError("unauthenticated", "authentication failed after session refresh")
+
+    async def watch(
+        self,
+        path: str,
+        *,
+        recursive: bool = False,
+        filter: Sequence[str] | None = None,
+        timeout_seconds: int = 0,
+    ) -> AsyncIterator[FileWatchEvent]:
+        """Yield live ``FileWatchEvent`` notifications under ``path``."""
+        clean = _check_abs_path(path)
+        if timeout_seconds < 0:
+            raise ValueError("timeout_seconds must be >= 0")
+
+        enum_filter: list[int] = []
+        if filter is not None:
+            for item in filter:
+                key = item.strip().lower()
+                if key not in _STR_TO_WATCH_EVENT:
+                    raise ValueError(
+                        f"unknown watch filter {item!r}; expected one of {sorted(_STR_TO_WATCH_EVENT)}"
+                    )
+                enum_filter.append(_STR_TO_WATCH_EVENT[key])
+
+        req = session_pb2.FsWatchRequest(
+            path=clean,
+            recursive=recursive,
+            filter=enum_filter,
+            timeout_seconds=timeout_seconds,
+        )
+        stale_token: str | None = None
+        for attempt in range(2):
+            stub, metadata, token = await self._get_stub(
+                force_refresh=(attempt > 0), stale_token=stale_token
+            )
+            call = stub.FsWatch(req, metadata=metadata)
+            yielded_any = False
+            try:
+                while True:
+                    event_pb = await call.read()
+                    if event_pb == grpc.aio.EOF:
+                        return
+                    yielded_any = True
+                    yield _watch_event_from_pb(event_pb)
+            except asyncio.CancelledError:
+                call.cancel()
+                raise
+            except GeneratorExit:
+                call.cancel()
+                return
+            except grpc.aio.AioRpcError as exc:
+                if attempt == 0 and not yielded_any and _is_auth_error(exc):
+                    self._manager.invalidate(self._sandbox, self._replica, token=token)
+                    stale_token = token
+                    continue
+                raise _from_rpc(exc) from None
+            finally:
+                with contextlib.suppress(Exception):
+                    call.cancel()
+
+    def open(
+        self,
+        path: str,
+        mode: str = "r",
+        *,
+        encoding: str = "utf-8",
+        create_parents: bool = True,
+    ) -> _AsyncFileOpenContext:
+        """Open a file inside the sandbox.
+
+        Supports ``async with await sb.open(path, "r") as f:`` as well as
+        ``async with sb.open(path, "r") as f:`` and ``f = await sb.open(path, "r")``.
+        """
+        async def _open() -> AsyncSandboxFile:
+            return AsyncSandboxFile(
+                self,
+                path,
+                mode=mode,
+                encoding=encoding,
+                create_parents=create_parents,
+            )
+
+        return _AsyncFileOpenContext(_open())
+
+
+__all__ = [
+    "AsyncSandboxFile",
+    "AsyncSandboxFilesystem",
+    "FileInfo",
+    "FileWatchEvent",
+    "_AsyncFileOpenContext",
+]

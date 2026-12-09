@@ -28,6 +28,8 @@ from .errors import (
     SandboxUnreachableError,
     _from_rpc,
 )
+from .filesystem import AsyncSandboxFilesystem
+from .process import AsyncProcess, _AsyncProcessSpawnContext
 from .session import AsyncSandboxSessionManager, _is_auth_error
 
 _STDIN_CHUNK = 32 << 10
@@ -782,6 +784,16 @@ class AsyncSandboxStream:
         self._manager = manager
         self._sandbox = sandbox
         self._replica = replica
+        self._fs: AsyncSandboxFilesystem | None = None
+
+    @property
+    def fs(self) -> AsyncSandboxFilesystem:
+        """Native gRPC ``Fs*`` filesystem client for this sandbox replica."""
+        if self._fs is None:
+            self._fs = AsyncSandboxFilesystem(
+                self._manager, self._sandbox, replica=self._replica
+            )
+        return self._fs
 
     @property
     def sandbox(self) -> str:
@@ -1349,6 +1361,29 @@ class AsyncSandboxStream:
                     f"cp_from {remote_path} incomplete: tar in the sandbox wrote {stderr.totals} bytes "
                     f"and {received} arrived",
                 )
+
+    def spawn(
+        self,
+        argv: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        timeout_seconds: int | None = None,
+        secret_names: Sequence[str] | None = None,
+    ) -> _AsyncProcessSpawnContext:
+        """Spawn a detached live process over ``SessionService.Exec``."""
+        return _AsyncProcessSpawnContext(
+            AsyncProcess.start(
+                self._manager,
+                self._sandbox,
+                argv,
+                replica=self._replica,
+                env=env,
+                workdir=workdir,
+                timeout_seconds=timeout_seconds,
+                secret_names=secret_names,
+            )
+        )
 
     def port_forward(
         self,

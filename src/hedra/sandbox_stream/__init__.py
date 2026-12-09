@@ -6,8 +6,24 @@ from .errors import (
     SandboxStreamError,
     SandboxUnreachableError,
 )
+from .filesystem import (
+    AsyncSandboxFile,
+    AsyncSandboxFilesystem,
+    FileInfo,
+    FileWatchEvent,
+)
 from .image import Image
-from .sandbox import AsyncSandbox, Sandbox
+from .process import (
+    AsyncProcess,
+    AsyncProcessStream,
+)
+from .sandbox import (
+    AsyncSandbox,
+    Sandbox,
+    SandboxConnectToken,
+    SandboxSnapshot,
+    SandboxTunnel,
+)
 from .session import (
     AsyncSandboxSessionManager,
     SessionCredentials,
@@ -20,24 +36,44 @@ from .stream import (
     ExecResult,
     OutputCallback,
 )
-from .sync import SyncPortForward, SyncSandbox
+from .sync import (
+    SyncPortForward,
+    SyncProcess,
+    SyncProcessStream,
+    SyncSandbox,
+    SyncSandboxFile,
+    SyncSandboxFilesystem,
+)
 
 __all__ = [
     "AsyncPortForward",
+    "AsyncProcess",
+    "AsyncProcessStream",
     "AsyncSandbox",
+    "AsyncSandboxFile",
+    "AsyncSandboxFilesystem",
     "AsyncSandboxSessionManager",
     "AsyncSandboxStream",
     "AsyncTTYSession",
     "ExecResult",
+    "FileInfo",
+    "FileWatchEvent",
     "Image",
     "OutputCallback",
     "Sandbox",
     "SandboxBuildError",
+    "SandboxConnectToken",
     "SandboxDisconnectedError",
+    "SandboxSnapshot",
     "SandboxStreamError",
+    "SandboxTunnel",
     "SandboxUnreachableError",
     "SessionCredentials",
     "SessionMinter",
     "SyncPortForward",
+    "SyncProcess",
+    "SyncProcessStream",
     "SyncSandbox",
+    "SyncSandboxFile",
+    "SyncSandboxFilesystem",
 ]

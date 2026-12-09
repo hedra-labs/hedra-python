@@ -1,0 +1,280 @@
+"""Detached live ``SessionService.Exec`` process handle (``sb.spawn(...)``)."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+from collections.abc import Coroutine, Generator, Mapping, Sequence
+from types import TracebackType
+from typing import Any
+
+import grpc.aio  # type: ignore[import-untyped]
+from ._proto import session_pb2, session_pb2_grpc
+from .errors import SandboxStreamError, _from_rpc
+from .session import AsyncSandboxSessionManager, _is_auth_error
+
+_STDIN_CHUNK = 32 << 10
+
+
+class AsyncProcessStream:
+    """Async chunk iterator and reader for a spawned process's ``stdout`` or ``stderr``."""
+
+    def __init__(
+        self,
+        queue: asyncio.Queue[bytes | None],
+        error_getter: Any,
+    ) -> None:
+        self._queue = queue
+        self._error_getter = error_getter
+        self._eof = False
+
+    def __aiter__(self) -> AsyncProcessStream:
+        return self
+
+    async def __anext__(self) -> bytes:
+        if self._eof:
+            raise StopAsyncIteration
+        item = await self._queue.get()
+        if item is None:
+            self._eof = True
+            err = self._error_getter()
+            if err is not None:
+                raise err
+            raise StopAsyncIteration
+        return item
+
+    async def read(self) -> bytes:
+        """Read all remaining bytes from this stream until EOF."""
+        chunks: list[bytes] = []
+        async for chunk in self:
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+
+class AsyncProcess:
+    """Live detached process handle backed by a ``SessionService.Exec`` gRPC stream.
+
+    Supports ``async with await sb.spawn(...) as proc:`` (and
+    ``async with sb.spawn(...) as proc:``), automatically killing the stream if
+    the process is still running on context exit.
+    """
+
+    def __init__(self, call: Any) -> None:
+        self._call = call
+        self._stdout_q: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self._stderr_q: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self._write_lock = asyncio.Lock()
+        self._stdin_closed = False
+        self._killed = False
+        self._returncode: int | None = None
+        self._timed_out = False
+        self._error: SandboxStreamError | None = None
+        self._done = asyncio.Event()
+        self._stdout = AsyncProcessStream(self._stdout_q, lambda: self._error)
+        self._stderr = AsyncProcessStream(self._stderr_q, lambda: self._error)
+        self._pump_task: asyncio.Task[None] = asyncio.create_task(self._pump())
+
+    @classmethod
+    async def start(
+        cls,
+        manager: AsyncSandboxSessionManager,
+        sandbox: str,
+        argv: Sequence[str],
+        *,
+        replica: int = 0,
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        timeout_seconds: int | None = None,
+        secret_names: Sequence[str] | None = None,
+    ) -> AsyncProcess:
+        """Open a ``SessionService.Exec`` stream and return a running ``AsyncProcess``."""
+        start_kwargs: dict[str, Any] = {
+            "argv": list(argv),
+            "tty": False,
+            "env": dict(env) if env else {},
+        }
+        if workdir:
+            start_kwargs["workdir"] = workdir
+        if timeout_seconds is not None and timeout_seconds > 0:
+            start_kwargs["timeout_seconds"] = timeout_seconds
+        if secret_names:
+            start_kwargs["secret_names"] = list(secret_names)
+        start_frame = session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**start_kwargs))
+
+        stale_token: str | None = None
+        for attempt in range(2):
+            channel, creds = await manager.get_session(
+                sandbox,
+                replica,
+                force_refresh=(attempt > 0),
+                stale_token=stale_token,
+            )
+            stub = session_pb2_grpc.SessionServiceStub(channel)
+            call = stub.Exec(metadata=(("authorization", f"Bearer {creds.token}"),))
+            try:
+                await call.write(start_frame)
+                return cls(call)
+            except grpc.aio.AioRpcError as exc:
+                with contextlib.suppress(Exception):
+                    call.cancel()
+                if attempt == 0 and _is_auth_error(exc):
+                    manager.invalidate(sandbox, replica, token=creds.token)
+                    stale_token = creds.token
+                    continue
+                raise _from_rpc(exc) from None
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    call.cancel()
+                raise
+
+        raise SandboxStreamError("unauthenticated", "authentication failed after session refresh")
+
+    async def _pump(self) -> None:
+        try:
+            while True:
+                frame = await self._call.read()
+                if frame == grpc.aio.EOF:
+                    break
+                which = frame.WhichOneof("frame")
+                if which == "data":
+                    chunk = bytes(frame.data.chunk)
+                    if not chunk:
+                        continue
+                    if frame.data.stream == session_pb2.STREAM_STDERR:
+                        await self._stderr_q.put(chunk)
+                    else:
+                        await self._stdout_q.put(chunk)
+                elif which == "exit_code":
+                    self._returncode = int(frame.exit_code)
+                    self._timed_out = bool(frame.exit_timed_out)
+        except asyncio.CancelledError:
+            raise
+        except grpc.aio.AioRpcError as exc:
+            if not self._killed:
+                self._error = _from_rpc(exc)
+        finally:
+            if self._returncode is None and (self._killed or self._error is None):
+                self._returncode = -9 if self._killed else -1
+            await self._stdout_q.put(None)
+            await self._stderr_q.put(None)
+            self._done.set()
+
+    @property
+    def stdout(self) -> AsyncProcessStream:
+        return self._stdout
+
+    @property
+    def stderr(self) -> AsyncProcessStream:
+        return self._stderr
+
+    @property
+    def returncode(self) -> int | None:
+        return self._returncode
+
+    @property
+    def timed_out(self) -> bool:
+        return self._timed_out
+
+    def poll(self) -> int | None:
+        """Return the process exit code if finished, else ``None``."""
+        return self._returncode
+
+    async def write_stdin(self, data: bytes) -> None:
+        """Write raw bytes to the process's stdin."""
+        if isinstance(data, str) or not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError(f"stdin data must be bytes, not {type(data).__name__}")
+        raw = bytes(data)
+        if not raw:
+            return
+        async with self._write_lock:
+            if self._stdin_closed:
+                raise BrokenPipeError("process stdin is already closed")
+            try:
+                for offset in range(0, len(raw), _STDIN_CHUNK):
+                    await self._call.write(
+                        session_pb2.ExecClientFrame(stdin=raw[offset : offset + _STDIN_CHUNK])
+                    )
+            except grpc.aio.AioRpcError as exc:
+                raise _from_rpc(exc) from None
+
+    async def close_stdin(self) -> None:
+        """Close the process's stdin (sending ``stdin_eof``)."""
+        async with self._write_lock:
+            if self._stdin_closed:
+                return
+            self._stdin_closed = True
+            try:
+                await self._call.write(session_pb2.ExecClientFrame(stdin_eof=True))
+                await self._call.done_writing()
+            except (grpc.aio.AioRpcError, asyncio.InvalidStateError):
+                return
+
+    async def wait(self, timeout: float | None = None) -> int:
+        """Wait for the process to exit and return its exit code."""
+        if timeout is not None:
+            await asyncio.wait_for(self._done.wait(), timeout=timeout)
+        else:
+            await self._done.wait()
+        if self._error is not None and not self._killed:
+            raise self._error
+        return int(self._returncode if self._returncode is not None else -1)
+
+    async def kill(self) -> None:
+        """Cancel the underlying gRPC exec stream and clean up background pump tasks."""
+        self._killed = True
+        self._stdin_closed = True
+        with contextlib.suppress(Exception):
+            self._call.cancel()
+        if not self._pump_task.done():
+            self._pump_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await self._pump_task
+        if self._returncode is None:
+            self._returncode = -9
+        if not self._done.is_set():
+            await self._stdout_q.put(None)
+            await self._stderr_q.put(None)
+            self._done.set()
+
+    async def __aenter__(self) -> AsyncProcess:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        if self._returncode is None:
+            await self.kill()
+
+
+class _AsyncProcessSpawnContext:
+    """Awaitable and async context manager returned by ``stream.spawn(...)`` / ``sb.spawn(...)``."""
+
+    def __init__(self, coro: Coroutine[Any, Any, AsyncProcess]) -> None:
+        self._coro = coro
+        self._proc: AsyncProcess | None = None
+
+    def __await__(self) -> Generator[Any, None, AsyncProcess]:
+        return self._coro.__await__()
+
+    async def __aenter__(self) -> AsyncProcess:
+        self._proc = await self._coro
+        return await self._proc.__aenter__()
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        if self._proc is not None:
+            await self._proc.__aexit__(exc_type, exc_val, exc_tb)
+
+
+__all__ = [
+    "AsyncProcess",
+    "AsyncProcessStream",
+    "_AsyncProcessSpawnContext",
+]

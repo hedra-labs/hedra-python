@@ -1,4 +1,4 @@
-"""Synchronous Modal-style ``SyncSandbox`` and ``SyncPortForward`` wrappers for ``Hedra``."""
+"""Synchronous Modal-style ``SyncSandbox``, ``SyncProcess``, ``SyncSandboxFilesystem``, and ``SyncPortForward`` wrappers."""
 
 from __future__ import annotations
 
@@ -8,17 +8,35 @@ import contextlib
 import os
 import threading
 import weakref
-from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Callable,
+    Coroutine,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from datetime import datetime
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from .filesystem import AsyncSandboxFile, AsyncSandboxFilesystem, FileInfo, FileWatchEvent
 from .image import Image
-from .sandbox import AsyncSandbox
+from .process import AsyncProcess, AsyncProcessStream
+from .sandbox import (
+    _UNSET,
+    AsyncSandbox,
+    SandboxConnectToken,
+    SandboxSnapshot,
+    SandboxTunnel,
+)
 from .stream import AsyncPortForward, ExecResult
 
 if TYPE_CHECKING:
     from ..client import AsyncHedra, Hedra
+
+_List = list
 
 _T = TypeVar("_T")
 _STOP_SENTINEL = object()
@@ -175,6 +193,239 @@ class SyncPortForward:
         self.close()
 
 
+class SyncSandboxFile:
+    """Synchronous file-like wrapper around ``AsyncSandboxFile``."""
+
+    def __init__(self, runner: _SyncLoopRunner, inner: AsyncSandboxFile) -> None:
+        self._runner = runner
+        self._inner = inner
+
+    @property
+    def path(self) -> str:
+        return self._inner.path
+
+    @property
+    def mode(self) -> str:
+        return self._inner.mode
+
+    @property
+    def closed(self) -> bool:
+        return self._inner.closed
+
+    def read(self, size: int = -1) -> str | bytes:
+        return self._runner.run(self._inner.read(size))
+
+    def write(self, data: str | bytes | bytearray | memoryview) -> int:
+        return self._runner.run(self._inner.write(data))
+
+    def flush(self) -> None:
+        self._runner.run(self._inner.flush())
+
+    def close(self) -> None:
+        self._runner.run(self._inner.aclose())
+
+    def __enter__(self) -> SyncSandboxFile:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+
+class SyncSandboxFilesystem:
+    """Synchronous wrapper around ``AsyncSandboxFilesystem``."""
+
+    def __init__(self, runner: _SyncLoopRunner, inner: AsyncSandboxFilesystem) -> None:
+        self._runner = runner
+        self._inner = inner
+
+    def stat(self, path: str) -> FileInfo:
+        return self._runner.run(self._inner.stat(path))
+
+    def list_files(
+        self,
+        path: str,
+        *,
+        recursive: bool = False,
+        max_entries: int = 0,
+    ) -> list[FileInfo]:
+        return self._runner.run(
+            self._inner.list_files(path, recursive=recursive, max_entries=max_entries)
+        )
+
+    def read_bytes(self, path: str, *, offset: int = 0, length: int = 0) -> bytes:
+        return self._runner.run(self._inner.read_bytes(path, offset=offset, length=length))
+
+    def read_text(self, path: str, *, encoding: str = "utf-8") -> str:
+        return self._runner.run(self._inner.read_text(path, encoding=encoding))
+
+    def write_bytes(
+        self,
+        path: str,
+        data: bytes | bytearray | memoryview,
+        *,
+        create_parents: bool = True,
+        mode: int = 0,
+        append: bool = False,
+        atomic: bool = False,
+    ) -> FileInfo:
+        return self._runner.run(
+            self._inner.write_bytes(
+                path,
+                data,
+                create_parents=create_parents,
+                mode=mode,
+                append=append,
+                atomic=atomic,
+            )
+        )
+
+    def write_text(
+        self,
+        path: str,
+        text: str,
+        *,
+        encoding: str = "utf-8",
+        create_parents: bool = True,
+        mode: int = 0,
+        append: bool = False,
+        atomic: bool = False,
+    ) -> FileInfo:
+        return self._runner.run(
+            self._inner.write_text(
+                path,
+                text,
+                encoding=encoding,
+                create_parents=create_parents,
+                mode=mode,
+                append=append,
+                atomic=atomic,
+            )
+        )
+
+    def mkdir(self, path: str, *, create_parents: bool = True, mode: int = 0) -> FileInfo:
+        return self._runner.run(
+            self._inner.mkdir(path, create_parents=create_parents, mode=mode)
+        )
+
+    def remove(self, path: str, *, recursive: bool = False) -> None:
+        self._runner.run(self._inner.remove(path, recursive=recursive))
+
+    def watch(
+        self,
+        path: str,
+        *,
+        recursive: bool = False,
+        filter: Sequence[str] | None = None,
+        timeout_seconds: int = 0,
+    ) -> Iterator[FileWatchEvent]:
+        agen: Any = self._inner.watch(
+            path,
+            recursive=recursive,
+            filter=filter,
+            timeout_seconds=timeout_seconds,
+        )
+        try:
+            while True:
+                try:
+                    yield self._runner.run(agen.__anext__())
+                except StopAsyncIteration:
+                    return
+        finally:
+            with contextlib.suppress(Exception):
+                self._runner.run(agen.aclose())
+
+    def open(
+        self,
+        path: str,
+        mode: str = "r",
+        *,
+        encoding: str = "utf-8",
+        create_parents: bool = True,
+    ) -> SyncSandboxFile:
+        inner_file = self._runner.run(
+            self._inner.open(path, mode=mode, encoding=encoding, create_parents=create_parents)._coro
+        )
+        return SyncSandboxFile(self._runner, inner_file)
+
+
+class SyncProcessStream:
+    """Synchronous chunk iterator and reader for ``SyncProcess.stdout`` / ``stderr``."""
+
+    def __init__(self, runner: _SyncLoopRunner, inner: AsyncProcessStream) -> None:
+        self._runner = runner
+        self._inner = inner
+
+    def __iter__(self) -> SyncProcessStream:
+        return self
+
+    def __next__(self) -> bytes:
+        try:
+            return self._runner.run(self._inner.__anext__())
+        except StopAsyncIteration:
+            raise StopIteration from None
+
+    def read(self) -> bytes:
+        return self._runner.run(self._inner.read())
+
+
+class SyncProcess:
+    """Synchronous wrapper around ``AsyncProcess``."""
+
+    def __init__(self, runner: _SyncLoopRunner, inner: AsyncProcess) -> None:
+        self._runner = runner
+        self._inner = inner
+        self._stdout = SyncProcessStream(runner, inner.stdout)
+        self._stderr = SyncProcessStream(runner, inner.stderr)
+
+    @property
+    def stdout(self) -> SyncProcessStream:
+        return self._stdout
+
+    @property
+    def stderr(self) -> SyncProcessStream:
+        return self._stderr
+
+    @property
+    def returncode(self) -> int | None:
+        return self._inner.returncode
+
+    @property
+    def timed_out(self) -> bool:
+        return self._inner.timed_out
+
+    def poll(self) -> int | None:
+        return self._inner.poll()
+
+    def write_stdin(self, data: bytes) -> None:
+        self._runner.run(self._inner.write_stdin(data))
+
+    def close_stdin(self) -> None:
+        self._runner.run(self._inner.close_stdin())
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self._runner.run(self._inner.wait(timeout=timeout))
+
+    def kill(self) -> None:
+        self._runner.run(self._inner.kill())
+
+    def __enter__(self) -> SyncProcess:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        if self.returncode is None:
+            self.kill()
+
+
 class SyncSandbox:
     """Synchronous Modal-style handle for a Hedra sandbox lifecycle and streams.
 
@@ -193,6 +444,7 @@ class SyncSandbox:
         self._client = client
         self._runner = runner
         self._inner = inner
+        self._fs: SyncSandboxFilesystem | None = None
 
     # ------------------------------------------------------------ constructors
 
@@ -211,6 +463,7 @@ class SyncSandbox:
         command: Sequence[str] | None = None,
         idle: bool | None = None,
         env: Mapping[str, str | Mapping[str, str]] | None = None,
+        labels: Mapping[str, str] | None = None,
         timeout: int | None = None,
         idle_timeout: int | None = None,
         egress: Mapping[str, Any] | None = None,
@@ -243,6 +496,7 @@ class SyncSandbox:
                 command=command,
                 idle=idle,
                 env=env,
+                labels=labels,
                 timeout=timeout,
                 idle_timeout=idle_timeout,
                 egress=egress,
@@ -277,11 +531,28 @@ class SyncSandbox:
         return cls(client, runner, inner)
 
     @classmethod
-    def list(cls, client: Hedra) -> list[SyncSandbox]:
-        """List sandboxes visible to the client's API key."""
+    def list(
+        cls,
+        client: Hedra,
+        *,
+        labels: Mapping[str, str] | None = None,
+    ) -> list[SyncSandbox]:
+        """List sandboxes visible to the client's API key (optionally filtered by ``labels``)."""
         runner, async_client = _get_sync_bridge(client)
-        inners = runner.run(AsyncSandbox.list(async_client))
+        inners = runner.run(AsyncSandbox.list(async_client, labels=labels))
         return [cls(client, runner, inner) for inner in inners]
+
+    @classmethod
+    def list_snapshots(cls, client: Hedra) -> _List[SandboxSnapshot]:
+        """List filesystem snapshots in the workspace."""
+        runner, async_client = _get_sync_bridge(client)
+        return runner.run(AsyncSandbox.list_snapshots(async_client))
+
+    @classmethod
+    def delete_snapshot(cls, client: Hedra, snapshot_id: str) -> None:
+        """Delete a filesystem snapshot (idempotent on 404)."""
+        runner, async_client = _get_sync_bridge(client)
+        runner.run(AsyncSandbox.delete_snapshot(async_client, snapshot_id))
 
     # ------------------------------------------------------------ properties
 
@@ -321,6 +592,17 @@ class SyncSandbox:
     def replica(self) -> int:
         return self._inner.replica
 
+    @property
+    def labels(self) -> dict[str, str]:
+        return self._inner.labels
+
+    @property
+    def fs(self) -> SyncSandboxFilesystem:
+        """Native gRPC ``Fs*`` filesystem client for this sandbox."""
+        if self._fs is None:
+            self._fs = SyncSandboxFilesystem(self._runner, self._inner.fs)
+        return self._fs
+
     # ------------------------------------------------------------ lifecycle
 
     def refresh(self) -> SyncSandbox:
@@ -345,9 +627,48 @@ class SyncSandbox:
         )
         return self
 
+    def update(
+        self,
+        *,
+        ttl_ends_at: datetime | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
+    ) -> SyncSandbox:
+        """Update mutable sandbox settings via ``PATCH /sandboxes/{id}``."""
+        self._runner.run(
+            self._inner.update(
+                ttl_ends_at=ttl_ends_at,
+                stop_after_inactive_seconds=stop_after_inactive_seconds,
+            )
+        )
+        return self
+
     def set_ttl(self, ttl_ends_at: datetime | None) -> SyncSandbox:
         """Update or clear the sandbox's end time via ``PATCH /sandboxes/{id}``."""
         self._runner.run(self._inner.set_ttl(ttl_ends_at))
+        return self
+
+    def set_idle_timeout(self, seconds: int | None) -> SyncSandbox:
+        """Update or clear ``stop_after_inactive_seconds`` via ``PATCH /sandboxes/{id}``."""
+        self._runner.run(self._inner.set_idle_timeout(seconds))
+        return self
+
+    def set_egress(
+        self,
+        *,
+        egress: Mapping[str, Any] | None = None,
+        block_network: bool = False,
+        cidr_allowlist: Sequence[str] | None = None,
+        host_allowlist: Sequence[str] | None = None,
+    ) -> SyncSandbox:
+        """Update egress rules at runtime via ``PATCH /sandboxes/{id}/egress``."""
+        self._runner.run(
+            self._inner.set_egress(
+                egress=egress,
+                block_network=block_network,
+                cidr_allowlist=cidr_allowlist,
+                host_allowlist=host_allowlist,
+            )
+        )
         return self
 
     def terminate(self) -> None:
@@ -357,6 +678,63 @@ class SyncSandbox:
     def stop(self) -> None:
         """Alias for ``terminate()``."""
         self.terminate()
+
+    # ------------------------------------------------------------ tunnels & snapshots
+
+    def tunnels(self) -> dict[int, SandboxTunnel]:
+        """List active dynamic tunnels exposed on this sandbox, keyed by port."""
+        return self._runner.run(self._inner.tunnels())
+
+    def expose_port(
+        self,
+        port: int,
+        *,
+        protocol: str = "http",
+        auth_mode: str = "none",
+        inbound_cidr_allowlist: Sequence[str] | None = None,
+    ) -> SandboxTunnel:
+        """Expose a port dynamically via ``POST /sandboxes/{id}/tunnels``."""
+        return self._runner.run(
+            self._inner.expose_port(
+                port,
+                protocol=protocol,
+                auth_mode=auth_mode,
+                inbound_cidr_allowlist=inbound_cidr_allowlist,
+            )
+        )
+
+    def close_tunnel(self, port: int) -> None:
+        """Close an exposed tunnel via ``DELETE /sandboxes/{id}/tunnels/{port}``."""
+        self._runner.run(self._inner.close_tunnel(port))
+
+    def create_connect_token(
+        self,
+        *,
+        port: int | None = None,
+        ttl_seconds: int | None = None,
+    ) -> SandboxConnectToken:
+        """Mint a connect token for an authenticated sandbox tunnel."""
+        return self._runner.run(
+            self._inner.create_connect_token(port=port, ttl_seconds=ttl_seconds)
+        )
+
+    def snapshot_filesystem(
+        self,
+        *,
+        exclude_paths: Sequence[str] | None = None,
+        wait: bool = True,
+        timeout: float = 600.0,
+        poll_interval: float = 1.0,
+    ) -> SandboxSnapshot:
+        """Capture a filesystem snapshot via ``POST /sandboxes/{id}/snapshots``."""
+        return self._runner.run(
+            self._inner.snapshot_filesystem(
+                exclude_paths=exclude_paths,
+                wait=wait,
+                timeout=timeout,
+                poll_interval=poll_interval,
+            )
+        )
 
     # ------------------------------------------------------------ streaming
 
@@ -393,6 +771,43 @@ class SyncSandbox:
                 timeout_seconds=timeout_seconds,
                 secret_names=secret_names,
             )
+        )
+
+    def spawn(
+        self,
+        argv: str | Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        timeout_seconds: int | None = None,
+        secret_names: Sequence[str] | None = None,
+    ) -> SyncProcess:
+        """Spawn a detached live process inside the sandbox."""
+        inner_proc = self._runner.run(
+            self._inner.spawn(
+                argv,
+                env=env,
+                workdir=workdir,
+                timeout_seconds=timeout_seconds,
+                secret_names=secret_names,
+            )._coro
+        )
+        return SyncProcess(self._runner, inner_proc)
+
+    def open(
+        self,
+        path: str,
+        mode: str = "r",
+        *,
+        encoding: str = "utf-8",
+        create_parents: bool = True,
+    ) -> SyncSandboxFile:
+        """Open a file inside the sandbox via native ``FsRead`` / ``FsWrite`` RPCs."""
+        return self.fs.open(
+            path,
+            mode=mode,
+            encoding=encoding,
+            create_parents=create_parents,
         )
 
     def cp_to(
@@ -447,4 +862,12 @@ def _get_sync_bridge(client: Hedra) -> tuple[_SyncLoopRunner, AsyncHedra]:
     return client._get_sandbox_sync_bridge()
 
 
-__all__ = ["SyncPortForward", "SyncSandbox", "_SyncLoopRunner"]
+__all__ = [
+    "SyncPortForward",
+    "SyncProcess",
+    "SyncProcessStream",
+    "SyncSandbox",
+    "SyncSandboxFile",
+    "SyncSandboxFilesystem",
+    "_SyncLoopRunner",
+]

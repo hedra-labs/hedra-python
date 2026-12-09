@@ -127,6 +127,7 @@ def _build_errors_file() -> Any:
             ("ERROR_CODE_CANCELLED", 15),
             ("ERROR_CODE_INTERNAL", 16),
             ("ERROR_CODE_BROKER_UNAVAILABLE", 17),
+            ("ERROR_CODE_FILE_TOO_LARGE", 21),
             ("ERROR_CODE_UNSUPPORTED", 22),
         ),
     )
@@ -166,6 +167,130 @@ def _build_agent_file() -> Any:
     _add_field(log_chunk, "session_id", 3, _F.TYPE_STRING)
     _add_field(log_chunk, "eof", 4, _F.TYPE_BOOL)
     _add_field(log_chunk, "stream", 5, _F.TYPE_ENUM, type_name=".hedra.sandbox.v1.Stream")
+
+    # Filesystem messages & enums (hedra-compute#1486)
+    _add_enum(
+        f,
+        "FsFileType",
+        (
+            ("FS_FILE_TYPE_UNSPECIFIED", 0),
+            ("FS_FILE_TYPE_FILE", 1),
+            ("FS_FILE_TYPE_DIRECTORY", 2),
+            ("FS_FILE_TYPE_SYMLINK", 3),
+            ("FS_FILE_TYPE_OTHER", 4),
+        ),
+    )
+
+    fs_file_info = f.message_type.add()
+    fs_file_info.name = "FsFileInfo"
+    _add_field(fs_file_info, "path", 1, _F.TYPE_STRING)
+    _add_field(fs_file_info, "name", 2, _F.TYPE_STRING)
+    _add_field(fs_file_info, "type", 3, _F.TYPE_ENUM, type_name=".hedra.sandbox.v1.FsFileType")
+    _add_field(fs_file_info, "size", 4, _F.TYPE_UINT64)
+    _add_field(fs_file_info, "mode", 5, _F.TYPE_UINT32)
+    _add_field(fs_file_info, "modified_time", 6, _F.TYPE_MESSAGE, type_name=".google.protobuf.Timestamp")
+    _add_field(fs_file_info, "symlink_target", 7, _F.TYPE_STRING)
+
+    fs_stat_req = f.message_type.add()
+    fs_stat_req.name = "FsStatRequest"
+    _add_field(fs_stat_req, "path", 1, _F.TYPE_STRING)
+
+    fs_stat_resp = f.message_type.add()
+    fs_stat_resp.name = "FsStatResponse"
+    _add_field(fs_stat_resp, "info", 1, _F.TYPE_MESSAGE, type_name=".hedra.sandbox.v1.FsFileInfo")
+
+    fs_list_req = f.message_type.add()
+    fs_list_req.name = "FsListRequest"
+    _add_field(fs_list_req, "path", 1, _F.TYPE_STRING)
+    _add_field(fs_list_req, "recursive", 2, _F.TYPE_BOOL)
+    _add_field(fs_list_req, "max_entries", 3, _F.TYPE_UINT32)
+
+    fs_list_chunk = f.message_type.add()
+    fs_list_chunk.name = "FsListChunk"
+    _add_field(
+        fs_list_chunk,
+        "entries",
+        1,
+        _F.TYPE_MESSAGE,
+        label=_F.LABEL_REPEATED,
+        type_name=".hedra.sandbox.v1.FsFileInfo",
+    )
+
+    fs_read_req = f.message_type.add()
+    fs_read_req.name = "FsReadRequest"
+    _add_field(fs_read_req, "path", 1, _F.TYPE_STRING)
+    _add_field(fs_read_req, "offset", 2, _F.TYPE_UINT64)
+    _add_field(fs_read_req, "length", 3, _F.TYPE_UINT64)
+
+    fs_read_chunk = f.message_type.add()
+    fs_read_chunk.name = "FsReadChunk"
+    _add_field(fs_read_chunk, "data", 1, _F.TYPE_BYTES)
+    _add_field(fs_read_chunk, "offset", 2, _F.TYPE_UINT64)
+    _add_field(fs_read_chunk, "total_size", 3, _F.TYPE_UINT64)
+
+    fs_write_header = f.message_type.add()
+    fs_write_header.name = "FsWriteHeader"
+    _add_field(fs_write_header, "path", 1, _F.TYPE_STRING)
+    _add_field(fs_write_header, "create_parents", 2, _F.TYPE_BOOL)
+    _add_field(fs_write_header, "mode", 3, _F.TYPE_UINT32)
+    _add_field(fs_write_header, "append", 4, _F.TYPE_BOOL)
+    _add_field(fs_write_header, "atomic", 5, _F.TYPE_BOOL)
+
+    fs_write_resp = f.message_type.add()
+    fs_write_resp.name = "FsWriteResponse"
+    _add_field(fs_write_resp, "bytes_written", 1, _F.TYPE_UINT64)
+    _add_field(fs_write_resp, "info", 2, _F.TYPE_MESSAGE, type_name=".hedra.sandbox.v1.FsFileInfo")
+
+    fs_mkdir_req = f.message_type.add()
+    fs_mkdir_req.name = "FsMkdirRequest"
+    _add_field(fs_mkdir_req, "path", 1, _F.TYPE_STRING)
+    _add_field(fs_mkdir_req, "create_parents", 2, _F.TYPE_BOOL)
+    _add_field(fs_mkdir_req, "mode", 3, _F.TYPE_UINT32)
+
+    fs_mkdir_resp = f.message_type.add()
+    fs_mkdir_resp.name = "FsMkdirResponse"
+    _add_field(fs_mkdir_resp, "info", 1, _F.TYPE_MESSAGE, type_name=".hedra.sandbox.v1.FsFileInfo")
+
+    fs_remove_req = f.message_type.add()
+    fs_remove_req.name = "FsRemoveRequest"
+    _add_field(fs_remove_req, "path", 1, _F.TYPE_STRING)
+    _add_field(fs_remove_req, "recursive", 2, _F.TYPE_BOOL)
+
+    fs_remove_resp = f.message_type.add()
+    fs_remove_resp.name = "FsRemoveResponse"
+
+    _add_enum(
+        f,
+        "FsWatchEventType",
+        (
+            ("FS_WATCH_EVENT_TYPE_UNSPECIFIED", 0),
+            ("FS_WATCH_EVENT_TYPE_CREATE", 1),
+            ("FS_WATCH_EVENT_TYPE_MODIFY", 2),
+            ("FS_WATCH_EVENT_TYPE_DELETE", 3),
+            ("FS_WATCH_EVENT_TYPE_RENAME", 4),
+            ("FS_WATCH_EVENT_TYPE_OVERFLOW", 5),
+        ),
+    )
+
+    fs_watch_req = f.message_type.add()
+    fs_watch_req.name = "FsWatchRequest"
+    _add_field(fs_watch_req, "path", 1, _F.TYPE_STRING)
+    _add_field(fs_watch_req, "recursive", 2, _F.TYPE_BOOL)
+    _add_field(
+        fs_watch_req,
+        "filter",
+        3,
+        _F.TYPE_ENUM,
+        label=_F.LABEL_REPEATED,
+        type_name=".hedra.sandbox.v1.FsWatchEventType",
+    )
+    _add_field(fs_watch_req, "timeout_seconds", 4, _F.TYPE_UINT32)
+
+    fs_watch_event = f.message_type.add()
+    fs_watch_event.name = "FsWatchEvent"
+    _add_field(fs_watch_event, "type", 1, _F.TYPE_ENUM, type_name=".hedra.sandbox.v1.FsWatchEventType")
+    _add_field(fs_watch_event, "paths", 2, _F.TYPE_STRING, label=_F.LABEL_REPEATED)
+    _add_field(fs_watch_event, "at", 3, _F.TYPE_MESSAGE, type_name=".google.protobuf.Timestamp")
 
     return _POOL.AddSerializedFile(f.SerializeToString())
 
@@ -315,6 +440,20 @@ def _build_session_file() -> Any:
     _add_field(invoke_done, "code", 4, _F.TYPE_ENUM, type_name=".hedra.sandbox.v1.ErrorCode")
     _add_field(invoke_done, "result_url", 5, _F.TYPE_MESSAGE, type_name=".hedra.sandbox.v1.PresignedUrl")
 
+    # FsWriteChunk (hedra-compute#1486)
+    fs_write_chunk = f.message_type.add()
+    fs_write_chunk.name = "FsWriteChunk"
+    fs_write_chunk.oneof_decl.add().name = "frame"
+    _add_field(
+        fs_write_chunk,
+        "header",
+        1,
+        _F.TYPE_MESSAGE,
+        type_name=".hedra.sandbox.v1.FsWriteHeader",
+        oneof_index=0,
+    )
+    _add_field(fs_write_chunk, "data", 2, _F.TYPE_BYTES, oneof_index=0)
+
     return _POOL.AddSerializedFile(f.SerializeToString())
 
 
@@ -355,7 +494,21 @@ ERROR_CODE_TIMEOUT = 14
 ERROR_CODE_CANCELLED = 15
 ERROR_CODE_INTERNAL = 16
 ERROR_CODE_BROKER_UNAVAILABLE = 17
+ERROR_CODE_FILE_TOO_LARGE = 21
 ERROR_CODE_UNSUPPORTED = 22
+
+FS_FILE_TYPE_UNSPECIFIED = 0
+FS_FILE_TYPE_FILE = 1
+FS_FILE_TYPE_DIRECTORY = 2
+FS_FILE_TYPE_SYMLINK = 3
+FS_FILE_TYPE_OTHER = 4
+
+FS_WATCH_EVENT_TYPE_UNSPECIFIED = 0
+FS_WATCH_EVENT_TYPE_CREATE = 1
+FS_WATCH_EVENT_TYPE_MODIFY = 2
+FS_WATCH_EVENT_TYPE_DELETE = 3
+FS_WATCH_EVENT_TYPE_RENAME = 4
+FS_WATCH_EVENT_TYPE_OVERFLOW = 5
 
 # Messages
 BlobRef = _msg("BlobRef")
@@ -383,11 +536,29 @@ InvokeQueued = _msg("InvokeQueued")
 InvokeChunk = _msg("InvokeChunk")
 InvokeDone = _msg("InvokeDone")
 
+FsFileInfo = _msg("FsFileInfo")
+FsStatRequest = _msg("FsStatRequest")
+FsStatResponse = _msg("FsStatResponse")
+FsListRequest = _msg("FsListRequest")
+FsListChunk = _msg("FsListChunk")
+FsReadRequest = _msg("FsReadRequest")
+FsReadChunk = _msg("FsReadChunk")
+FsWriteHeader = _msg("FsWriteHeader")
+FsWriteChunk = _msg("FsWriteChunk")
+FsWriteResponse = _msg("FsWriteResponse")
+FsMkdirRequest = _msg("FsMkdirRequest")
+FsMkdirResponse = _msg("FsMkdirResponse")
+FsRemoveRequest = _msg("FsRemoveRequest")
+FsRemoveResponse = _msg("FsRemoveResponse")
+FsWatchRequest = _msg("FsWatchRequest")
+FsWatchEvent = _msg("FsWatchEvent")
+
 __all__ = [
     "BlobRef",
     "ERROR_CODE_BROKER_UNAVAILABLE",
     "ERROR_CODE_CANCELLED",
     "ERROR_CODE_CONFLICT",
+    "ERROR_CODE_FILE_TOO_LARGE",
     "ERROR_CODE_INTERNAL",
     "ERROR_CODE_INVALID_ARGUMENT",
     "ERROR_CODE_INVALID_MANIFEST",
@@ -409,6 +580,33 @@ __all__ = [
     "ExecResize",
     "ExecServerFrame",
     "ExecStart",
+    "FS_FILE_TYPE_DIRECTORY",
+    "FS_FILE_TYPE_FILE",
+    "FS_FILE_TYPE_OTHER",
+    "FS_FILE_TYPE_SYMLINK",
+    "FS_FILE_TYPE_UNSPECIFIED",
+    "FS_WATCH_EVENT_TYPE_CREATE",
+    "FS_WATCH_EVENT_TYPE_DELETE",
+    "FS_WATCH_EVENT_TYPE_MODIFY",
+    "FS_WATCH_EVENT_TYPE_OVERFLOW",
+    "FS_WATCH_EVENT_TYPE_RENAME",
+    "FS_WATCH_EVENT_TYPE_UNSPECIFIED",
+    "FsFileInfo",
+    "FsListChunk",
+    "FsListRequest",
+    "FsMkdirRequest",
+    "FsMkdirResponse",
+    "FsReadChunk",
+    "FsReadRequest",
+    "FsRemoveRequest",
+    "FsRemoveResponse",
+    "FsStatRequest",
+    "FsStatResponse",
+    "FsWatchEvent",
+    "FsWatchRequest",
+    "FsWriteChunk",
+    "FsWriteHeader",
+    "FsWriteResponse",
     "InvokeCancel",
     "InvokeChunk",
     "InvokeClientFrame",
