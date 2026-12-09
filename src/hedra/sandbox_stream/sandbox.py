@@ -27,7 +27,7 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any, Literal, overload
 
 import httpx
-from ._http import _api_request, _raw_sandboxes_client, _to_dict
+from ._http import _api_request, _generated_sandboxes_client, _to_dict
 from .errors import (
     SandboxDisconnectedError,
     SandboxStreamError,
@@ -2413,7 +2413,7 @@ async def _create_sandbox_request(
     *,
     idempotency_key: str | None = None,
 ) -> dict[str, Any]:
-    sandboxes = _raw_sandboxes_client(client)
+    sandboxes = _generated_sandboxes_client(client)
     fn = getattr(sandboxes, "create", None)
     if callable(fn):
         kwargs: dict[str, Any] = dict(payload)
@@ -2490,7 +2490,7 @@ async def _get_sandbox_request(
     *,
     wait_seconds: float | None = None,
 ) -> dict[str, Any]:
-    sandboxes = _raw_sandboxes_client(client)
+    sandboxes = _generated_sandboxes_client(client)
     fn = getattr(sandboxes, "get", None)
     if callable(fn):
         if wait_seconds is not None:
@@ -2513,7 +2513,7 @@ async def _list_sandboxes_request(
     include_all: bool = False,
     members: bool = False,
 ) -> list[dict[str, Any]]:
-    sandboxes = _raw_sandboxes_client(client)
+    sandboxes = _generated_sandboxes_client(client)
     fn = getattr(sandboxes, "list", None)
     label_params = [f"{k}={v}" for k, v in labels.items()] if labels else None
 
@@ -2578,7 +2578,7 @@ async def _update_sandbox_request(
     sandbox_id: str,
     patch: dict[str, Any],
 ) -> dict[str, Any]:
-    sandboxes = _raw_sandboxes_client(client)
+    sandboxes = _generated_sandboxes_client(client)
     fn = getattr(sandboxes, "update", None)
     if callable(fn):
         return _to_dict(await fn(sandbox_id, **patch))
@@ -2597,7 +2597,7 @@ async def _update_egress_request(
     sandbox_id: str,
     egress_payload: dict[str, Any],
 ) -> dict[str, Any]:
-    sandboxes = _raw_sandboxes_client(client)
+    sandboxes = _generated_sandboxes_client(client)
     fn = getattr(sandboxes, "update_egress", None) or getattr(sandboxes, "set_egress", None)
     if callable(fn):
         return _to_dict(await fn(sandbox_id, egress=egress_payload))
@@ -2649,7 +2649,7 @@ async def _list_tunnels_request(
     replica: int = 0,
     timeout: float | None = None,
 ) -> dict[int, SandboxTunnel]:
-    sandboxes = _raw_sandboxes_client(client)
+    sandboxes = _generated_sandboxes_client(client)
     fn = getattr(sandboxes, "list_tunnels", None) or getattr(sandboxes, "tunnels", None)
     params: dict[str, Any] = {}
     if replica != 0:
@@ -2698,7 +2698,7 @@ async def _create_tunnel_request(
     sandbox_id: str,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
-    sandboxes = _raw_sandboxes_client(client)
+    sandboxes = _generated_sandboxes_client(client)
     fn = getattr(sandboxes, "create_tunnel", None) or getattr(sandboxes, "open_tunnel", None)
     if callable(fn):
         return _to_dict(await fn(sandbox_id, **payload))
@@ -2719,7 +2719,7 @@ async def _delete_tunnel_request(
     *,
     replica: int = 0,
 ) -> None:
-    sandboxes = _raw_sandboxes_client(client)
+    sandboxes = _generated_sandboxes_client(client)
     fn = getattr(sandboxes, "delete_tunnel", None) or getattr(sandboxes, "close_tunnel", None)
     if callable(fn):
         if replica != 0:
@@ -2737,7 +2737,7 @@ async def _create_connect_token_request(
     sandbox_id: str,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
-    sandboxes = _raw_sandboxes_client(client)
+    sandboxes = _generated_sandboxes_client(client)
     fn = getattr(sandboxes, "create_connect_token", None)
     if callable(fn):
         return _to_dict(await fn(sandbox_id, **payload))
@@ -2756,7 +2756,7 @@ async def _create_snapshot_request(
     sandbox_id: str,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
-    sandboxes = _raw_sandboxes_client(client)
+    sandboxes = _generated_sandboxes_client(client)
     fn = getattr(sandboxes, "create_snapshot", None)
     if callable(fn):
         return _to_dict(await fn(sandbox_id, **payload))
@@ -2771,7 +2771,7 @@ async def _create_snapshot_request(
 
 
 async def _get_snapshot_request(client: Any, snapshot_id: str) -> dict[str, Any]:
-    sandboxes = _raw_sandboxes_client(client)
+    sandboxes = _generated_sandboxes_client(client)
     fn = getattr(sandboxes, "get_snapshot", None)
     if callable(fn):
         return _to_dict(await fn(snapshot_id))
@@ -2781,7 +2781,7 @@ async def _get_snapshot_request(client: Any, snapshot_id: str) -> dict[str, Any]
 
 
 async def _list_snapshots_request(client: Any) -> list[dict[str, Any]]:
-    sandboxes = _raw_sandboxes_client(client)
+    sandboxes = _generated_sandboxes_client(client)
     fn = getattr(sandboxes, "list_snapshots", None)
     results: list[dict[str, Any]] = []
     seen_cursors: set[str] = set()
@@ -2817,7 +2817,7 @@ async def _list_snapshots_request(client: Any) -> list[dict[str, Any]]:
 
 
 async def _delete_snapshot_request(client: Any, snapshot_id: str) -> None:
-    sandboxes = _raw_sandboxes_client(client)
+    sandboxes = _generated_sandboxes_client(client)
     fn = getattr(sandboxes, "delete_snapshot", None)
     if callable(fn):
         await fn(snapshot_id)
@@ -2958,7 +2958,7 @@ async def _create_transfer_request(
     sandbox_id: str,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
-    sandboxes = _raw_sandboxes_client(client)
+    sandboxes = _generated_sandboxes_client(client)
     fn = getattr(sandboxes, "create_transfer", None)
     if callable(fn):
         return _to_dict(await fn(sandbox_id, **payload))
@@ -2973,7 +2973,7 @@ async def _create_transfer_request(
 
 
 async def _stop_sandbox_request(client: Any, sandbox_id: str) -> dict[str, Any]:
-    sandboxes = _raw_sandboxes_client(client)
+    sandboxes = _generated_sandboxes_client(client)
     fn = getattr(sandboxes, "stop", None)
     if callable(fn):
         return _to_dict(await fn(sandbox_id))

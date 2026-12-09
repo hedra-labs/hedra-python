@@ -21,44 +21,31 @@ if TYPE_CHECKING:
 
 _List = list
 
-_RAW_UNAVAILABLE_MSG = (
-    "raw REST sandboxes client is not available on this Hedra SDK build; "
-    "raw generated endpoints (e.g. list_gpus, get_quota, list_env_vars) "
-    "appear automatically once Fern regenerates the /v3/sandboxes OpenAPI spec"
-)
-
 
 class AsyncSandboxesClient:
     """Handle-first ``client.sandboxes`` namespace on ``AsyncHedra``.
 
-    Exposes live ``AsyncSandbox`` lifecycle methods directly while delegating
-    raw generated REST methods (``list_gpus``, ``get_quota``, ``list_env_vars``,
-    ``create_session``, ``create_build``, etc.) to ``.raw``.
+    Exposes live ``AsyncSandbox`` lifecycle methods directly while transparently
+    delegating non-overridden generated REST methods (``list_gpus``, ``get_quota``,
+    ``list_env_vars``, ``set_env_var``, ``delete_env_var``, ``rotate_signing_key``,
+    etc.) to the underlying generated sandboxes client.
     """
 
     _is_sandbox_handle_namespace: bool = True
 
-    def __init__(self, client: AsyncHedra) -> None:
+    def __init__(self, client: AsyncHedra, *, generated: Any = None) -> None:
         self._client = client
-
-    def _resolve_raw(self) -> Any:
-        getter = getattr(self._client, "_get_raw_sandboxes_client", None)
-        raw_client = getter() if callable(getter) else None
-        if raw_client is None:
-            raise AttributeError(_RAW_UNAVAILABLE_MSG)
-        return raw_client
-
-    @property
-    def raw(self) -> Any:
-        """Return the underlying Fern-generated raw REST sandboxes client."""
-        return self._resolve_raw()
+        self._generated = generated
 
     def __getattr__(self, name: str) -> Any:
-        if name == "raw":
-            raise AttributeError(_RAW_UNAVAILABLE_MSG)
         if name.startswith("__") and name.endswith("__"):
             raise AttributeError(name)
-        return getattr(self._resolve_raw(), name)
+        generated = self._generated
+        if generated is None:
+            raise AttributeError(
+                f"'{type(self).__name__}' object has no attribute {name!r}"
+            )
+        return getattr(generated, name)
 
     def create(
         self,
@@ -334,27 +321,19 @@ class SyncSandboxesClient:
 
     _is_sandbox_handle_namespace: bool = True
 
-    def __init__(self, client: Hedra) -> None:
+    def __init__(self, client: Hedra, *, generated: Any = None) -> None:
         self._client = client
-
-    def _resolve_raw(self) -> Any:
-        getter = getattr(self._client, "_get_raw_sandboxes_client", None)
-        raw_client = getter() if callable(getter) else None
-        if raw_client is None:
-            raise AttributeError(_RAW_UNAVAILABLE_MSG)
-        return raw_client
-
-    @property
-    def raw(self) -> Any:
-        """Return the underlying Fern-generated raw REST sandboxes client."""
-        return self._resolve_raw()
+        self._generated = generated
 
     def __getattr__(self, name: str) -> Any:
-        if name == "raw":
-            raise AttributeError(_RAW_UNAVAILABLE_MSG)
         if name.startswith("__") and name.endswith("__"):
             raise AttributeError(name)
-        return getattr(self._resolve_raw(), name)
+        generated = self._generated
+        if generated is None:
+            raise AttributeError(
+                f"'{type(self).__name__}' object has no attribute {name!r}"
+            )
+        return getattr(generated, name)
 
     def create(
         self,

@@ -55,7 +55,7 @@ from .sandbox_stream import (
     Volume,
     VolumeFileEntry,
 )
-from .sandbox_stream._http import _raw_sandboxes_client
+from .sandbox_stream._http import _generated_sandboxes_client
 from .sandbox_stream.sandbox import _SandboxCreateContext
 from .sandbox_stream.sync import _SyncLoopRunner
 
@@ -183,30 +183,27 @@ class Hedra(BaseHedra):
         self._sandbox_owns_async_client: bool = False
         self._sandbox_follow_redirects = follow_redirects
         self._sandboxes_client: typing.Optional[SyncSandboxesClient] = None
-        self._sandboxes_raw_override: typing.Any = None
+        self._sandboxes_generated_override: typing.Any = None
 
-    def _get_raw_sandboxes_client(self) -> typing.Any:
-        if self._sandboxes_raw_override is not None:
-            return self._sandboxes_raw_override
-        raw_attr = getattr(super(), "sandboxes_raw", None)
-        if raw_attr is not None:
-            return raw_attr
+    def _get_generated_sandboxes_client(self) -> typing.Any:
+        if self._sandboxes_generated_override is not None:
+            return self._sandboxes_generated_override
         return getattr(super(), "sandboxes", None)
 
     @property
-    def sandboxes_raw(self) -> typing.Any:
-        return self._get_raw_sandboxes_client()
-
-    @property
-    def sandboxes(self) -> SyncSandboxesClient:
+    def sandboxes(self) -> SyncSandboxesClient:  # type: ignore[override]
         """Handle-first sandboxes namespace returning live ``SyncSandbox`` handles."""
         if self._sandboxes_client is None:
-            self._sandboxes_client = SyncSandboxesClient(self)
+            self._sandboxes_client = SyncSandboxesClient(
+                self, generated=self._get_generated_sandboxes_client()
+            )
         return self._sandboxes_client
 
     @sandboxes.setter
     def sandboxes(self, value: typing.Any) -> None:
-        self._sandboxes_raw_override = value
+        self._sandboxes_generated_override = value
+        if self._sandboxes_client is not None:
+            self._sandboxes_client._generated = value
 
     def _get_sandbox_sync_bridge(self) -> typing.Tuple[_SyncLoopRunner, "AsyncHedra"]:
         with self._sandbox_sync_lock:
@@ -371,33 +368,30 @@ class AsyncHedra(AsyncBaseHedra):
         self._sandbox_broker_root_certificates = sandbox_broker_root_certificates
         self._sandbox_session_manager: typing.Optional[AsyncSandboxSessionManager] = None
         self._sandboxes_client: typing.Optional[AsyncSandboxesClient] = None
-        self._sandboxes_raw_override: typing.Any = None
+        self._sandboxes_generated_override: typing.Any = None
 
-    def _get_raw_sandboxes_client(self) -> typing.Any:
-        if self._sandboxes_raw_override is not None:
-            return self._sandboxes_raw_override
-        raw_attr = getattr(super(), "sandboxes_raw", None)
-        if raw_attr is not None:
-            return raw_attr
+    def _get_generated_sandboxes_client(self) -> typing.Any:
+        if self._sandboxes_generated_override is not None:
+            return self._sandboxes_generated_override
         return getattr(super(), "sandboxes", None)
 
     @property
-    def sandboxes_raw(self) -> typing.Any:
-        return self._get_raw_sandboxes_client()
-
-    @property
-    def sandboxes(self) -> AsyncSandboxesClient:
+    def sandboxes(self) -> AsyncSandboxesClient:  # type: ignore[override]
         """Handle-first sandboxes namespace returning live ``AsyncSandbox`` handles."""
         if self._sandboxes_client is None:
-            self._sandboxes_client = AsyncSandboxesClient(self)
+            self._sandboxes_client = AsyncSandboxesClient(
+                self, generated=self._get_generated_sandboxes_client()
+            )
         return self._sandboxes_client
 
     @sandboxes.setter
     def sandboxes(self, value: typing.Any) -> None:
-        self._sandboxes_raw_override = value
+        self._sandboxes_generated_override = value
+        if self._sandboxes_client is not None:
+            self._sandboxes_client._generated = value
 
     async def _mint_sandbox_session(self, sandbox: str, replica: int) -> SessionCredentials:
-        sandboxes_client = _raw_sandboxes_client(self)
+        sandboxes_client = _generated_sandboxes_client(self)
         create_session = getattr(sandboxes_client, "create_session", None)
         if callable(create_session):
             session_obj = await create_session(sandbox, replica=replica)

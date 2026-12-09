@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ._http import _api_request, _raw_sandboxes_client, _to_dict
+from ._http import _api_request, _generated_sandboxes_client, _to_dict
 from .errors import SandboxStreamError
 
 if TYPE_CHECKING:
@@ -199,7 +199,7 @@ class Secret:
         if not isinstance(value, str) or not value:
             raise ValueError("secret value must be a non-empty string")
         resolved = _resolve_async_client(client)
-        raw = _raw_sandboxes_client(resolved)
+        raw = _generated_sandboxes_client(resolved)
         fn = getattr(raw, "set_env_var", None) or getattr(raw, "set_environment_variable", None)
         payload = {"name": name.strip(), "type": "secret", "value": value}
         if callable(fn):
@@ -224,7 +224,7 @@ class Secret:
             raise ValueError("secret name must be a non-empty string")
         resolved = _resolve_async_client(client)
         clean = name.strip()
-        raw = _raw_sandboxes_client(resolved)
+        raw = _generated_sandboxes_client(resolved)
         fn = getattr(raw, "delete_env_var", None) or getattr(raw, "delete_environment_variable", None)
         try:
             if callable(fn):
@@ -245,7 +245,7 @@ class Secret:
     ) -> _List[dict[str, Any]]:
         """List workspace secret metadata via ``GET /sandboxes/environment-variables?type=secret``."""
         resolved = _resolve_async_client(client)
-        raw = _raw_sandboxes_client(resolved)
+        raw = _generated_sandboxes_client(resolved)
         fn = getattr(raw, "list_env_vars", None) or getattr(raw, "list_environment_variables", None)
         results: list[dict[str, Any]] = []
         seen_cursors: set[str] = set()

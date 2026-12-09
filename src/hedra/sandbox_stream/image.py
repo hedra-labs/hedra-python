@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
-from ._http import _api_request, _raw_sandboxes_client, _to_dict
+from ._http import _api_request, _generated_sandboxes_client, _to_dict
 from .errors import SandboxBuildError, SandboxUnreachableError
 
 if TYPE_CHECKING:
@@ -811,7 +811,7 @@ async def _create_build_context(
     sha256: str,
     size_bytes: int,
 ) -> dict[str, Any]:
-    sandboxes = _raw_sandboxes_client(client)
+    sandboxes = _generated_sandboxes_client(client)
     fn = getattr(sandboxes, "create_build_context", None)
     if callable(fn):
         return _to_dict(await fn(sha256=sha256, size_bytes=size_bytes))
@@ -865,7 +865,7 @@ async def _create_build(
     if target is not None:
         payload["target"] = target
 
-    sandboxes = _raw_sandboxes_client(client)
+    sandboxes = _generated_sandboxes_client(client)
     fn = getattr(sandboxes, "create_build", None)
     if callable(fn):
         return _to_dict(await fn(**payload))
@@ -874,7 +874,7 @@ async def _create_build(
 
 
 async def _get_build(client: Any, build_id: str) -> dict[str, Any]:
-    sandboxes = _raw_sandboxes_client(client)
+    sandboxes = _generated_sandboxes_client(client)
     fn = getattr(sandboxes, "get_build", None)
     if callable(fn):
         return _to_dict(await fn(build_id))
@@ -884,7 +884,7 @@ async def _get_build(client: Any, build_id: str) -> dict[str, Any]:
 
 
 async def _cancel_build(client: Any, build_id: str) -> dict[str, Any]:
-    sandboxes = _raw_sandboxes_client(client)
+    sandboxes = _generated_sandboxes_client(client)
     fn = getattr(sandboxes, "cancel_build", None)
     if callable(fn):
         return _to_dict(await fn(build_id))

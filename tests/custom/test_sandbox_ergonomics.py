@@ -245,10 +245,10 @@ async def test_top_level_exports_and_sandboxes_namespace_no_recursion(
     client = _make_async_client(broker_url, handler=handler)
     try:
         assert isinstance(client.sandboxes, AsyncSandboxesClient)
-        # Before Fern regenerates raw endpoints, `.raw` raises a clear AttributeError
-        with pytest.raises(AttributeError, match="raw REST sandboxes client is not available"):
-            _ = client.sandboxes.raw
-        with pytest.raises(AttributeError, match="raw REST sandboxes client is not available"):
+        # No public `sandboxes_raw` or `.raw` attribute anywhere
+        assert not hasattr(client, "sandboxes_raw")
+        assert not hasattr(client.sandboxes, "raw")
+        with pytest.raises(AttributeError, match="no attribute 'list_gpus'"):
             _ = client.sandboxes.list_gpus
 
         # Live handle methods work with ZERO recursion
@@ -271,24 +271,25 @@ async def test_top_level_exports_and_sandboxes_namespace_no_recursion(
         assert [s.id for s in await client.sandboxes.list_snapshots()] == ["snap_ns"]
         await client.sandboxes.delete_snapshot("snap_ns")
 
-        # Delegation to `.raw` when a raw client is present (no recursion!)
-        raw_calls: list[str] = []
+        # Delegation to private generated client when present (zero recursion, still no `.raw`!)
+        generated_calls: list[str] = []
 
         async def fake_list_gpus() -> list[str]:
-            raw_calls.append("list_gpus")
+            generated_calls.append("list_gpus")
             return ["h100:1"]
 
         async def fake_create(**kwargs: Any) -> dict[str, Any]:
-            raw_calls.append("raw_create")
-            return {"id": "sandbox_ns", "name": kwargs.get("name", "raw"), "status": "active"}
+            generated_calls.append("generated_create")
+            return {"id": "sandbox_ns", "name": kwargs.get("name", "gen"), "status": "active"}
 
-        fake_raw = SimpleNamespace(list_gpus=fake_list_gpus, create=fake_create)
-        client.sandboxes = fake_raw  # type: ignore[assignment]
-        assert client.sandboxes.raw is fake_raw
+        fake_generated = SimpleNamespace(list_gpus=fake_list_gpus, create=fake_create)
+        client.sandboxes = fake_generated  # type: ignore[assignment]
+        assert not hasattr(client, "sandboxes_raw")
+        assert not hasattr(client.sandboxes, "raw")
         assert await client.sandboxes.list_gpus() == ["h100:1"]
-        sb2 = await client.sandboxes.create(name="via-raw", wait=False)
-        assert isinstance(sb2, AsyncSandbox) and sb2.name == "via-raw"
-        assert raw_calls == ["list_gpus", "raw_create"]
+        sb2 = await client.sandboxes.create(name="via-gen", wait=False)
+        assert isinstance(sb2, AsyncSandbox) and sb2.name == "via-gen"
+        assert generated_calls == ["list_gpus", "generated_create"]
     finally:
         await client.aclose_sandbox_streams()
 
@@ -297,8 +298,10 @@ async def test_top_level_exports_and_sandboxes_namespace_no_recursion(
     sync_client = Hedra(api_key="test-key", sandbox_async_client=sync_backend)
     try:
         assert isinstance(sync_client.sandboxes, SyncSandboxesClient)
-        with pytest.raises(AttributeError, match="raw REST sandboxes client is not available"):
-            _ = sync_client.sandboxes.raw
+        assert not hasattr(sync_client, "sandboxes_raw")
+        assert not hasattr(sync_client.sandboxes, "raw")
+        with pytest.raises(AttributeError, match="no attribute 'get_quota'"):
+            _ = sync_client.sandboxes.get_quota
         sb_sync = sync_client.sandboxes.create(name="ns-box", wait=False)
         assert isinstance(sb_sync, SyncSandbox) and sb_sync.id == "sandbox_ns"
         assert sync_client.sandboxes.get("sandbox_ns").id == "sandbox_ns"
@@ -306,9 +309,10 @@ async def test_top_level_exports_and_sandboxes_namespace_no_recursion(
         assert [s.id for s in sync_client.sandboxes.list_snapshots()] == ["snap_ns"]
         sync_client.sandboxes.delete_snapshot("snap_ns")
 
-        fake_sync_raw = SimpleNamespace(get_quota=lambda: {"gpu_quota_remaining": 4})
-        sync_client.sandboxes = fake_sync_raw  # type: ignore[assignment]
-        assert sync_client.sandboxes.raw is fake_sync_raw
+        fake_sync_generated = SimpleNamespace(get_quota=lambda: {"gpu_quota_remaining": 4})
+        sync_client.sandboxes = fake_sync_generated  # type: ignore[assignment]
+        assert not hasattr(sync_client, "sandboxes_raw")
+        assert not hasattr(sync_client.sandboxes, "raw")
         assert sync_client.sandboxes.get_quota() == {"gpu_quota_remaining": 4}
     finally:
         sync_client.close_sandbox_streams()

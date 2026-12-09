@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from ._http import _api_request, _raw_sandboxes_client, _to_dict
+from ._http import _api_request, _generated_sandboxes_client, _to_dict
 from .errors import SandboxStreamError
 
 if TYPE_CHECKING:
@@ -176,7 +176,7 @@ class Volume:
         """Create a persistent volume via ``POST /sandboxes/volumes``."""
         clean = _validate_volume_name(name)
         resolved = _resolve_async_client(client)
-        raw = _raw_sandboxes_client(resolved)
+        raw = _generated_sandboxes_client(resolved)
         fn = getattr(raw, "create_volume", None)
         try:
             if callable(fn):
@@ -198,7 +198,7 @@ class Volume:
         """Fetch an existing volume via ``GET /sandboxes/volumes/{name}``."""
         clean = _validate_volume_name(name)
         resolved = _resolve_async_client(client)
-        raw = _raw_sandboxes_client(resolved)
+        raw = _generated_sandboxes_client(resolved)
         fn = getattr(raw, "get_volume", None)
         try:
             if callable(fn):
@@ -249,7 +249,7 @@ class Volume:
     ) -> _List[Volume]:
         """List workspace volumes via ``GET /sandboxes/volumes``."""
         resolved = _resolve_async_client(client)
-        raw = _raw_sandboxes_client(resolved)
+        raw = _generated_sandboxes_client(resolved)
         fn = getattr(raw, "list_volumes", None)
         results: list[Volume] = []
         seen_cursors: set[str] = set()
@@ -288,7 +288,7 @@ class Volume:
     async def adelete(self, *, client: AsyncHedra | None = None) -> None:
         """Delete this volume via ``DELETE /sandboxes/volumes/{name}``."""
         resolved = _resolve_async_client(client or self._client)
-        raw = _raw_sandboxes_client(resolved)
+        raw = _generated_sandboxes_client(resolved)
         fn = getattr(raw, "delete_volume", None)
         try:
             if callable(fn):
@@ -315,7 +315,7 @@ class Volume:
         """Clone this volume into ``new_name`` via ``POST /sandboxes/volumes/{name}/fork``."""
         clean_new = _validate_volume_name(new_name)
         resolved = _resolve_async_client(client or self._client)
-        raw = _raw_sandboxes_client(resolved)
+        raw = _generated_sandboxes_client(resolved)
         fn = getattr(raw, "fork_volume", None)
         try:
             if callable(fn):
@@ -343,7 +343,7 @@ class Volume:
         if not path or not path.startswith("/"):
             raise ValueError(f"path must start with '/': {path!r}")
         resolved = _resolve_async_client(client or self._client)
-        raw = _raw_sandboxes_client(resolved)
+        raw = _generated_sandboxes_client(resolved)
         fn = getattr(raw, "list_volume_files", None)
         try:
             if callable(fn):
