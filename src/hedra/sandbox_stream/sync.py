@@ -689,7 +689,7 @@ class SyncSandbox:
         self,
         port: int,
         *,
-        protocol: str = "http",
+        protocol: str = "encrypted",
         auth_mode: str = "none",
         inbound_cidr_allowlist: Sequence[str] | None = None,
     ) -> SandboxTunnel:
@@ -709,13 +709,18 @@ class SyncSandbox:
 
     def create_connect_token(
         self,
-        *,
         port: int | None = None,
+        *,
+        user_metadata: str | Mapping[str, Any] | None = None,
         ttl_seconds: int | None = None,
     ) -> SandboxConnectToken:
         """Mint a connect token for an authenticated sandbox tunnel."""
         return self._runner.run(
-            self._inner.create_connect_token(port=port, ttl_seconds=ttl_seconds)
+            self._inner.create_connect_token(
+                port,
+                user_metadata=user_metadata,
+                ttl_seconds=ttl_seconds,
+            )
         )
 
     def snapshot_filesystem(

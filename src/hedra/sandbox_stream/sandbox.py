@@ -769,13 +769,13 @@ class AsyncSandbox:
 
     async def tunnels(self) -> dict[int, SandboxTunnel]:
         """List active dynamic tunnels exposed on this sandbox, keyed by port."""
-        return await _list_tunnels_request(self._client, self.id)
+        return await _list_tunnels_request(self._client, self.id, replica=self._replica)
 
     async def expose_port(
         self,
         port: int,
         *,
-        protocol: str = "http",
+        protocol: str = "encrypted",
         auth_mode: str = "none",
         inbound_cidr_allowlist: Sequence[str] | None = None,
     ) -> SandboxTunnel:
@@ -789,13 +789,15 @@ class AsyncSandbox:
         }
         if inbound_cidr_allowlist is not None:
             payload["inbound_cidr_allowlist"] = list(inbound_cidr_allowlist)
+        if self._replica != 0:
+            payload["replica"] = self._replica
         raw = await _create_tunnel_request(self._client, self.id, payload)
         return _tunnel_from_dict(raw, default_port=port)
 
     async def close_tunnel(self, port: int) -> None:
         """Close an exposed tunnel via ``DELETE /sandboxes/{id}/tunnels/{port}`` (idempotent on 404)."""
         try:
-            await _delete_tunnel_request(self._client, self.id, port)
+            await _delete_tunnel_request(self._client, self.id, port, replica=self._replica)
         except SandboxStreamError as exc:
             if exc.code == "not_found" or exc.details.get("http_status") == 404:
                 return
@@ -803,16 +805,23 @@ class AsyncSandbox:
 
     async def create_connect_token(
         self,
-        *,
         port: int | None = None,
+        *,
+        user_metadata: str | Mapping[str, Any] | None = None,
         ttl_seconds: int | None = None,
     ) -> SandboxConnectToken:
         """Mint a connect token for an authenticated sandbox tunnel."""
         payload: dict[str, Any] = {}
         if port is not None:
             payload["port"] = port
+        if user_metadata is not None:
+            payload["user_metadata"] = (
+                dict(user_metadata) if isinstance(user_metadata, Mapping) else user_metadata
+            )
         if ttl_seconds is not None:
             payload["ttl_seconds"] = ttl_seconds
+        if self._replica != 0:
+            payload["replica"] = self._replica
         raw = await _create_connect_token_request(self._client, self.id, payload)
         return _connect_token_from_dict(raw)
 
@@ -1123,14 +1132,20 @@ async def _update_egress_request(
     return _to_dict(data)
 
 
-async def _list_tunnels_request(client: Any, sandbox_id: str) -> dict[int, SandboxTunnel]:
+async def _list_tunnels_request(
+    client: Any,
+    sandbox_id: str,
+    *,
+    replica: int = 0,
+) -> dict[int, SandboxTunnel]:
     sandboxes = getattr(client, "sandboxes", None)
     fn = getattr(sandboxes, "list_tunnels", None) or getattr(sandboxes, "tunnels", None)
     if callable(fn):
-        raw = await fn(sandbox_id)
+        raw = await (fn(sandbox_id, replica=replica) if replica != 0 else fn(sandbox_id))
     else:
         quoted = urllib.parse.quote(sandbox_id, safe="")
-        _, raw = await _api_request(client, "GET", f"sandboxes/{quoted}/tunnels")
+        params = {"replica": replica} if replica != 0 else None
+        _, raw = await _api_request(client, "GET", f"sandboxes/{quoted}/tunnels", params=params)
 
     result: dict[int, SandboxTunnel] = {}
     if isinstance(raw, list):
@@ -1177,14 +1192,24 @@ async def _create_tunnel_request(
     return _to_dict(data)
 
 
-async def _delete_tunnel_request(client: Any, sandbox_id: str, port: int) -> None:
+async def _delete_tunnel_request(
+    client: Any,
+    sandbox_id: str,
+    port: int,
+    *,
+    replica: int = 0,
+) -> None:
     sandboxes = getattr(client, "sandboxes", None)
     fn = getattr(sandboxes, "delete_tunnel", None) or getattr(sandboxes, "close_tunnel", None)
     if callable(fn):
-        await fn(sandbox_id, port)
+        if replica != 0:
+            await fn(sandbox_id, port, replica=replica)
+        else:
+            await fn(sandbox_id, port)
         return
     quoted = urllib.parse.quote(sandbox_id, safe="")
-    await _api_request(client, "DELETE", f"sandboxes/{quoted}/tunnels/{port}")
+    params = {"replica": replica} if replica != 0 else None
+    await _api_request(client, "DELETE", f"sandboxes/{quoted}/tunnels/{port}", params=params)
 
 
 async def _create_connect_token_request(

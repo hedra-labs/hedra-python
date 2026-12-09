@@ -638,7 +638,7 @@ async def test_tunnels_labels_idle_timeout_snapshots_and_egress(
             item = {
                 "id": "tun_1",
                 "port": 8080,
-                "protocol": "http",
+                "protocol": "encrypted",
                 "auth_mode": "token",
                 "url": "https://tun-8080.hedra.run",
             }
@@ -738,16 +738,23 @@ async def test_tunnels_labels_idle_timeout_snapshots_and_egress(
         with pytest.raises(ValueError, match="set_egress requires"):
             await sb.set_egress()
 
-        # Tunnels (both `{"data": [...]}` and `{port: {...}}` shapes)
+        # Tunnels (default protocol="encrypted", both `{"data": [...]}` and `{port: {...}}` shapes)
         tun = await sb.expose_port(
             8080,
-            protocol="http",
             auth_mode="token",
             inbound_cidr_allowlist=["203.0.113.0/24"],
         )
         assert tun.port == 8080
+        assert tun.protocol == "encrypted"
         assert tun.url == "https://tun-8080.hedra.run"
         assert tun.inbound_cidr_allowlist == ("203.0.113.0/24",)
+        tunnel_posts = [b for m, u, b in seen if m == "POST" and u.endswith("/tunnels")]
+        assert tunnel_posts[-1] == {
+            "port": 8080,
+            "protocol": "encrypted",
+            "auth_mode": "token",
+            "inbound_cidr_allowlist": ["203.0.113.0/24"],
+        }
 
         tuns_list = await sb.tunnels()
         assert 8080 in tuns_list and tuns_list[8080].id == "tun_1"
@@ -756,12 +763,38 @@ async def test_tunnels_labels_idle_timeout_snapshots_and_egress(
         tuns_map = await sb.tunnels()
         assert 8080 in tuns_map and tuns_map[8080].url == "https://tun-8080.hedra.run"
 
-        tok = await sb.create_connect_token(port=8080, ttl_seconds=300)
+        tok = await sb.create_connect_token(8080, user_metadata={"user": "alice"}, ttl_seconds=300)
         assert tok.token == "secret-connect-tok"
         assert tok.port == 8080
         assert "secret-connect-tok" not in repr(tok)
+        tok_posts = [b for m, u, b in seen if m == "POST" and u.endswith("/connect-token")]
+        assert tok_posts[-1] == {
+            "port": 8080,
+            "user_metadata": {"user": "alice"},
+            "ttl_seconds": 300,
+        }
 
         await sb.close_tunnel(8080)
+
+        # Non-zero replica forwards `replica` on tunnel calls
+        sb_r2 = AsyncSandbox(client, {"id": "sandbox_b", "name": "sb", "status": "active"}, replica=2)
+        await sb_r2.expose_port(8080, protocol="h2")
+        assert [b for m, u, b in seen if m == "POST" and u.endswith("/tunnels")][-1] == {
+            "port": 8080,
+            "protocol": "h2",
+            "auth_mode": "none",
+            "replica": 2,
+        }
+        await sb_r2.tunnels()
+        assert any(m == "GET" and u.endswith("/tunnels?replica=2") for m, u, _ in seen)
+        await sb_r2.create_connect_token(8080, user_metadata="meta-str")
+        assert [b for m, u, b in seen if m == "POST" and u.endswith("/connect-token")][-1] == {
+            "port": 8080,
+            "user_metadata": "meta-str",
+            "replica": 2,
+        }
+        await sb_r2.close_tunnel(8080)
+        assert any(m == "DELETE" and u.endswith("/tunnels/8080?replica=2") for m, u, _ in seen)
 
         # Snapshots
         snap = await sb.snapshot_filesystem(exclude_paths=["/tmp"], poll_interval=0.01)
@@ -836,16 +869,18 @@ def test_sync_sandbox_stage_b_end_to_end(tmp_path: Path) -> None:
         if request.method == "PATCH" and path == "/v3/sandboxes/sandbox_sync_b/egress":
             return httpx.Response(200, json={"id": "sandbox_sync_b", "name": "sb", "status": "active"})
         if request.method == "POST" and path == "/v3/sandboxes/sandbox_sync_b/tunnels":
+            assert body["protocol"] == "encrypted"
             return httpx.Response(
                 201,
-                json={"id": "t1", "port": body["port"], "protocol": "http", "auth_mode": "none", "url": "https://t.run"},
+                json={"id": "t1", "port": body["port"], "protocol": body["protocol"], "auth_mode": "none", "url": "https://t.run"},
             )
         if request.method == "GET" and path == "/v3/sandboxes/sandbox_sync_b/tunnels":
             return httpx.Response(
                 200,
-                json={"data": [{"id": "t1", "port": 3000, "protocol": "http", "auth_mode": "none", "url": "https://t.run"}]},
+                json={"data": [{"id": "t1", "port": 3000, "protocol": "encrypted", "auth_mode": "none", "url": "https://t.run"}]},
             )
         if request.method == "POST" and path == "/v3/sandboxes/sandbox_sync_b/tunnels/connect-token":
+            assert body == {"port": 3000, "user_metadata": {"user": "alice"}, "ttl_seconds": 300}
             return httpx.Response(200, json={"url": "https://t.run", "token": "tok", "port": 3000})
         if request.method == "DELETE" and path == "/v3/sandboxes/sandbox_sync_b/tunnels/3000":
             return httpx.Response(204)
@@ -890,9 +925,10 @@ def test_sync_sandbox_stage_b_end_to_end(tmp_path: Path) -> None:
 
             # Sync tunnels, idle timeout, egress, snapshots
             t = sb.expose_port(3000)
+            assert t.protocol == "encrypted"
             assert t.url == "https://t.run"
             assert 3000 in sb.tunnels()
-            assert sb.create_connect_token(port=3000).token == "tok"
+            assert sb.create_connect_token(3000, user_metadata={"user": "alice"}, ttl_seconds=300).token == "tok"
             sb.close_tunnel(3000)
             sb.set_idle_timeout(600)
             sb.set_egress(block_network=True)
