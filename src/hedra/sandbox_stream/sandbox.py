@@ -325,6 +325,7 @@ class AsyncSandbox:
         cidr_allowlist: Sequence[str] | None = None,
         host_allowlist: Sequence[str] | None = None,
         spot: bool = False,
+        dind: bool = False,
         ports: Sequence[Mapping[str, Any]] | None = None,
         replicas: int = 1,
         replica: int = 0,
@@ -364,6 +365,7 @@ class AsyncSandbox:
                 cidr_allowlist=cidr_allowlist,
                 host_allowlist=host_allowlist,
                 spot=spot,
+                dind=dind,
                 ports=ports,
                 replicas=replicas,
                 replica=replica,
@@ -399,6 +401,7 @@ class AsyncSandbox:
         cidr_allowlist: Sequence[str] | None = None,
         host_allowlist: Sequence[str] | None = None,
         spot: bool = False,
+        dind: bool = False,
         ports: Sequence[Mapping[str, Any]] | None = None,
         replicas: int = 1,
         replica: int = 0,
@@ -409,6 +412,9 @@ class AsyncSandbox:
         force_build: bool = False,
         idempotency_key: str | None = None,
     ) -> AsyncSandbox:
+        if dind and gpu is not None:
+            raise ValueError("dind=True is only supported on CPU MicroVM sandboxes (omit gpu)")
+
         if isinstance(image, Image):
             image_ref = await image.build(client, force=force_build, poll_interval=poll_interval)
         elif isinstance(image, str) and image.strip():
@@ -473,6 +479,8 @@ class AsyncSandbox:
 
         if spot:
             payload["spot"] = {}
+        if dind:
+            payload["dind"] = True
         if ports is not None:
             payload["ports"] = [dict(p) for p in ports]
         if replicas != 1:

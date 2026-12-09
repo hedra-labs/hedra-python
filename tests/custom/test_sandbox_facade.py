@@ -1506,3 +1506,82 @@ async def test_sandbox_list_follows_next_cursor_pagination() -> None:
     cycled = await AsyncSandbox.list(client2)
     assert len(cycled) == 2
     assert cycle_calls == 2
+
+
+async def test_sandbox_create_dind_flag_and_gpu_validation() -> None:
+    captured_bodies: list[dict[str, Any]] = []
+
+    def http_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode()) if request.content else {}
+        captured_bodies.append(body)
+        return httpx.Response(
+            201,
+            json={
+                "id": f"sandbox_dind_{len(captured_bodies)}",
+                "name": f"sbx-{len(captured_bodies)}",
+                "status": "active",
+            },
+        )
+
+    client = AsyncHedra(
+        api_key="test-key",
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(http_handler)),
+    )
+
+    # Async: dind=True on CPU sends "dind": True; dind=False omits "dind"
+    await AsyncSandbox.create(client, image="docker:27-dind", cpu=4, memory_gb=8, dind=True, wait=False)
+    await client.create_sandbox(image="python:3.12-slim", cpu=2, wait=False)
+    assert captured_bodies[0]["dind"] is True
+    assert "gpu" not in captured_bodies[0]
+    assert "dind" not in captured_bodies[1]
+
+    # Async: dind=True with gpu raises ValueError before hitting the API
+    with pytest.raises(
+        ValueError, match="dind=True is only supported on CPU MicroVM sandboxes"
+    ):
+        await AsyncSandbox.create(client, image="docker:27-dind", gpu="H100", dind=True, wait=False)
+    with pytest.raises(
+        ValueError, match="dind=True is only supported on CPU MicroVM sandboxes"
+    ):
+        await client.create_sandbox(
+            image="docker:27-dind", gpu=["H100", "A100"], dind=True, wait=False
+        )
+    assert len(captured_bodies) == 2
+
+    # Sync: Hedra.create_sandbox and SyncSandbox.create
+    sync_bodies: list[dict[str, Any]] = []
+
+    def sync_http_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode()) if request.content else {}
+        sync_bodies.append(body)
+        return httpx.Response(
+            201,
+            json={"id": f"sync_dind_{len(sync_bodies)}", "name": "sbx", "status": "active"},
+        )
+
+    async_backend = AsyncHedra(
+        api_key="test-key",
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(sync_http_handler)),
+    )
+    sync_client = Hedra(api_key="test-key", sandbox_async_client=async_backend)
+    try:
+        sync_client.create_sandbox(image="docker:27-dind", cpu=4, dind=True, wait=False)
+        SyncSandbox.create(sync_client, image="python:3.12-slim", dind=False, wait=False)
+        assert sync_bodies[0]["dind"] is True
+        assert "dind" not in sync_bodies[1]
+
+        with pytest.raises(
+            ValueError, match="dind=True is only supported on CPU MicroVM sandboxes"
+        ):
+            sync_client.create_sandbox(
+                image="docker:27-dind", gpu="H100", dind=True, wait=False
+            )
+        with pytest.raises(
+            ValueError, match="dind=True is only supported on CPU MicroVM sandboxes"
+        ):
+            SyncSandbox.create(
+                sync_client, image="docker:27-dind", gpu="H100", dind=True, wait=False
+            )
+        assert len(sync_bodies) == 2
+    finally:
+        sync_client.close_sandbox_streams()
