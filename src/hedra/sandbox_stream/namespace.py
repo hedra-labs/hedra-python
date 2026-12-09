@@ -36,9 +36,7 @@ def _validate_env_var_name(name: str) -> str:
 
 def _validate_env_var_type(variable_type: str) -> str:
     if not isinstance(variable_type, str) or variable_type not in _VALID_ENV_VAR_TYPES:
-        raise ValueError(
-            f"variable_type must be one of {sorted(_VALID_ENV_VAR_TYPES)}, got {variable_type!r}"
-        )
+        raise ValueError(f"variable_type must be one of {sorted(_VALID_ENV_VAR_TYPES)}, got {variable_type!r}")
     return variable_type
 
 
@@ -72,9 +70,7 @@ class AsyncSandboxesClient:
             raise AttributeError(name)
         generated = self._generated
         if generated is None:
-            raise AttributeError(
-                f"'{type(self).__name__}' object has no attribute {name!r}"
-            )
+            raise AttributeError(f"'{type(self).__name__}' object has no attribute {name!r}")
         return getattr(generated, name)
 
     def create(
@@ -93,7 +89,8 @@ class AsyncSandboxesClient:
         secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = None,
         timeout: int | None = None,
-        idle_timeout: int | None = None,
+        idle_timeout: int | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
         egress: Mapping[str, Any] | None = None,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
@@ -132,6 +129,7 @@ class AsyncSandboxesClient:
             labels=labels,
             timeout=timeout,
             idle_timeout=idle_timeout,
+            stop_after_inactive_seconds=stop_after_inactive_seconds,
             egress=egress,
             block_network=block_network,
             cidr_allowlist=cidr_allowlist,
@@ -170,7 +168,8 @@ class AsyncSandboxesClient:
         secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = None,
         timeout: int | None = None,
-        idle_timeout: int | None = None,
+        idle_timeout: int | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
         egress: Mapping[str, Any] | None = None,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
@@ -209,6 +208,7 @@ class AsyncSandboxesClient:
             labels=labels,
             timeout=timeout,
             idle_timeout=idle_timeout,
+            stop_after_inactive_seconds=stop_after_inactive_seconds,
             egress=egress,
             block_network=block_network,
             cidr_allowlist=cidr_allowlist,
@@ -278,7 +278,8 @@ class AsyncSandboxesClient:
         secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = _UNSET,
         timeout: int | None = None,
-        idle_timeout: int | None = None,
+        idle_timeout: int | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
         egress: Mapping[str, Any] | None = _UNSET,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
@@ -316,6 +317,7 @@ class AsyncSandboxesClient:
             labels=labels,
             timeout=timeout,
             idle_timeout=idle_timeout,
+            stop_after_inactive_seconds=stop_after_inactive_seconds,
             egress=egress,
             block_network=block_network,
             cidr_allowlist=cidr_allowlist,
@@ -468,9 +470,7 @@ class AsyncSandboxesClient:
         if callable(fn):
             return _to_dict(await fn(clean_name))
         quoted = urllib.parse.quote(clean_name, safe="")
-        _, data = await _api_request(
-            self._client, "DELETE", f"sandboxes/environment-variables/{quoted}"
-        )
+        _, data = await _api_request(self._client, "DELETE", f"sandboxes/environment-variables/{quoted}")
         return _to_dict(data)
 
     async def rotate_signing_key(self) -> dict[str, Any]:
@@ -524,9 +524,7 @@ class SyncSandboxesClient:
             raise AttributeError(name)
         generated = self._generated
         if generated is None:
-            raise AttributeError(
-                f"'{type(self).__name__}' object has no attribute {name!r}"
-            )
+            raise AttributeError(f"'{type(self).__name__}' object has no attribute {name!r}")
         return getattr(generated, name)
 
     def create(
@@ -545,7 +543,8 @@ class SyncSandboxesClient:
         secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = None,
         timeout: int | None = None,
-        idle_timeout: int | None = None,
+        idle_timeout: int | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
         egress: Mapping[str, Any] | None = None,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
@@ -584,6 +583,7 @@ class SyncSandboxesClient:
             labels=labels,
             timeout=timeout,
             idle_timeout=idle_timeout,
+            stop_after_inactive_seconds=stop_after_inactive_seconds,
             egress=egress,
             block_network=block_network,
             cidr_allowlist=cidr_allowlist,
@@ -622,7 +622,8 @@ class SyncSandboxesClient:
         secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = None,
         timeout: int | None = None,
-        idle_timeout: int | None = None,
+        idle_timeout: int | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
         egress: Mapping[str, Any] | None = None,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
@@ -661,6 +662,7 @@ class SyncSandboxesClient:
             labels=labels,
             timeout=timeout,
             idle_timeout=idle_timeout,
+            stop_after_inactive_seconds=stop_after_inactive_seconds,
             egress=egress,
             block_network=block_network,
             cidr_allowlist=cidr_allowlist,
@@ -730,7 +732,8 @@ class SyncSandboxesClient:
         secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = _UNSET,
         timeout: int | None = None,
-        idle_timeout: int | None = None,
+        idle_timeout: int | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
         egress: Mapping[str, Any] | None = _UNSET,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
@@ -768,6 +771,7 @@ class SyncSandboxesClient:
             labels=labels,
             timeout=timeout,
             idle_timeout=idle_timeout,
+            stop_after_inactive_seconds=stop_after_inactive_seconds,
             egress=egress,
             block_network=block_network,
             cidr_allowlist=cidr_allowlist,
@@ -874,9 +878,7 @@ class SyncSandboxesClient:
         if fn is not None:
             return _to_dict(fn(name=clean_name, type=clean_type, value=value))
         runner, async_client = self._client._get_sandbox_sync_bridge()
-        return runner.run(
-            async_client.sandboxes.set_env_var(clean_name, value, variable_type=clean_type)
-        )
+        return runner.run(async_client.sandboxes.set_env_var(clean_name, value, variable_type=clean_type))
 
     def delete_env_var(self, name: str) -> dict[str, Any]:
         """Delete a workspace environment variable via ``DELETE /sandboxes/environment-variables/{name}``."""

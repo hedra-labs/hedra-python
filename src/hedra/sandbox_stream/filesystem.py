@@ -11,37 +11,38 @@ from datetime import datetime, timezone
 from types import TracebackType
 from typing import Any
 
-import grpc.aio  # type: ignore[import-untyped]
-from ._proto import session_pb2, session_pb2_grpc
+from ._grpc import require_grpc, require_proto
 from .errors import SandboxStreamError, _from_rpc
 from .session import AsyncSandboxSessionManager, _is_auth_error
 
 _FS_WRITE_CHUNK = 256 << 10
 _VALID_OPEN_MODES = frozenset({"r", "rb", "w", "wb", "a", "ab"})
 
+# Proto3 enum wire values matching hedra.sandbox.v1.FsFileType / FsWatchEventType
+# so importing this module never pulls in google.protobuf or grpc eagerly.
 _FILE_TYPE_TO_STR: dict[int, str] = {
-    session_pb2.FS_FILE_TYPE_UNSPECIFIED: "unspecified",
-    session_pb2.FS_FILE_TYPE_FILE: "file",
-    session_pb2.FS_FILE_TYPE_DIRECTORY: "directory",
-    session_pb2.FS_FILE_TYPE_SYMLINK: "symlink",
-    session_pb2.FS_FILE_TYPE_OTHER: "other",
+    0: "unspecified",
+    1: "file",
+    2: "directory",
+    3: "symlink",
+    4: "other",
 }
 
 _WATCH_EVENT_TO_STR: dict[int, str] = {
-    session_pb2.FS_WATCH_EVENT_TYPE_UNSPECIFIED: "unspecified",
-    session_pb2.FS_WATCH_EVENT_TYPE_CREATE: "create",
-    session_pb2.FS_WATCH_EVENT_TYPE_MODIFY: "modify",
-    session_pb2.FS_WATCH_EVENT_TYPE_DELETE: "delete",
-    session_pb2.FS_WATCH_EVENT_TYPE_RENAME: "rename",
-    session_pb2.FS_WATCH_EVENT_TYPE_OVERFLOW: "overflow",
+    0: "unspecified",
+    1: "create",
+    2: "modify",
+    3: "delete",
+    4: "rename",
+    5: "overflow",
 }
 
 _STR_TO_WATCH_EVENT: dict[str, int] = {
-    "create": session_pb2.FS_WATCH_EVENT_TYPE_CREATE,
-    "modify": session_pb2.FS_WATCH_EVENT_TYPE_MODIFY,
-    "delete": session_pb2.FS_WATCH_EVENT_TYPE_DELETE,
-    "rename": session_pb2.FS_WATCH_EVENT_TYPE_RENAME,
-    "overflow": session_pb2.FS_WATCH_EVENT_TYPE_OVERFLOW,
+    "create": 1,
+    "modify": 2,
+    "delete": 3,
+    "rename": 4,
+    "overflow": 5,
 }
 
 
@@ -135,9 +136,7 @@ class AsyncSandboxFile:
         create_parents: bool = True,
     ) -> None:
         if mode not in _VALID_OPEN_MODES:
-            raise ValueError(
-                f"unsupported file mode {mode!r}; expected one of {sorted(_VALID_OPEN_MODES)}"
-            )
+            raise ValueError(f"unsupported file mode {mode!r}; expected one of {sorted(_VALID_OPEN_MODES)}")
         self._fs = fs
         self._path = _check_abs_path(path)
         self._mode = mode
@@ -305,7 +304,8 @@ class AsyncSandboxFilesystem:
         *,
         force_refresh: bool = False,
         stale_token: str | None = None,
-    ) -> tuple[session_pb2_grpc.SessionServiceStub, tuple[tuple[str, str], ...], str]:
+    ) -> tuple[Any, tuple[tuple[str, str], ...], str]:
+        _, session_pb2_grpc = require_proto()
         channel, creds = await self._manager.get_session(
             self._sandbox,
             self._replica,
@@ -321,16 +321,16 @@ class AsyncSandboxFilesystem:
     async def stat(self, path: str) -> FileInfo:
         """Inspect ``path`` inside the sandbox (``lstat`` semantics)."""
         clean = _check_abs_path(path)
+        _, grpc_aio = require_grpc()
+        session_pb2, _ = require_proto()
         req = session_pb2.FsStatRequest(path=clean)
         stale_token: str | None = None
         for attempt in range(2):
-            stub, metadata, token = await self._get_stub(
-                force_refresh=(attempt > 0), stale_token=stale_token
-            )
+            stub, metadata, token = await self._get_stub(force_refresh=(attempt > 0), stale_token=stale_token)
             try:
                 resp = await stub.FsStat(req, metadata=metadata)
                 return _file_info_from_pb(resp.info)
-            except grpc.aio.AioRpcError as exc:
+            except grpc_aio.AioRpcError as exc:
                 if attempt == 0 and _is_auth_error(exc):
                     self._manager.invalidate(self._sandbox, self._replica, token=token)
                     stale_token = token
@@ -359,6 +359,8 @@ class AsyncSandboxFilesystem:
         clean = _check_abs_path(path)
         if max_entries < 0:
             raise ValueError("max_entries must be >= 0")
+        _, grpc_aio = require_grpc()
+        session_pb2, _ = require_proto()
         req = session_pb2.FsListRequest(
             path=clean,
             recursive=recursive,
@@ -366,22 +368,20 @@ class AsyncSandboxFilesystem:
         )
         stale_token: str | None = None
         for attempt in range(2):
-            stub, metadata, token = await self._get_stub(
-                force_refresh=(attempt > 0), stale_token=stale_token
-            )
+            stub, metadata, token = await self._get_stub(force_refresh=(attempt > 0), stale_token=stale_token)
             call = stub.FsList(req, metadata=metadata)
             entries: list[FileInfo] = []
             try:
                 while True:
                     chunk = await call.read()
-                    if chunk == grpc.aio.EOF:
+                    if chunk == grpc_aio.EOF:
                         return entries
                     for entry in chunk.entries:
                         entries.append(_file_info_from_pb(entry))
             except asyncio.CancelledError:
                 call.cancel()
                 raise
-            except grpc.aio.AioRpcError as exc:
+            except grpc_aio.AioRpcError as exc:
                 if attempt == 0 and not entries and _is_auth_error(exc):
                     self._manager.invalidate(self._sandbox, self._replica, token=token)
                     stale_token = token
@@ -400,25 +400,25 @@ class AsyncSandboxFilesystem:
         clean = _check_abs_path(path)
         if offset < 0 or length < 0:
             raise ValueError("offset and length must be >= 0")
+        _, grpc_aio = require_grpc()
+        session_pb2, _ = require_proto()
         req = session_pb2.FsReadRequest(path=clean, offset=offset, length=length)
         stale_token: str | None = None
         for attempt in range(2):
-            stub, metadata, token = await self._get_stub(
-                force_refresh=(attempt > 0), stale_token=stale_token
-            )
+            stub, metadata, token = await self._get_stub(force_refresh=(attempt > 0), stale_token=stale_token)
             call = stub.FsRead(req, metadata=metadata)
             buf = bytearray()
             try:
                 while True:
                     chunk = await call.read()
-                    if chunk == grpc.aio.EOF:
+                    if chunk == grpc_aio.EOF:
                         return bytes(buf)
                     if chunk.data:
                         buf.extend(chunk.data)
             except asyncio.CancelledError:
                 call.cancel()
                 raise
-            except grpc.aio.AioRpcError as exc:
+            except grpc_aio.AioRpcError as exc:
                 if attempt == 0 and not buf and _is_auth_error(exc):
                     self._manager.invalidate(self._sandbox, self._replica, token=token)
                     stale_token = token
@@ -444,6 +444,8 @@ class AsyncSandboxFilesystem:
         clean = _check_abs_path(path)
         if isinstance(data, str) or not isinstance(data, (bytes, bytearray, memoryview)):
             raise TypeError(f"data must be bytes-like, not {type(data).__name__}")
+        _, grpc_aio = require_grpc()
+        session_pb2, _ = require_proto()
         raw = bytes(data)
         header = session_pb2.FsWriteHeader(
             path=clean,
@@ -455,16 +457,12 @@ class AsyncSandboxFilesystem:
 
         stale_token: str | None = None
         for attempt in range(2):
-            stub, metadata, token = await self._get_stub(
-                force_refresh=(attempt > 0), stale_token=stale_token
-            )
+            stub, metadata, token = await self._get_stub(force_refresh=(attempt > 0), stale_token=stale_token)
             call = stub.FsWrite(metadata=metadata)
             try:
                 await call.write(session_pb2.FsWriteChunk(header=header))
                 for offset in range(0, len(raw), _FS_WRITE_CHUNK):
-                    await call.write(
-                        session_pb2.FsWriteChunk(data=raw[offset : offset + _FS_WRITE_CHUNK])
-                    )
+                    await call.write(session_pb2.FsWriteChunk(data=raw[offset : offset + _FS_WRITE_CHUNK]))
                 await call.done_writing()
                 resp = await call
                 if resp.HasField("info"):
@@ -480,7 +478,7 @@ class AsyncSandboxFilesystem:
             except asyncio.CancelledError:
                 call.cancel()
                 raise
-            except grpc.aio.AioRpcError as exc:
+            except grpc_aio.AioRpcError as exc:
                 if attempt == 0 and _is_auth_error(exc):
                     self._manager.invalidate(self._sandbox, self._replica, token=token)
                     stale_token = token
@@ -520,6 +518,8 @@ class AsyncSandboxFilesystem:
     ) -> FileInfo:
         """Create directory ``path`` inside the sandbox."""
         clean = _check_abs_path(path)
+        _, grpc_aio = require_grpc()
+        session_pb2, _ = require_proto()
         req = session_pb2.FsMkdirRequest(
             path=clean,
             create_parents=create_parents,
@@ -527,13 +527,11 @@ class AsyncSandboxFilesystem:
         )
         stale_token: str | None = None
         for attempt in range(2):
-            stub, metadata, token = await self._get_stub(
-                force_refresh=(attempt > 0), stale_token=stale_token
-            )
+            stub, metadata, token = await self._get_stub(force_refresh=(attempt > 0), stale_token=stale_token)
             try:
                 resp = await stub.FsMkdir(req, metadata=metadata)
                 return _file_info_from_pb(resp.info)
-            except grpc.aio.AioRpcError as exc:
+            except grpc_aio.AioRpcError as exc:
                 if attempt == 0 and _is_auth_error(exc):
                     self._manager.invalidate(self._sandbox, self._replica, token=token)
                     stale_token = token
@@ -544,16 +542,16 @@ class AsyncSandboxFilesystem:
     async def remove(self, path: str, *, recursive: bool = False) -> None:
         """Remove file, symlink, or directory ``path`` inside the sandbox."""
         clean = _check_abs_path(path)
+        _, grpc_aio = require_grpc()
+        session_pb2, _ = require_proto()
         req = session_pb2.FsRemoveRequest(path=clean, recursive=recursive)
         stale_token: str | None = None
         for attempt in range(2):
-            stub, metadata, token = await self._get_stub(
-                force_refresh=(attempt > 0), stale_token=stale_token
-            )
+            stub, metadata, token = await self._get_stub(force_refresh=(attempt > 0), stale_token=stale_token)
             try:
                 await stub.FsRemove(req, metadata=metadata)
                 return
-            except grpc.aio.AioRpcError as exc:
+            except grpc_aio.AioRpcError as exc:
                 if attempt == 0 and _is_auth_error(exc):
                     self._manager.invalidate(self._sandbox, self._replica, token=token)
                     stale_token = token
@@ -562,27 +560,32 @@ class AsyncSandboxFilesystem:
         raise SandboxStreamError("unauthenticated", "authentication failed after session refresh")
 
     async def rename(self, old_path: str, new_path: str) -> FileInfo | None:
-        """Rename/move ``old_path`` to ``new_path`` inside the sandbox via ``FsRename``."""
+        """Rename/move ``old_path`` to ``new_path`` inside the sandbox via ``Exec`` (``mv``) + ``FsStat``."""
         clean_old = _check_abs_path(old_path)
         clean_new = _check_abs_path(new_path)
-        req = session_pb2.FsRenameRequest(old_path=clean_old, new_path=clean_new)
-        stale_token: str | None = None
-        for attempt in range(2):
-            stub, metadata, token = await self._get_stub(
-                force_refresh=(attempt > 0), stale_token=stale_token
-            )
-            try:
-                resp = await stub.FsRename(req, metadata=metadata)
-                if resp.HasField("info"):
-                    return _file_info_from_pb(resp.info)
+        from .stream import AsyncSandboxStream
+
+        stream = AsyncSandboxStream(self._manager, self._sandbox, replica=self._replica)
+        res = await stream.exec(
+            [
+                "sh",
+                "-c",
+                'mkdir -p -- "$(dirname "$2")" && mv -f -- "$1" "$2"',
+                "hedra-rename",
+                clean_old,
+                clean_new,
+            ]
+        )
+        if res.exit_code != 0:
+            err_msg = res.stderr.decode("utf-8", errors="replace").strip() or f"mv exited with code {res.exit_code}"
+            code = "not_found" if "No such file" in err_msg else "internal"
+            raise SandboxStreamError(code, err_msg)
+        try:
+            return await self.stat(clean_new)
+        except SandboxStreamError as exc:
+            if exc.code == "unimplemented":
                 return None
-            except grpc.aio.AioRpcError as exc:
-                if attempt == 0 and _is_auth_error(exc):
-                    self._manager.invalidate(self._sandbox, self._replica, token=token)
-                    stale_token = token
-                    continue
-                raise _from_rpc(exc) from None
-        raise SandboxStreamError("unauthenticated", "authentication failed after session refresh")
+            raise
 
     async def watch(
         self,
@@ -612,11 +615,11 @@ class AsyncSandboxFilesystem:
             for item in filter:
                 key = item.strip().lower()
                 if key not in _STR_TO_WATCH_EVENT:
-                    raise ValueError(
-                        f"unknown watch filter {item!r}; expected one of {sorted(_STR_TO_WATCH_EVENT)}"
-                    )
+                    raise ValueError(f"unknown watch filter {item!r}; expected one of {sorted(_STR_TO_WATCH_EVENT)}")
                 enum_filter.append(_STR_TO_WATCH_EVENT[key])
 
+        _, grpc_aio = require_grpc()
+        session_pb2, _ = require_proto()
         req = session_pb2.FsWatchRequest(
             path=clean,
             recursive=recursive,
@@ -625,15 +628,13 @@ class AsyncSandboxFilesystem:
         )
         stale_token: str | None = None
         for attempt in range(2):
-            stub, metadata, token = await self._get_stub(
-                force_refresh=(attempt > 0), stale_token=stale_token
-            )
+            stub, metadata, token = await self._get_stub(force_refresh=(attempt > 0), stale_token=stale_token)
             call = stub.FsWatch(req, metadata=metadata)
             yielded_any = False
             try:
                 while True:
                     event_pb = await call.read()
-                    if event_pb == grpc.aio.EOF:
+                    if event_pb == grpc_aio.EOF:
                         return
                     yielded_any = True
                     yield _watch_event_from_pb(event_pb)
@@ -643,7 +644,7 @@ class AsyncSandboxFilesystem:
             except GeneratorExit:
                 call.cancel()
                 return
-            except grpc.aio.AioRpcError as exc:
+            except grpc_aio.AioRpcError as exc:
                 if attempt == 0 and not yielded_any and _is_auth_error(exc):
                     self._manager.invalidate(self._sandbox, self._replica, token=token)
                     stale_token = token
@@ -666,6 +667,7 @@ class AsyncSandboxFilesystem:
         Supports ``async with await sb.open(path, "r") as f:`` as well as
         ``async with sb.open(path, "r") as f:`` and ``f = await sb.open(path, "r")``.
         """
+
         async def _open() -> AsyncSandboxFile:
             return AsyncSandboxFile(
                 self,

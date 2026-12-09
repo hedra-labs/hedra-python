@@ -127,9 +127,7 @@ def _check_extra_options(extra_options: Any) -> tuple[str, ...]:
 def _check_platform(platform: str) -> str:
     cleaned = _check_stripped_text(platform, "platform")
     if cleaned not in _SUPPORTED_PLATFORMS:
-        raise ValueError(
-            f"platform {platform!r} is not supported; expected one of {sorted(_SUPPORTED_PLATFORMS)}"
-        )
+        raise ValueError(f"platform {platform!r} is not supported; expected one of {sorted(_SUPPORTED_PLATFORMS)}")
     return cleaned
 
 
@@ -195,9 +193,7 @@ def _parse_dockerignore(root: Path) -> list[tuple[bool, str]]:
     ignore_path = root / ".dockerignore"
     if not ignore_path.is_file():
         return []
-    return _parse_ignore_patterns(
-        ignore_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    )
+    return _parse_ignore_patterns(ignore_path.read_text(encoding="utf-8", errors="replace").splitlines())
 
 
 def _pattern_matches(rel_posix: str, pattern: str) -> bool:
@@ -316,9 +312,7 @@ def _pack_build_context(
             # Include synthetic staging directory entry so even empty directories COPY cleanly.
             entries.append((prefix_clean, None))
             dir_rules = [(False, ".git"), *_parse_ignore_patterns(ignore_patterns)]
-            entries.extend(
-                _walk_directory_entries(src, dir_rules, has_rules=True, arc_prefix=prefix_clean)
-            )
+            entries.extend(_walk_directory_entries(src, dir_rules, has_rules=True, arc_prefix=prefix_clean))
         else:  # pragma: no cover - defensive
             raise ValueError(f"unknown staged source kind {kind!r}")
 
@@ -526,9 +520,7 @@ class Image:
         """Set the image's working directory (``WORKDIR``)."""
         cleaned = _check_stripped_text(path, "workdir")
         if not _WORKDIR_RE.fullmatch(cleaned):
-            raise ValueError(
-                "workdir must be an absolute path without whitespace or special characters"
-            )
+            raise ValueError("workdir must be an absolute path without whitespace or special characters")
         return self._append("workdir", cleaned)
 
     def entrypoint(self, *args: str) -> Image:
@@ -574,9 +566,7 @@ class Image:
         local_str = _check_local_path(local_path, "local_path")
         remote_clean = _check_remote_path(remote_path)
         ignore_tuple = tuple(
-            _check_text(pat, "ignore pattern").strip()
-            for pat in (ignore or ())
-            if isinstance(pat, str) and pat.strip()
+            _check_text(pat, "ignore pattern").strip() for pat in (ignore or ()) if isinstance(pat, str) and pat.strip()
         )
         if ignore is not None:
             for pat in ignore:
@@ -607,9 +597,7 @@ class Image:
         if clean_remote.startswith("//"):
             clean_remote = "/" + clean_remote.lstrip("/")
         if not _WORKDIR_RE.fullmatch(clean_remote):
-            raise ValueError(
-                "remote_dir must be an absolute path without whitespace or special characters"
-            )
+            raise ValueError("remote_dir must be an absolute path without whitespace or special characters")
 
         extra_ignores: list[str] = []
         if ignore is not None:
@@ -641,30 +629,19 @@ class Image:
             if spec.submodule_search_locations is not None:
                 locations = list(spec.submodule_search_locations)
                 if not locations:
-                    raise ValueError(
-                        f"cannot add module {mod_name!r}: package has no filesystem locations"
-                    )
+                    raise ValueError(f"cannot add module {mod_name!r}: package has no filesystem locations")
                 pkg_dir = locations[0]
                 if not os.path.isdir(pkg_dir):
-                    raise ValueError(
-                        f"cannot add module {mod_name!r}: package location {pkg_dir!r} is not a directory"
-                    )
+                    raise ValueError(f"cannot add module {mod_name!r}: package location {pkg_dir!r} is not a directory")
                 target_dir = posixpath.join(clean_remote, *parts)
                 img = img.add_local_dir(pkg_dir, target_dir, ignore=merged_ignores)
             else:
-                if (
-                    origin in (None, "built-in", "frozen")
-                    or not isinstance(origin, str)
-                    or not origin.endswith(".py")
-                ):
+                if origin in (None, "built-in", "frozen") or not isinstance(origin, str) or not origin.endswith(".py"):
                     raise ValueError(
-                        f"cannot add module {mod_name!r}: built-in, frozen, or non-.py module "
-                        f"(origin={origin!r})"
+                        f"cannot add module {mod_name!r}: built-in, frozen, or non-.py module (origin={origin!r})"
                     )
                 if not os.path.isfile(origin):
-                    raise ValueError(
-                        f"cannot add module {mod_name!r}: source file {origin!r} does not exist"
-                    )
+                    raise ValueError(f"cannot add module {mod_name!r}: source file {origin!r} does not exist")
                 target_file = posixpath.join(clean_remote, *parts[:-1], f"{parts[-1]}.py")
                 img = img.add_local_file(origin, target_file)
 
@@ -738,7 +715,9 @@ class Image:
                 for command in payload:
                     lines.append(f"RUN {command}")
             elif kind == "env":
-                assignments = " ".join(f"{k}={json.dumps(v)}" for k, v in payload)
+                assignments = " ".join(
+                    k + "=" + json.dumps(v, ensure_ascii=False).replace("$", "\\$") for k, v in payload
+                )
                 lines.append(f"ENV {assignments}")
             elif kind == "workdir":
                 lines.append(f"WORKDIR {payload}")
@@ -788,9 +767,7 @@ class Image:
         context_uri: str | None = None
         staged_sources = self._collect_staged_sources()
         if self._context_dir is not None or staged_sources:
-            tar_bytes, sha256_hex = await asyncio.to_thread(
-                _pack_build_context, self._context_dir, staged_sources
-            )
+            tar_bytes, sha256_hex = await asyncio.to_thread(_pack_build_context, self._context_dir, staged_sources)
             ctx_data = await _create_build_context(client, sha256=sha256_hex, size_bytes=len(tar_bytes))
             context_uri = str(ctx_data["context_uri"])
             reused = bool(ctx_data.get("reused", False))
@@ -829,12 +806,9 @@ class Image:
                     failure = build_data.get("failure")
                     failure_dict = _to_dict(failure) if failure is not None else {}
                     err_code = str(
-                        failure_dict.get("code")
-                        or ("cancelled" if status == "cancelled" else "build_failed")
+                        failure_dict.get("code") or ("cancelled" if status == "cancelled" else "build_failed")
                     )
-                    err_message = str(
-                        failure_dict.get("message") or f"image build {build_id} {status}"
-                    )
+                    err_message = str(failure_dict.get("message") or f"image build {build_id} {status}")
                     log_tail_raw = failure_dict.get("log_tail")
                     log_tail = str(log_tail_raw) if log_tail_raw is not None else None
                     raise SandboxBuildError(

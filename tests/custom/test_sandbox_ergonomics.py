@@ -26,7 +26,6 @@ from hedra import (
     Hedra,
     LogChunk,
     Sandbox,
-    SandboxSnapshot,
     Secret,
     SyncSandbox,
     SyncSandboxesClient,
@@ -34,12 +33,12 @@ from hedra import (
     Volume,
     VolumeFileEntry,
 )
-from hedra.sandbox_stream import SandboxStreamError
+from hedra.sandbox_stream import SandboxSnapshot, SandboxStreamError
 from hedra.sandbox_stream._proto import session_pb2, session_pb2_grpc
 
 
 class _ErgonomicsServicer(session_pb2_grpc.SessionServiceServicer):
-    """In-process ``SessionService`` servicer for ``FsRename``, ``Logs``, ``Exec`` (with secrets/split UTF-8), and TTY."""
+    """In-process ``SessionService`` servicer for ``FsStat``, ``Logs``, ``Exec`` (with rename/secrets/split UTF-8), and TTY."""
 
     def __init__(self, root: Path) -> None:
         self.root = root
@@ -49,18 +48,15 @@ class _ErgonomicsServicer(session_pb2_grpc.SessionServiceServicer):
         self.reject_first_logs_auth = False
         self._logs_calls = 0
 
-    async def FsRename(self, request: Any, context: Any) -> Any:
-        old_p = self.root / request.old_path.lstrip("/")
-        new_p = self.root / request.new_path.lstrip("/")
-        if not old_p.exists():
-            await context.abort(grpc.StatusCode.NOT_FOUND, f"missing {request.old_path}")
-        new_p.parent.mkdir(parents=True, exist_ok=True)
-        os.rename(old_p, new_p)
-        st = os.lstat(new_p)
-        name = request.new_path.rstrip("/").rsplit("/", 1)[-1] or "/"
-        return session_pb2.FsRenameResponse(
+    async def FsStat(self, request: Any, context: Any) -> Any:
+        p = self.root / request.path.lstrip("/")
+        if not p.exists():
+            await context.abort(grpc.StatusCode.NOT_FOUND, f"missing {request.path}")
+        st = os.lstat(p)
+        name = request.path.rstrip("/").rsplit("/", 1)[-1] or "/"
+        return session_pb2.FsStatResponse(
             info=session_pb2.FsFileInfo(
-                path=request.new_path,
+                path=request.path,
                 name=name,
                 type=session_pb2.FS_FILE_TYPE_FILE,
                 size=st.st_size,
@@ -115,6 +111,23 @@ class _ErgonomicsServicer(session_pb2_grpc.SessionServiceServicer):
             yield session_pb2.ExecServerFrame(exit_code=0)
             return
 
+        if len(argv) == 6 and argv[0] == "sh" and argv[3] == "hedra-rename":
+            old_p = self.root / argv[4].lstrip("/")
+            new_p = self.root / argv[5].lstrip("/")
+            if not old_p.exists():
+                yield session_pb2.ExecServerFrame(
+                    data=session_pb2.ExecData(
+                        stream=session_pb2.STREAM_STDERR,
+                        chunk=f"mv: cannot stat '{argv[4]}': No such file or directory\n".encode(),
+                    )
+                )
+                yield session_pb2.ExecServerFrame(exit_code=1)
+                return
+            new_p.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(old_p, new_p)
+            yield session_pb2.ExecServerFrame(exit_code=0)
+            return
+
         if argv == ["split-utf8-lines"]:
             # Split multi-byte UTF-8 across chunks with CRLF, LF, and trailing partial line
             yield session_pb2.ExecServerFrame(
@@ -137,9 +150,7 @@ class _ErgonomicsServicer(session_pb2_grpc.SessionServiceServicer):
             },
             sort_keys=True,
         ).encode("utf-8")
-        yield session_pb2.ExecServerFrame(
-            data=session_pb2.ExecData(stream=session_pb2.STREAM_STDOUT, chunk=payload)
-        )
+        yield session_pb2.ExecServerFrame(data=session_pb2.ExecData(stream=session_pb2.STREAM_STDOUT, chunk=payload))
         yield session_pb2.ExecServerFrame(exit_code=0)
 
 
@@ -194,7 +205,7 @@ async def test_top_level_exports_and_sandboxes_namespace_no_recursion(
     ergonomics_broker: tuple[str, _ErgonomicsServicer, Path],
 ) -> None:
     broker_url, _, _ = ergonomics_broker
-    assert Sandbox is AsyncSandbox is hedra.Sandbox is hedra.client.Sandbox
+    assert Sandbox is SyncSandbox is hedra.Sandbox is hedra.client.Sandbox
     for sym in (
         "Sandbox",
         "Secret",
@@ -207,6 +218,8 @@ async def test_top_level_exports_and_sandboxes_namespace_no_recursion(
     ):
         assert sym in hedra.__all__
         assert sym in hedra.client.__all__
+    for colliding in ("SandboxEvent", "SandboxConnectToken", "SandboxSnapshot", "SandboxTunnel"):
+        assert colliding not in hedra.__all__
 
     seen_urls: list[str] = []
 
@@ -231,7 +244,17 @@ async def test_top_level_exports_and_sandboxes_namespace_no_recursion(
         if request.method == "GET" and path == "/v3/sandboxes":
             return httpx.Response(
                 200,
-                json={"data": [{"id": "sandbox_ns", "name": "ns-box", "status": "active"}], "next_cursor": None},
+                json={
+                    "data": [
+                        {
+                            "id": "sandbox_ns",
+                            "name": "ns-box",
+                            "status": "active",
+                            "labels": {"env": "dev"},
+                        }
+                    ],
+                    "next_cursor": None,
+                },
             )
         if request.method == "GET" and path == "/v3/sandboxes/snapshots":
             return httpx.Response(
@@ -258,9 +281,7 @@ async def test_top_level_exports_and_sandboxes_namespace_no_recursion(
         assert (await client.sandboxes.from_id("sandbox_ns")).id == "sandbox_ns"
         assert (await client.sandboxes.from_name("ns-box")).name == "ns-box"
 
-        listed = await client.sandboxes.list(
-            labels={"env": "dev"}, name="ns-box", all=True, members=True, replica=1
-        )
+        listed = await client.sandboxes.list(labels={"env": "dev"}, name="ns-box", all=True, members=True, replica=1)
         assert len(listed) == 1 and listed[0].replica == 1
         list_req = [u for u in seen_urls if u.startswith("GET ") and "/v3/sandboxes?" in u][-1]
         assert "label=env%3Ddev" in list_req
@@ -363,11 +384,8 @@ async def test_create_if_not_exists_pause_and_resume(
         if request.method == "POST" and path == "/v3/sandboxes":
             state["creates"].append(body)
             if state["race_409"]:
-                state["race_409"] = False
                 state["existing_status"] = "active"
-                return httpx.Response(
-                    409, json={"error": {"code": "ALREADY_EXISTS", "message": "concurrent create"}}
-                )
+                return httpx.Response(409, json={"error": {"code": "ALREADY_EXISTS", "message": "concurrent create"}})
             state["existing_status"] = "active"
             return httpx.Response(
                 201,
@@ -431,10 +449,11 @@ async def test_create_if_not_exists_pause_and_resume(
             assert len(state["creates"]) == 2
         assert len(state["stops"]) == 1
 
-        # 4. Concurrent 409 race -> re-fetches existing sandbox cleanly
+        # 4. Concurrent 409 race -> adopts existing sandbox via from_name() even after retries
         state["existing_status"] = None
         state["race_409"] = True
         sb_raced = await client.sandboxes.create_if_not_exists("my-sb", probe_exec=False)
+        state["race_409"] = False
         assert sb_raced.id == "sandbox_cur"
         assert sb_raced.status == "active"
 

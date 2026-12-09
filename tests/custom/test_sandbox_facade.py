@@ -102,9 +102,7 @@ class _LocalPutServer:
             self._server.close()
             await self._server.wait_closed()
 
-    async def _handle(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-    ) -> None:
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             header_blob = await reader.readuntil(b"\r\n\r\n")
             head_lines = header_blob.decode("latin1").split("\r\n")
@@ -187,11 +185,7 @@ class _FacadeSessionServicer(session_pb2_grpc.SessionServiceServicer):
                 chunk = await stream.read(16384)
                 if not chunk:
                     return
-                await out_q.put(
-                    session_pb2.ExecServerFrame(
-                        data=session_pb2.ExecData(stream=kind, chunk=chunk)
-                    )
-                )
+                await out_q.put(session_pb2.ExecServerFrame(data=session_pb2.ExecData(stream=kind, chunk=chunk)))
 
         stdin_task = asyncio.create_task(pump_stdin())
         assert proc.stdout is not None and proc.stderr is not None
@@ -250,15 +244,15 @@ async def grpc_broker() -> AsyncIterator[tuple[str, _FacadeSessionServicer]]:
 
 def test_public_exports_consistent() -> None:
     assert Image is ClientImage is StreamImage
-    assert AsyncSandbox is ClientAsyncSandbox is StreamAsyncSandbox is Sandbox
-    assert SyncSandbox is ClientSyncSandbox is StreamSyncSandbox
+    assert AsyncSandbox is ClientAsyncSandbox is StreamAsyncSandbox
+    assert SyncSandbox is ClientSyncSandbox is StreamSyncSandbox is Sandbox
     assert SyncPortForward is ClientSyncPortForward is StreamSyncPortForward
     assert SandboxBuildError is ClientSandboxBuildError is StreamSandboxBuildError
     assert issubclass(SandboxBuildError, SandboxStreamError)
-    # Top-level hedra and hedra.client export `Sandbox` (alias for `AsyncSandbox`).
+    # Top-level hedra and hedra.client export `Sandbox` (alias for `SyncSandbox`).
     assert "Sandbox" in hedra.__all__
     assert "Sandbox" in hedra.client.__all__
-    assert hedra.Sandbox is AsyncSandbox
+    assert hedra.Sandbox is SyncSandbox
 
 
 # ------------------------------------------------------------------ Image tests
@@ -604,6 +598,7 @@ async def test_sandbox_create_payload_options_and_validation() -> None:
         "gpu_fallbacks": ["a100:1", "l40s:1"],
         "command": ["python3", "serve.py"],
         "idle": False,
+        "stop_after_inactive_seconds": 3600,
         "egress": {
             "cidrs": ["203.0.113.0/24"],
             "hosts": ["api.github.com"],
@@ -614,21 +609,21 @@ async def test_sandbox_create_payload_options_and_validation() -> None:
 
     # 3. Invalid combinations raise ValueError
     with pytest.raises(ValueError, match="combine egress"):
-        await Sandbox.create(
+        await AsyncSandbox.create(
             client,
             image="python:3.12-slim",
             egress={"mode": "all"},
             block_network=True,
         )
     with pytest.raises(ValueError, match="block_network"):
-        await Sandbox.create(
+        await AsyncSandbox.create(
             client,
             image="python:3.12-slim",
             block_network=True,
             host_allowlist=["example.com"],
         )
     with pytest.raises(ValueError, match="command and idle=True"):
-        await Sandbox.create(
+        await AsyncSandbox.create(
             client,
             image="python:3.12-slim",
             command=["sleep", "10"],
@@ -692,9 +687,7 @@ async def test_sandbox_end_to_end_context_manager_exec_cp_port_forward_and_termi
             return httpx.Response(
                 200,
                 json={
-                    "data": [
-                        {"id": "sandbox_e2e", "name": "e2e-box", "status": "active", "gpu": "h100:1"}
-                    ],
+                    "data": [{"id": "sandbox_e2e", "name": "e2e-box", "status": "active", "gpu": "h100:1"}],
                     "next_cursor": None,
                 },
             )
@@ -871,7 +864,7 @@ async def test_sandbox_create_wait_cancellation_stops_sandbox_and_failure_raises
         httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(fail_handler)),
     )
     with pytest.raises(SandboxStreamError) as exc_info:
-        await Sandbox.create(client2, image="bad:image", poll_interval=0.01)
+        await AsyncSandbox.create(client2, image="bad:image", poll_interval=0.01)
     assert exc_info.value.code == "instance_failed"
     assert "image pull failed" in exc_info.value.message
     assert bad_stopped is True
@@ -910,7 +903,7 @@ async def test_generated_sandboxes_client_hooks_used_when_present() -> None:
     )
     client.sandboxes = SimpleNamespace(create_build=create_build, create=create, stop=stop)  # type: ignore[assignment]
 
-    async with Sandbox.create(
+    async with AsyncSandbox.create(
         client,
         image=Image.debian_slim().run_commands("echo ok"),
         gpu="h100:1",
@@ -1059,9 +1052,7 @@ async def test_image_add_local_errors_and_staging_collision(tmp_path: Path) -> N
     (ctx_dir / ".hedra_ctx" / "existing.txt").write_text("clash")
     extra = tmp_path / "extra.txt"
     extra.write_text("ok")
-    colliding = Image.from_dockerfile_text("FROM alpine\n", context_dir=ctx_dir).add_local_file(
-        extra, "/extra.txt"
-    )
+    colliding = Image.from_dockerfile_text("FROM alpine\n", context_dir=ctx_dir).add_local_file(extra, "/extra.txt")
     with pytest.raises(ValueError, match=r"\.hedra_ctx"):
         await colliding.build(client)
 
@@ -1454,9 +1445,7 @@ async def test_gpu_shape_normalization() -> None:
 
     await AsyncSandbox.create(client, image="python:3.12-slim", gpu="H100", wait=False)
     await AsyncSandbox.create(client, image="python:3.12-slim", gpu="  H100:2 ", wait=False)
-    await AsyncSandbox.create(
-        client, image="python:3.12-slim", gpu=["H100", "A100:2", " L40S "], wait=False
-    )
+    await AsyncSandbox.create(client, image="python:3.12-slim", gpu=["H100", "A100:2", " L40S "], wait=False)
 
     assert payloads[0]["gpu"] == "h100:1"
     assert "gpu_fallbacks" not in payloads[0]
@@ -1557,16 +1546,10 @@ async def test_sandbox_create_dind_flag_and_gpu_validation() -> None:
     assert "dind" not in captured_bodies[1]
 
     # Async: dind=True with gpu raises ValueError before hitting the API
-    with pytest.raises(
-        ValueError, match="dind=True is only supported on CPU MicroVM sandboxes"
-    ):
+    with pytest.raises(ValueError, match="dind=True is only supported on CPU MicroVM sandboxes"):
         await AsyncSandbox.create(client, image="docker:27-dind", gpu="H100", dind=True, wait=False)
-    with pytest.raises(
-        ValueError, match="dind=True is only supported on CPU MicroVM sandboxes"
-    ):
-        await client.create_sandbox(
-            image="docker:27-dind", gpu=["H100", "A100"], dind=True, wait=False
-        )
+    with pytest.raises(ValueError, match="dind=True is only supported on CPU MicroVM sandboxes"):
+        await client.create_sandbox(image="docker:27-dind", gpu=["H100", "A100"], dind=True, wait=False)
     assert len(captured_bodies) == 2
 
     # Sync: Hedra.create_sandbox and SyncSandbox.create
@@ -1591,18 +1574,10 @@ async def test_sandbox_create_dind_flag_and_gpu_validation() -> None:
         assert sync_bodies[0]["dind"] is True
         assert "dind" not in sync_bodies[1]
 
-        with pytest.raises(
-            ValueError, match="dind=True is only supported on CPU MicroVM sandboxes"
-        ):
-            sync_client.create_sandbox(
-                image="docker:27-dind", gpu="H100", dind=True, wait=False
-            )
-        with pytest.raises(
-            ValueError, match="dind=True is only supported on CPU MicroVM sandboxes"
-        ):
-            SyncSandbox.create(
-                sync_client, image="docker:27-dind", gpu="H100", dind=True, wait=False
-            )
+        with pytest.raises(ValueError, match="dind=True is only supported on CPU MicroVM sandboxes"):
+            sync_client.create_sandbox(image="docker:27-dind", gpu="H100", dind=True, wait=False)
+        with pytest.raises(ValueError, match="dind=True is only supported on CPU MicroVM sandboxes"):
+            SyncSandbox.create(sync_client, image="docker:27-dind", gpu="H100", dind=True, wait=False)
         assert len(sync_bodies) == 2
     finally:
         sync_client.close_sandbox_streams()
@@ -1642,9 +1617,7 @@ async def test_sandbox_create_modal_tunnel_port_kwargs_and_validation() -> None:
                 },
             )
         if request.method == "POST" and request.url.path == "/v3/sandboxes/sandbox_ports/stop":
-            return httpx.Response(
-                200, json={"id": "sandbox_ports", "name": "sbx-ports", "status": "ended"}
-            )
+            return httpx.Response(200, json={"id": "sandbox_ports", "name": "sbx-ports", "status": "ended"})
         raise AssertionError(f"Unexpected request: {request.method} {request.url}")
 
     client = AsyncHedra(
@@ -1741,9 +1714,7 @@ async def test_sandbox_create_modal_tunnel_port_kwargs_and_validation() -> None:
             inbound_cidr_allowlist=["198.51.100.0/24"],
             probe_exec=False,
         )
-        sync_tuns = [
-            b for m, p, b in seen if m == "POST" and p == "/v3/sandboxes/sandbox_ports/tunnels"
-        ]
+        sync_tuns = [b for m, p, b in seen if m == "POST" and p == "/v3/sandboxes/sandbox_ports/tunnels"]
         assert sync_tuns == [
             {
                 "port": 8000,
@@ -2153,9 +2124,7 @@ async def test_exec_result_command_result_and_cwd_timeout_aliases(
             )
         if request.method == "PATCH" and path == "/v3/sandboxes/sandbox_polish":
             patch_bodies.append(body)
-            return httpx.Response(
-                200, json={"id": "sandbox_polish", "name": "polish", "status": "active"}
-            )
+            return httpx.Response(200, json={"id": "sandbox_polish", "name": "polish", "status": "active"})
         raise AssertionError(f"Unexpected request: {request.method} {request.url}")
 
     client = AsyncHedra(
@@ -2284,11 +2253,19 @@ async def test_zero_boilerplate_default_image_and_optional_client(
 
     monkeypatch.setattr(hedra.client, "AsyncHedra", make_mock_async_hedra)
     monkeypatch.setattr(hedra.client, "Hedra", make_mock_hedra)
+    import hedra.sandbox_stream.sync as _sync_mod
 
-    # Async: zero-argument create uses default image "python:3.12-slim" and lazy AsyncHedra()
+    monkeypatch.setattr(_sync_mod, "_default_sync_client", None)
+    monkeypatch.setattr(_sync_mod, "_default_sync_client_pid", None)
+
+    # Async: zero-argument create uses default image "python:3.12-slim", default 3600s idle timeout, and lazy AsyncHedra()
     sb = await AsyncSandbox.create(wait=False)
     assert sb.id == "sandbox_zb"
-    assert seen[0] == ("POST", "/v3/sandboxes", {"image": "python:3.12-slim", "idle": True})
+    assert seen[0] == (
+        "POST",
+        "/v3/sandboxes",
+        {"image": "python:3.12-slim", "idle": True, "stop_after_inactive_seconds": 3600},
+    )
 
     # Async: optional client on from_id, from_name, list, list_snapshots, delete_snapshot, Image.build
     assert (await AsyncSandbox.from_id("sandbox_zb")).id == "sandbox_zb"

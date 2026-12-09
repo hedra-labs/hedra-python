@@ -28,9 +28,9 @@ def _resolve_async_client(client: AsyncHedra | None) -> AsyncHedra:
 def _resolve_sync_client(client: Hedra | None) -> Hedra:
     if client is not None:
         return client
-    from ..client import Hedra
+    from .sync import _resolve_sync_client as _shared_resolve_sync_client
 
-    return Hedra()
+    return _shared_resolve_sync_client(None)
 
 
 def _parse_dotenv_line(line: str) -> tuple[str, str] | None:
@@ -40,11 +40,11 @@ def _parse_dotenv_line(line: str) -> tuple[str, str] | None:
     if stripped.startswith("export ") or stripped.startswith("export\t"):
         stripped = stripped[6:].lstrip()
     if "=" not in stripped:
-        raise ValueError(f"invalid .env line (missing '='): {line!r}")
+        raise ValueError("invalid .env line (missing '='); multi-line values are not supported")
     raw_key, raw_val = stripped.split("=", 1)
     key = raw_key.strip()
     if not key:
-        raise ValueError(f"invalid .env line (empty key): {line!r}")
+        raise ValueError("invalid .env line (empty key)")
     val = raw_val.strip()
     if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
         quote = val[0]
@@ -85,9 +85,7 @@ class Secret:
         if (name is None) == (values is None):
             raise ValueError("Secret requires either a workspace name or inline values")
         if name is not None:
-            resolved_kind: Literal["secret", "config", "inline"] = (
-                "secret" if kind is None else kind
-            )
+            resolved_kind: Literal["secret", "config", "inline"] = "secret" if kind is None else kind
             if resolved_kind not in ("secret", "config"):
                 raise ValueError(f"named Secret kind must be 'secret' or 'config', got {kind!r}")
         else:
@@ -460,6 +458,11 @@ def _merge_exec_env_and_secrets(
             if not isinstance(sec, Secret):
                 raise TypeError(f"secrets entries must be Secret or str, got {type(item).__name__}")
             if sec.is_named and sec.name is not None:
+                if sec.env_var is not None and sec.env_var != sec.name:
+                    raise ValueError(
+                        f"Secret {sec.name!r} with env_var={sec.env_var!r} is only supported at "
+                        "sandbox create; exec/spawn secrets are exposed under their own name"
+                    )
                 if sec.name not in seen:
                     seen.add(sec.name)
                     names.append(sec.name)

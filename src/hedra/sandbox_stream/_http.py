@@ -61,6 +61,7 @@ async def _api_request(
     params: Mapping[str, Any] | None = None,
     headers: Mapping[str, str] | None = None,
     max_retries: int | None = None,
+    timeout: float | None = None,
 ) -> tuple[int, Any]:
     """Issue a REST call through ``client._client_wrapper.httpx_client``."""
     req_kwargs: dict[str, Any] = {
@@ -69,8 +70,13 @@ async def _api_request(
         "params": dict(params) if params is not None else None,
         "headers": dict(headers) if headers is not None else None,
     }
+    request_options: dict[str, Any] = {}
     if max_retries is not None:
-        req_kwargs["request_options"] = {"max_retries": max_retries}
+        request_options["max_retries"] = max_retries
+    if timeout is not None:
+        request_options["timeout"] = timeout
+    if request_options:
+        req_kwargs["request_options"] = request_options
     try:
         response = await client._client_wrapper.httpx_client.request(path, **req_kwargs)
     except httpx.HTTPError as exc:
@@ -88,20 +94,13 @@ async def _api_request(
 
 
 def _generated_sandboxes_client(client: Any) -> Any:
-    """Return the private underlying generated sandboxes client, never the handle facade.
+    """Return a sandboxes client injected via ``client.sandboxes = ...``, never the Fern-generated one.
 
-    Guards against infinite recursion when ``client.sandboxes`` is an
-    ``AsyncSandboxesClient`` / ``SyncSandboxesClient`` handle namespace.
+    The Fern-generated ``sandboxes`` client (fern-config#143) takes different
+    arguments and raises ``hedra.errors.ApiError`` subclasses, so the internal
+    helpers always go through ``_api_request`` unless a client was injected.
     """
-    getter = getattr(client, "_get_generated_sandboxes_client", None)
-    if callable(getter):
-        return getter()
-    candidate = getattr(client, "sandboxes", None)
-    if candidate is None:
-        return None
-    if getattr(candidate, "_is_sandbox_handle_namespace", False):
-        return getattr(candidate, "_generated", None)
-    return candidate
+    return getattr(client, "_sandboxes_generated_override", None)
 
 
 __all__ = ["_api_request", "_generated_sandboxes_client", "_raise_for_http_error", "_to_dict"]

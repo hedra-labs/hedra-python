@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import grpc  # type: ignore[import-untyped]
-import grpc.aio  # type: ignore[import-untyped]
-from ._proto import status_pb2
-from google.protobuf.message import DecodeError  # type: ignore[import-untyped]
+from ._grpc import require_grpc, require_status_pb2
+
+if TYPE_CHECKING:
+    import grpc.aio  # type: ignore[import-untyped]
 
 _ERROR_DOMAIN = "sandbox.hedra.dev"
 _ERROR_INFO_TYPE_NAME = "google.rpc.ErrorInfo"
@@ -92,6 +92,8 @@ def _from_rpc(exc: grpc.aio.AioRpcError) -> SandboxStreamError:
     Extracts ``google.rpc.ErrorInfo`` with ``domain == "sandbox.hedra.dev"``
     from the ``grpc-status-details-bin`` trailing metadata when present.
     """
+    grpc, _ = require_grpc()
+    status_pb2, DecodeError = require_status_pb2()
     reason = ""
     metadata: dict[str, Any] | None = None
     message = exc.details() or ""

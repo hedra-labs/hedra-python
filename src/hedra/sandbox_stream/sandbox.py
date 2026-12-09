@@ -18,6 +18,7 @@ import tarfile
 import threading
 import time
 import urllib.parse
+import uuid
 import zlib
 from collections.abc import AsyncIterable, AsyncIterator, Coroutine, Generator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
@@ -60,6 +61,9 @@ if TYPE_CHECKING:
 _List = list
 
 _DEFAULT_SANDBOX_IMAGE = "python:3.12-slim"
+_DEFAULT_IDLE_TIMEOUT_SECONDS = 3600
+_IN_PROGRESS_RETRY_WINDOW_SECONDS = 35.0
+_POST_RECOVERY_MAX_ATTEMPTS = 5
 _CPU_SECRET_HINT = (
     "Hint: CPU MicroVM sandboxes do not support workspace Secret refs at create time; "
     "use Secret.from_config(...) for non-sensitive configs, or pass "
@@ -91,9 +95,7 @@ def _resolve_timeout_ends_at(
         if not math.isfinite(value) or value <= 0:
             raise ValueError(f"timeout must be a finite number > 0, got {value!r}")
         return datetime.now(timezone.utc) + timedelta(seconds=float(value))
-    raise TypeError(
-        f"timeout must be int, float, timedelta, datetime, or None, got {type(value).__name__}"
-    )
+    raise TypeError(f"timeout must be int, float, timedelta, datetime, or None, got {type(value).__name__}")
 
 
 def _resolve_client_and_id(
@@ -112,12 +114,8 @@ def _resolve_client_and_id(
     return _resolve_async_client(client_or_id), resource_id
 
 
-_TERMINAL_SANDBOX_STATUSES = frozenset(
-    {"ended", "failed", "stopping", "stopped", "terminated", "error", "deleted"}
-)
-_FINAL_SANDBOX_STATUSES = frozenset(
-    {"ended", "failed", "stopped", "terminated", "error", "deleted"}
-)
+_TERMINAL_SANDBOX_STATUSES = frozenset({"ended", "failed", "stopping", "stopped", "terminated", "error", "deleted"})
+_FINAL_SANDBOX_STATUSES = frozenset({"ended", "failed", "stopped", "terminated", "error", "deleted"})
 _LONG_POLL_MAX_SECONDS = 15.0
 _TRANSIENT_PROBE_ERROR_CODES = frozenset(
     {
@@ -183,9 +181,7 @@ def _build_egress_payload(
 ) -> dict[str, Any] | None:
     has_shorthand = block_network or cidr_allowlist is not None or host_allowlist is not None
     if egress is not None and has_shorthand:
-        raise ValueError(
-            "cannot combine egress with block_network, cidr_allowlist, or host_allowlist"
-        )
+        raise ValueError("cannot combine egress with block_network, cidr_allowlist, or host_allowlist")
     if block_network and (cidr_allowlist is not None or host_allowlist is not None):
         raise ValueError("cannot combine block_network=True with cidr_allowlist or host_allowlist")
     if egress is not None:
@@ -278,9 +274,7 @@ class SandboxSnapshot:
         return Image.from_registry(self.image)
 
 
-def _event_from_dict(
-    raw: Mapping[str, Any], *, default_replica: int | None = None
-) -> SandboxEvent:
+def _event_from_dict(raw: Mapping[str, Any], *, default_replica: int | None = None) -> SandboxEvent:
     msg_raw = raw.get("message")
     rep_raw = raw.get("replica")
     replica_val: int | None = default_replica
@@ -312,15 +306,11 @@ def _tunnel_from_dict(raw: Mapping[str, Any], *, default_port: int | None = None
         url=str(raw["url"]) if raw.get("url") is not None else None,
         tls_socket=str(raw["tls_socket"]) if raw.get("tls_socket") is not None else None,
         tcp_socket=str(raw["tcp_socket"]) if raw.get("tcp_socket") is not None else None,
-        unencrypted_host=(
-            str(raw["unencrypted_host"]) if raw.get("unencrypted_host") is not None else None
-        ),
+        unencrypted_host=(str(raw["unencrypted_host"]) if raw.get("unencrypted_host") is not None else None),
         unencrypted_port=int(unenc_port) if unenc_port is not None else None,
         inbound_cidr_allowlist=tuple(str(c) for c in cidrs_raw),
         created_at=_parse_optional_dt(raw.get("created_at")),
-        custom_domain=(
-            str(raw["custom_domain"]) if raw.get("custom_domain") is not None else None
-        ),
+        custom_domain=(str(raw["custom_domain"]) if raw.get("custom_domain") is not None else None),
     )
 
 
@@ -337,7 +327,12 @@ def _connect_token_from_dict(raw: Mapping[str, Any]) -> SandboxConnectToken:
 def _snapshot_from_dict(raw: Mapping[str, Any]) -> SandboxSnapshot:
     size_val = raw.get("size_bytes")
     failure_raw = raw.get("failure")
-    failure = _to_dict(failure_raw) if failure_raw is not None else None
+    if failure_raw is None:
+        failure: dict[str, Any] | None = None
+    elif isinstance(failure_raw, str):
+        failure = {"message": failure_raw}
+    else:
+        failure = _to_dict(failure_raw)
     image_raw = raw.get("image") or raw.get("image_ref")
     return SandboxSnapshot(
         id=str(raw["id"]),
@@ -421,7 +416,8 @@ class AsyncSandbox:
         secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = None,
         timeout: int | None = None,
-        idle_timeout: int | None = None,
+        idle_timeout: int | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
         egress: Mapping[str, Any] | None = None,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
@@ -448,6 +444,11 @@ class AsyncSandbox:
         Supports both ``await AsyncSandbox.create(client, ...)`` and
         ``async with AsyncSandbox.create(client, ...) as sb:``.
         When ``name`` is omitted, ``POST /sandboxes`` auto-generates a name.
+        Defaults ``stop_after_inactive_seconds`` to ``3600`` (1 hour) so
+        abandoned sandboxes auto-stop; pass ``stop_after_inactive_seconds=None``
+        (or ``idle_timeout=None``) to explicitly opt out.
+        Automatically generates a UUID ``Idempotency-Key`` when omitted and
+        reuses it across retries and cancel/timeout recovery.
         ``gpu`` may be a single shape (``"H100"`` / ``"h100:1"``) or an ordered
         fallback list (``["H100", "A100:2"]``, mapped to ``gpu`` + ``gpu_fallbacks``).
         ``ports`` configures the routed HTTP endpoint in ``POST /sandboxes``;
@@ -472,6 +473,7 @@ class AsyncSandbox:
                 labels=labels,
                 timeout=timeout,
                 idle_timeout=idle_timeout,
+                stop_after_inactive_seconds=stop_after_inactive_seconds,
                 egress=egress,
                 block_network=block_network,
                 cidr_allowlist=cidr_allowlist,
@@ -513,7 +515,8 @@ class AsyncSandbox:
         secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = None,
         timeout: int | None = None,
-        idle_timeout: int | None = None,
+        idle_timeout: int | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
         egress: Mapping[str, Any] | None = None,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
@@ -548,9 +551,7 @@ class AsyncSandbox:
         resolved_client = _resolve_async_client(client)
 
         if isinstance(image, Image):
-            image_ref = await image.build(
-                resolved_client, force=force_build, poll_interval=poll_interval
-            )
+            image_ref = await image.build(resolved_client, force=force_build, poll_interval=poll_interval)
         elif isinstance(image, str) and image.strip():
             image_ref = image
         else:
@@ -598,8 +599,16 @@ class AsyncSandbox:
 
         if timeout is not None:
             payload["ttl_seconds"] = timeout
-        if idle_timeout is not None:
-            payload["stop_after_inactive_seconds"] = idle_timeout
+        if idle_timeout is not _UNSET and stop_after_inactive_seconds is not _UNSET:
+            raise ValueError("specify either 'stop_after_inactive_seconds' or 'idle_timeout', not both")
+        if stop_after_inactive_seconds is not _UNSET:
+            effective_idle_timeout: int | None = stop_after_inactive_seconds
+        elif idle_timeout is not _UNSET:
+            effective_idle_timeout = idle_timeout
+        else:
+            effective_idle_timeout = _DEFAULT_IDLE_TIMEOUT_SECONDS
+        if effective_idle_timeout is not None:
+            payload["stop_after_inactive_seconds"] = effective_idle_timeout
 
         egress_payload = _build_egress_payload(
             egress=egress,
@@ -622,23 +631,72 @@ class AsyncSandbox:
             payload["replicas"] = replicas
 
         has_workspace_secret_ref = _has_named_workspace_secret_ref(env, secrets)
+        effective_idempotency_key = idempotency_key if idempotency_key is not None else str(uuid.uuid4())
         try:
             created_data = await _create_sandbox_request(
-                resolved_client, payload, idempotency_key=idempotency_key
+                resolved_client,
+                payload,
+                idempotency_key=effective_idempotency_key,
             )
-        except SandboxStreamError as exc:
-            http_status = exc.details.get("http_status")
-            is_client_error = http_status in (400, 422) or (
-                http_status is None
-                and exc.code
-                in ("invalid_argument", "failed_precondition", "bad_request", "unprocessable_entity")
+        except BaseException as exc:
+            if isinstance(exc, SandboxStreamError):
+                http_status = exc.details.get("http_status")
+                is_client_error = http_status in (400, 422) or (
+                    http_status is None
+                    and exc.code in ("invalid_argument", "failed_precondition", "bad_request", "unprocessable_entity")
+                )
+                if gpu is None and has_workspace_secret_ref and is_client_error:
+                    raise SandboxStreamError(
+                        exc.code,
+                        f"{exc.message} {_CPU_SECRET_HINT}",
+                        exc.details,
+                    ) from exc
+
+            is_uncertain_post = (
+                isinstance(exc, (asyncio.CancelledError, TimeoutError, KeyboardInterrupt))
+                or (isinstance(exc, SandboxUnreachableError) and not isinstance(exc.__cause__, httpx.ConnectError))
+                or (
+                    isinstance(exc, SandboxStreamError)
+                    and (_is_in_progress_conflict(exc) or exc.details.get("http_status") in (408, 502, 503, 504))
+                )
             )
-            if gpu is None and has_workspace_secret_ref and is_client_error:
-                raise SandboxStreamError(
-                    exc.code,
-                    f"{exc.message} {_CPU_SECRET_HINT}",
-                    exc.details,
-                ) from exc
+            if is_uncertain_post:
+                leaked_id: str | None = None
+                cleanup_err: BaseException | None = None
+                try:
+                    leaked_id, cleanup_err = await asyncio.shield(
+                        _recover_and_stop_post_leak(
+                            resolved_client,
+                            payload,
+                            effective_idempotency_key,
+                        )
+                    )
+                except BaseException as rec_exc:
+                    cleanup_err = rec_exc
+                if isinstance(exc, SandboxStreamError):
+                    exc.details["idempotency_key"] = effective_idempotency_key
+                    if name is not None:
+                        exc.details.setdefault("sandbox_name", name)
+                    if leaked_id is not None:
+                        exc.details["sandbox_id"] = leaked_id
+                    if cleanup_err is not None:
+                        exc.details["cleanup_error"] = str(cleanup_err)
+                else:
+                    with contextlib.suppress(Exception):
+                        setattr(exc, "idempotency_key", effective_idempotency_key)
+                        if leaked_id is not None:
+                            setattr(exc, "sandbox_id", leaked_id)
+                        if cleanup_err is not None:
+                            setattr(exc, "cleanup_error", cleanup_err)
+                    if hasattr(exc, "add_note"):
+                        note_parts = [f"idempotency_key={effective_idempotency_key}"]
+                        if name is not None:
+                            note_parts.append(f"sandbox_name={name}")
+                        if leaked_id is not None:
+                            note_parts.append(f"sandbox_id={leaked_id}")
+                        if cleanup_err is not None:
+                            note_parts.append(f"cleanup_error={cleanup_err}")
+                        exc.add_note(" ".join(note_parts))
             raise
 
         create_config: dict[str, Any] = {}
@@ -687,9 +745,22 @@ class AsyncSandbox:
                         protocol=tunnel_protocol,
                         inbound_cidr_allowlist=inbound_cidr_allowlist,
                     )
-            except BaseException:
-                with contextlib.suppress(BaseException):
+            except BaseException as exc:
+                wait_cleanup_err: BaseException | None = None
+                try:
                     await asyncio.shield(sandbox.terminate())
+                except BaseException as term_exc:
+                    wait_cleanup_err = term_exc
+                if wait_cleanup_err is not None:
+                    if isinstance(exc, SandboxStreamError):
+                        exc.details["sandbox_id"] = sandbox.id
+                        exc.details["cleanup_error"] = str(wait_cleanup_err)
+                    else:
+                        with contextlib.suppress(Exception):
+                            setattr(exc, "sandbox_id", sandbox.id)
+                            setattr(exc, "cleanup_error", wait_cleanup_err)
+                        if hasattr(exc, "add_note"):
+                            exc.add_note(f"sandbox_id={sandbox.id} cleanup_error={wait_cleanup_err}")
                 raise
 
         return sandbox
@@ -713,7 +784,8 @@ class AsyncSandbox:
         secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = None,
         timeout: int | None = None,
-        idle_timeout: int | None = None,
+        idle_timeout: int | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
         egress: Mapping[str, Any] | None = None,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
@@ -755,7 +827,8 @@ class AsyncSandbox:
         secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = None,
         timeout: int | None = None,
-        idle_timeout: int | None = None,
+        idle_timeout: int | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
         egress: Mapping[str, Any] | None = None,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
@@ -797,7 +870,8 @@ class AsyncSandbox:
         secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = None,
         timeout: int | None = None,
-        idle_timeout: int | None = None,
+        idle_timeout: int | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
         egress: Mapping[str, Any] | None = None,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
@@ -838,7 +912,8 @@ class AsyncSandbox:
         secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = None,
         timeout: int | None = None,
-        idle_timeout: int | None = None,
+        idle_timeout: int | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
         egress: Mapping[str, Any] | None = None,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
@@ -885,6 +960,7 @@ class AsyncSandbox:
                 labels=labels,
                 timeout=timeout,
                 idle_timeout=idle_timeout,
+                stop_after_inactive_seconds=stop_after_inactive_seconds,
                 egress=egress,
                 block_network=block_network,
                 cidr_allowlist=cidr_allowlist,
@@ -926,7 +1002,8 @@ class AsyncSandbox:
         secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = None,
         timeout: int | None = None,
-        idle_timeout: int | None = None,
+        idle_timeout: int | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
         egress: Mapping[str, Any] | None = None,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
@@ -980,6 +1057,7 @@ class AsyncSandbox:
                 labels=labels,
                 timeout=timeout,
                 idle_timeout=idle_timeout,
+                stop_after_inactive_seconds=stop_after_inactive_seconds,
                 egress=egress,
                 block_network=block_network,
                 cidr_allowlist=cidr_allowlist,
@@ -1002,10 +1080,7 @@ class AsyncSandbox:
                 idempotency_key=idempotency_key,
             )
         except SandboxStreamError as exc:
-            is_conflict = (
-                exc.code in ("conflict", "already_exists")
-                or exc.details.get("http_status") == 409
-            )
+            is_conflict = exc.code in ("conflict", "already_exists") or exc.details.get("http_status") == 409
             if not is_conflict:
                 raise
             raced = await cls.from_name(client, name, replica=replica)
@@ -1036,7 +1111,8 @@ class AsyncSandbox:
         secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = _UNSET,
         timeout: int | None = None,
-        idle_timeout: int | None = None,
+        idle_timeout: int | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
         egress: Mapping[str, Any] | None = _UNSET,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
@@ -1077,7 +1153,8 @@ class AsyncSandbox:
         secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = _UNSET,
         timeout: int | None = None,
-        idle_timeout: int | None = None,
+        idle_timeout: int | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
         egress: Mapping[str, Any] | None = _UNSET,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
@@ -1118,7 +1195,8 @@ class AsyncSandbox:
         secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = _UNSET,
         timeout: int | None = None,
-        idle_timeout: int | None = None,
+        idle_timeout: int | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
         egress: Mapping[str, Any] | None = _UNSET,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
@@ -1158,7 +1236,8 @@ class AsyncSandbox:
         secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = _UNSET,
         timeout: int | None = None,
-        idle_timeout: int | None = None,
+        idle_timeout: int | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
         egress: Mapping[str, Any] | None = _UNSET,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
@@ -1222,6 +1301,7 @@ class AsyncSandbox:
                 labels=labels,
                 timeout=timeout,
                 idle_timeout=idle_timeout,
+                stop_after_inactive_seconds=stop_after_inactive_seconds,
                 egress=egress,
                 block_network=block_network,
                 cidr_allowlist=cidr_allowlist,
@@ -1262,7 +1342,8 @@ class AsyncSandbox:
         secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = _UNSET,
         timeout: int | None = None,
-        idle_timeout: int | None = None,
+        idle_timeout: int | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
         egress: Mapping[str, Any] | None = _UNSET,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
@@ -1300,10 +1381,7 @@ class AsyncSandbox:
             if not snapshot.startswith("snap_"):
                 native_target_id = snapshot
         else:
-            raise TypeError(
-                "snapshot must be AsyncSandbox, SandboxSnapshot, or str, "
-                f"got {type(snapshot).__name__}"
-            )
+            raise TypeError(f"snapshot must be AsyncSandbox, SandboxSnapshot, or str, got {type(snapshot).__name__}")
 
         if native_target_id is not None:
             try:
@@ -1322,11 +1400,7 @@ class AsyncSandbox:
                     )
                 return resumed_sb
             except SandboxStreamError as exc:
-                if (
-                    _is_endpoint_unavailable(exc)
-                    and fallback_snap is not None
-                    and fallback_snap.image
-                ):
+                if _is_endpoint_unavailable(exc) and fallback_snap is not None and fallback_snap.image:
                     snapshot = fallback_snap
                 else:
                     raise
@@ -1337,19 +1411,13 @@ class AsyncSandbox:
         elif isinstance(snapshot, SandboxSnapshot):
             snap_obj = snapshot
         else:  # pragma: no cover - unreachable
-            raise TypeError(
-                f"snapshot must be SandboxSnapshot or str, got {type(snapshot).__name__}"
-            )
+            raise TypeError(f"snapshot must be SandboxSnapshot or str, got {type(snapshot).__name__}")
 
         src = snap_obj.source_config if isinstance(snap_obj.source_config, Mapping) else {}
         effective_gpu: str | Sequence[str] | None = src.get("gpu") if gpu is _UNSET else gpu
         effective_cpu: int | None = src.get("cpu") if cpu is _UNSET else cpu
-        effective_memory_gb: int | None = (
-            src.get("memory_gb") if memory_gb is _UNSET else memory_gb
-        )
-        effective_scratch_gb: int | None = (
-            src.get("scratch_gb") if scratch_gb is _UNSET else scratch_gb
-        )
+        effective_memory_gb: int | None = src.get("memory_gb") if memory_gb is _UNSET else memory_gb
+        effective_scratch_gb: int | None = src.get("scratch_gb") if scratch_gb is _UNSET else scratch_gb
         effective_shm_gb: int | None = src.get("shm_gb") if shm_gb is _UNSET else shm_gb
 
         if labels is _UNSET:
@@ -1374,9 +1442,7 @@ class AsyncSandbox:
             effective_volumes = volumes
 
         if command is _UNSET:
-            effective_command: Sequence[str] | None = (
-                None if idle is True else src.get("command")
-            )
+            effective_command: Sequence[str] | None = None if idle is True else src.get("command")
         else:
             effective_command = command
 
@@ -1388,13 +1454,9 @@ class AsyncSandbox:
         else:
             effective_idle = idle
 
-        has_egress_shorthand = (
-            block_network or cidr_allowlist is not None or host_allowlist is not None
-        )
+        has_egress_shorthand = block_network or cidr_allowlist is not None or host_allowlist is not None
         if egress is _UNSET:
-            effective_egress: Mapping[str, Any] | None = (
-                None if has_egress_shorthand else src.get("egress")
-            )
+            effective_egress: Mapping[str, Any] | None = None if has_egress_shorthand else src.get("egress")
         else:
             effective_egress = egress
 
@@ -1420,6 +1482,7 @@ class AsyncSandbox:
             labels=effective_labels,
             timeout=timeout,
             idle_timeout=idle_timeout,
+            stop_after_inactive_seconds=stop_after_inactive_seconds,
             egress=effective_egress,
             block_network=block_network,
             cidr_allowlist=cidr_allowlist,
@@ -1530,9 +1593,7 @@ class AsyncSandbox:
         replica: int = 0,
     ) -> AsyncSandbox:
         """Fetch an existing sandbox by name (Modal-style alias for ``from_id``)."""
-        resolved_client, resolved_name = _resolve_client_and_id(
-            client, name, method="from_name", param_name="name"
-        )
+        resolved_client, resolved_name = _resolve_client_and_id(client, name, method="from_name", param_name="name")
         return await cls.from_id(resolved_client, resolved_name, replica=replica)
 
     @classmethod
@@ -1574,9 +1635,7 @@ class AsyncSandbox:
 
     @overload
     @classmethod
-    async def delete_snapshot(
-        cls, *, snapshot_id: str, client: AsyncHedra | None = None
-    ) -> None: ...
+    async def delete_snapshot(cls, *, snapshot_id: str, client: AsyncHedra | None = None) -> None: ...
 
     @classmethod
     async def delete_snapshot(
@@ -1684,9 +1743,7 @@ class AsyncSandbox:
 
     async def refresh(self, *, wait_seconds: float | None = None) -> AsyncSandbox:
         """Reload the sandbox state from ``GET /sandboxes/{id}``."""
-        self._data = await _get_sandbox_request(
-            self._client, self.id, wait_seconds=wait_seconds
-        )
+        self._data = await _get_sandbox_request(self._client, self.id, wait_seconds=wait_seconds)
         return self
 
     async def poll(self) -> str | None:
@@ -1719,11 +1776,7 @@ class AsyncSandbox:
             if st in _TERMINAL_SANDBOX_STATUSES:
                 reason = str(self._data.get("end_reason") or "sandbox_not_ready")
                 end_msg = self._data.get("end_message")
-                message = (
-                    str(end_msg)
-                    if end_msg
-                    else f"sandbox {self.id} entered status {st!r} ({reason})"
-                )
+                message = str(end_msg) if end_msg else f"sandbox {self.id} entered status {st!r} ({reason})"
                 raise SandboxStreamError(
                     reason,
                     message,
@@ -1760,14 +1813,9 @@ class AsyncSandbox:
                             break
                         if inst_status in ("failed", "stopped"):
                             reason = str(
-                                target_inst.get("failure_reason")
-                                or self._data.get("end_reason")
-                                or "sandbox_not_ready"
+                                target_inst.get("failure_reason") or self._data.get("end_reason") or "sandbox_not_ready"
                             )
-                            fail_msg = (
-                                target_inst.get("failure_message")
-                                or self._data.get("end_message")
-                            )
+                            fail_msg = target_inst.get("failure_message") or self._data.get("end_message")
                             message = (
                                 str(fail_msg)
                                 if fail_msg
@@ -1836,6 +1884,8 @@ class AsyncSandbox:
                 except (SandboxDisconnectedError, SandboxUnreachableError):
                     pass
                 except SandboxStreamError as exc:
+                    if exc.code == "permission_denied":
+                        break
                     if exc.code not in _TRANSIENT_PROBE_ERROR_CODES:
                         raise
 
@@ -1861,9 +1911,7 @@ class AsyncSandbox:
         """Update mutable sandbox settings via ``PATCH /sandboxes/{id}``."""
         patch: dict[str, Any] = {}
         if ttl_ends_at is not _UNSET:
-            patch["ttl_ends_at"] = (
-                _format_utc_iso(ttl_ends_at) if ttl_ends_at is not None else None
-            )
+            patch["ttl_ends_at"] = _format_utc_iso(ttl_ends_at) if ttl_ends_at is not None else None
         if stop_after_inactive_seconds is not _UNSET:
             patch["stop_after_inactive_seconds"] = stop_after_inactive_seconds
         if labels is not _UNSET:
@@ -1925,9 +1973,7 @@ class AsyncSandbox:
             host_allowlist=host_allowlist,
         )
         if egress_payload is None:
-            raise ValueError(
-                "set_egress requires egress, block_network=True, cidr_allowlist, or host_allowlist"
-            )
+            raise ValueError("set_egress requires egress, block_network=True, cidr_allowlist, or host_allowlist")
         updated = await _update_egress_request(self._client, self.id, egress_payload)
         if isinstance(updated, Mapping) and "id" in updated:
             self._data = dict(updated)
@@ -2018,8 +2064,10 @@ class AsyncSandbox:
         if inbound_cidr_allowlist is not None:
             payload["inbound_cidr_allowlist"] = list(inbound_cidr_allowlist)
         if custom_domain is not None:
-            if not isinstance(custom_domain, str) or not custom_domain.strip() or any(
-                ch.isspace() for ch in custom_domain.strip()
+            if (
+                not isinstance(custom_domain, str)
+                or not custom_domain.strip()
+                or any(ch.isspace() for ch in custom_domain.strip())
             ):
                 raise ValueError(f"invalid custom_domain {custom_domain!r}")
             payload["custom_domain"] = custom_domain.strip()
@@ -2049,9 +2097,7 @@ class AsyncSandbox:
         if port is not None:
             payload["port"] = port
         if user_metadata is not None:
-            payload["user_metadata"] = (
-                dict(user_metadata) if isinstance(user_metadata, Mapping) else user_metadata
-            )
+            payload["user_metadata"] = dict(user_metadata) if isinstance(user_metadata, Mapping) else user_metadata
         if ttl_seconds is not None:
             payload["ttl_seconds"] = ttl_seconds
         if self._replica != 0:
@@ -2209,9 +2255,7 @@ class AsyncSandbox:
                         {"sandbox_id": self.id, "status": self.status},
                     )
 
-            paused_at = _parse_optional_dt(
-                self._data.get("paused_at") or self._data.get("updated_at")
-            )
+            paused_at = _parse_optional_dt(self._data.get("paused_at") or self._data.get("updated_at"))
             image_val = self._data.get("image")
             return SandboxSnapshot(
                 id=self.id,
@@ -2626,6 +2670,8 @@ class AsyncSandbox:
         target_basename = posixpath.basename(clean_remote)
 
         tar_bytes, sha256_hex = await asyncio.to_thread(_pack_deterministic_tar_gz, src, top_name)
+        if len(tar_bytes) > 512 << 20:  # diffusion MAX_TRANSFER_SIZE_BYTES; larger -> 400
+            return False
         try:
             transfer = await _create_transfer_request(
                 self._client,
@@ -2723,12 +2769,7 @@ class AsyncSandbox:
         upload_headers = _extract_str_headers(transfer.get("upload_headers"))
         download_url = transfer.get("download_url")
         download_headers = _extract_str_headers(transfer.get("download_headers"))
-        if (
-            not upload_url
-            or not isinstance(upload_url, str)
-            or not download_url
-            or not isinstance(download_url, str)
-        ):
+        if not upload_url or not isinstance(upload_url, str) or not download_url or not isinstance(download_url, str):
             return False
 
         push_env: dict[str, str] = {"_HEDRA_TRANSFER_URL": upload_url}
@@ -2834,22 +2875,107 @@ class AsyncSandbox:
 # ------------------------------------------------------------------ REST wrappers
 
 
-async def _create_sandbox_request(
+def _is_in_progress_conflict(exc: SandboxStreamError) -> bool:
+    if exc.code == "already_in_progress":
+        return True
+    if exc.details.get("http_status") == 409:
+        msg = exc.message.lower()
+        if "already_in_progress" in msg or "in progress" in msg:
+            return True
+    return False
+
+
+async def _create_sandbox_once(
     client: Any,
     payload: dict[str, Any],
     *,
-    idempotency_key: str | None = None,
+    idempotency_key: str,
+    max_retries: int | None = None,
 ) -> dict[str, Any]:
     sandboxes = _generated_sandboxes_client(client)
     fn = getattr(sandboxes, "create", None)
     if callable(fn):
         kwargs: dict[str, Any] = dict(payload)
-        if idempotency_key is not None:
-            kwargs["request_options"] = {"additional_headers": {"Idempotency-Key": idempotency_key}}
+        kwargs["request_options"] = {"additional_headers": {"Idempotency-Key": idempotency_key}}
         return _to_dict(await fn(**kwargs))
-    headers = {"Idempotency-Key": idempotency_key} if idempotency_key is not None else None
-    _, data = await _api_request(client, "POST", "sandboxes", json=payload, headers=headers)
+    headers = {"Idempotency-Key": idempotency_key}
+    _, data = await _api_request(
+        client,
+        "POST",
+        "sandboxes",
+        json=payload,
+        headers=headers,
+        max_retries=max_retries,
+    )
     return _to_dict(data)
+
+
+async def _create_sandbox_request(
+    client: Any,
+    payload: dict[str, Any],
+    *,
+    idempotency_key: str | None = None,
+    in_progress_timeout: float = _IN_PROGRESS_RETRY_WINDOW_SECONDS,
+) -> dict[str, Any]:
+    effective_key = idempotency_key if idempotency_key is not None else str(uuid.uuid4())
+    deadline = time.monotonic() + in_progress_timeout
+    backoff = 0.25
+    while True:
+        try:
+            return await _create_sandbox_once(
+                client,
+                payload,
+                idempotency_key=effective_key,
+            )
+        except SandboxStreamError as exc:
+            if not _is_in_progress_conflict(exc):
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            await asyncio.sleep(min(backoff, remaining))
+            backoff = min(backoff * 2.0, 2.0)
+
+
+async def _recover_and_stop_post_leak(
+    client: Any,
+    payload: dict[str, Any],
+    idempotency_key: str,
+) -> tuple[str | None, BaseException | None]:
+    """Replay ``POST /sandboxes`` under the same ``idempotency_key`` and stop any committed sandbox."""
+    backoff = 0.15
+    last_err: BaseException | None = None
+    for attempt in range(_POST_RECOVERY_MAX_ATTEMPTS):
+        try:
+            data = await _create_sandbox_once(
+                client,
+                payload,
+                idempotency_key=idempotency_key,
+                max_retries=0,
+            )
+        except SandboxStreamError as exc:
+            last_err = exc
+            if _is_in_progress_conflict(exc) and attempt < _POST_RECOVERY_MAX_ATTEMPTS - 1:
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2.0, 1.5)
+                continue
+            return None, exc
+        except BaseException as exc:
+            return None, exc
+
+        leaked_id = data.get("id")
+        if isinstance(leaked_id, str) and leaked_id:
+            try:
+                await _stop_sandbox_request(client, leaked_id)
+            except SandboxStreamError as stop_exc:
+                if stop_exc.code == "not_found" or stop_exc.details.get("http_status") == 404:
+                    return leaked_id, None
+                return leaked_id, stop_exc
+            except BaseException as stop_exc:
+                return leaked_id, stop_exc
+            return leaked_id, None
+        return None, None
+    return None, last_err
 
 
 def _normalize_volumes(
@@ -2857,18 +2983,14 @@ def _normalize_volumes(
 ) -> list[dict[str, str]]:
     """Normalize Modal-style ``{mount_path: name | Volume}`` or ``[{"name": ..., "path": ...}]``."""
     if isinstance(volumes, (str, bytes)):
-        raise ValueError(
-            "volumes must be a {mount_path: volume_name | Volume} mapping or a list of {name, path} dicts"
-        )
+        raise ValueError("volumes must be a {mount_path: volume_name | Volume} mapping or a list of {name, path} dicts")
 
     raw_pairs: list[tuple[str, str]] = []
     if isinstance(volumes, Mapping):
         for mount_path, vol_spec in volumes.items():
             vol_name = vol_spec.name if isinstance(vol_spec, Volume) else vol_spec
             if not isinstance(mount_path, str) or not isinstance(vol_name, str):
-                raise ValueError(
-                    "volumes mapping keys (mount paths) and values (volume names or Volume) must be valid"
-                )
+                raise ValueError("volumes mapping keys (mount paths) and values (volume names or Volume) must be valid")
             raw_pairs.append((vol_name, mount_path))
     else:
         for entry in volumes:
@@ -2922,14 +3044,39 @@ async def _get_sandbox_request(
     if callable(fn):
         if wait_seconds is not None:
             try:
-                return _to_dict(await fn(sandbox_id, wait_seconds=round(wait_seconds, 3)))
+                return _to_dict(
+                    await fn(
+                        sandbox_id,
+                        wait_seconds=round(wait_seconds, 3),
+                        request_options={"timeout": wait_seconds + 10.0},
+                    )
+                )
             except TypeError:
-                return _to_dict(await fn(sandbox_id))
+                try:
+                    return _to_dict(await fn(sandbox_id, wait_seconds=round(wait_seconds, 3)))
+                except TypeError:
+                    return _to_dict(await fn(sandbox_id))
         return _to_dict(await fn(sandbox_id))
     quoted = urllib.parse.quote(sandbox_id, safe="")
     params = {"wait_seconds": round(wait_seconds, 3)} if wait_seconds is not None else None
-    _, data = await _api_request(client, "GET", f"sandboxes/{quoted}", params=params)
+    req_timeout = (wait_seconds + 10.0) if wait_seconds is not None else None
+    _, data = await _api_request(
+        client,
+        "GET",
+        f"sandboxes/{quoted}",
+        params=params,
+        timeout=req_timeout,
+    )
     return _to_dict(data)
+
+
+def _matches_labels(item: Mapping[str, Any], labels: Mapping[str, str] | None) -> bool:
+    if not labels:
+        return True
+    item_labels = item.get("labels")
+    if not isinstance(item_labels, Mapping):
+        return False
+    return all(item_labels.get(k) == v for k, v in labels.items())
 
 
 async def _list_sandboxes_request(
@@ -2950,7 +3097,7 @@ async def _list_sandboxes_request(
 
     while True:
         if callable(fn):
-            kwargs: dict[str, Any] = {}
+            kwargs: dict[str, Any] = {"members": members}
             if cursor is not None:
                 kwargs["cursor"] = cursor
             if label_params is not None:
@@ -2959,19 +3106,22 @@ async def _list_sandboxes_request(
                 kwargs["name"] = name
             if include_all:
                 kwargs["all"] = True
-            if members:
-                kwargs["members"] = True
             resp = await fn(**kwargs)
             if hasattr(resp, "__aiter__"):
                 async for item in resp:
-                    results.append(_to_dict(item))
+                    d = _to_dict(item)
+                    if _matches_labels(d, labels):
+                        results.append(d)
                 return results
             if isinstance(resp, list):
-                results.extend(_to_dict(item) for item in resp)
+                for item in resp:
+                    d = _to_dict(item)
+                    if _matches_labels(d, labels):
+                        results.append(d)
                 return results
             dumped = _to_dict(resp)
         else:
-            params: dict[str, Any] = {}
+            params: dict[str, Any] = {"members": members}
             if cursor is not None:
                 params["cursor"] = cursor
             if label_params is not None:
@@ -2980,16 +3130,17 @@ async def _list_sandboxes_request(
                 params["name"] = name
             if include_all:
                 params["all"] = True
-            if members:
-                params["members"] = True
-            _, data = await _api_request(client, "GET", "sandboxes", params=params or None)
+            _, data = await _api_request(client, "GET", "sandboxes", params=params)
             if isinstance(data, list):
-                results.extend(_to_dict(item) for item in data)
+                for item in data:
+                    d = _to_dict(item)
+                    if _matches_labels(d, labels):
+                        results.append(d)
                 return results
             dumped = _to_dict(data)
 
-        items = dumped.get("data", [])
-        results.extend(_to_dict(item) for item in items)
+        items = (_to_dict(item) for item in dumped.get("data", []))
+        results.extend(item for item in items if _matches_labels(item, labels))
 
         next_cursor = dumped.get("next_cursor")
         if not next_cursor or not isinstance(next_cursor, str):
@@ -3063,8 +3214,7 @@ def _collect_tunnel_specs(
             specs.append((port, protocol))
     if inbound_cidr_allowlist is not None and not specs:
         raise ValueError(
-            "inbound_cidr_allowlist requires at least one of encrypted_ports, "
-            "h2_ports, or unencrypted_ports"
+            "inbound_cidr_allowlist requires at least one of encrypted_ports, h2_ports, or unencrypted_ports"
         )
     return specs
 
@@ -3262,7 +3412,7 @@ _BLOB_PULL_SCRIPT = (
     "tmp=\n"
     'trap \'rm -f "$errf"; [ -n "$tmp" ] && rm -rf "$tmp"\' EXIT\n'
     "fetch_blob() {\n"
-    '  if command -v python3 >/dev/null 2>&1; then\n'
+    "  if command -v python3 >/dev/null 2>&1; then\n"
     "    python3 -c 'import json, os, shutil, sys, urllib.request\n"
     'hdrs = json.loads(os.environ.get("_HEDRA_TRANSFER_HEADERS") or "{}")\n'
     'req = urllib.request.Request(os.environ["_HEDRA_TRANSFER_URL"], headers=hdrs, method="GET")\n'
@@ -3274,7 +3424,8 @@ _BLOB_PULL_SCRIPT = (
     "    return 127\n"
     "  fi\n"
     "}\n"
-    'if [ "$mode" = "dir" ] || [ "$3" = "$4" ] || [ "$3" = "." ]; then\n'
+    'if [ "$mode" = "new" ] && [ "$3" = "." ]; then mkdir -- "$1" && cd -- "$1" || exit $?; mode=dir; fi\n'
+    'if [ "$mode" = "dir" ] || [ "$3" = "$4" ]; then\n'
     '  (fetch_blob || echo $? > "$errf") | tar -xzf -\n'
     "  tar_rc=$?\n"
     '  if [ -s "$errf" ]; then exit "$(cat "$errf")"; fi\n'
@@ -3291,7 +3442,7 @@ _BLOB_PULL_SCRIPT = (
 
 _BLOB_PUSH_SCRIPT = (
     'tmp=$(mktemp "${TMPDIR:-/tmp}/.hedra-xfer.XXXXXX") || exit 1\n'
-    'trap \'rm -f "$tmp"\' EXIT\n'
+    "trap 'rm -f \"$tmp\"' EXIT\n"
     "h=\n"
     'if [ -L "$1/$2" ]; then if [ -d "$1/$2" ]; then set -- "$1" "$2/."; else h=-h; fi; fi\n'
     'tar -czf "$tmp" $h -C "$1" -- "$2" || exit $?\n'
@@ -3515,13 +3666,8 @@ async def _stop_sandbox_request(client: Any, sandbox_id: str) -> dict[str, Any]:
     return _to_dict(data)
 
 
-# Backwards-compatible alias inside hedra.sandbox_stream only (top-level `hedra`
-# exports `AsyncSandbox` so it never collides with generated `hedra.types.Sandbox`).
-Sandbox = AsyncSandbox
-
 __all__ = [
     "AsyncSandbox",
-    "Sandbox",
     "SandboxConnectToken",
     "SandboxEvent",
     "SandboxSnapshot",

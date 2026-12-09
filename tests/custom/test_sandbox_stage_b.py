@@ -30,9 +30,6 @@ from hedra import (
     FileWatchEvent,
     Hedra,
     Image,
-    SandboxConnectToken,
-    SandboxSnapshot,
-    SandboxTunnel,
     SyncProcess,
     SyncSandbox,
     SyncSandboxFile,
@@ -87,13 +84,16 @@ from hedra.sandbox_stream import (
     FileWatchEvent as StreamFileWatchEvent,
 )
 from hedra.sandbox_stream import (
+    SandboxConnectToken,
+    SandboxSnapshot,
+    SandboxStreamError,
+    SandboxTunnel,
+)
+from hedra.sandbox_stream import (
     SandboxConnectToken as StreamSandboxConnectToken,
 )
 from hedra.sandbox_stream import (
     SandboxSnapshot as StreamSandboxSnapshot,
-)
-from hedra.sandbox_stream import (
-    SandboxStreamError,
 )
 from hedra.sandbox_stream import (
     SandboxTunnel as StreamSandboxTunnel,
@@ -338,11 +338,7 @@ class _StageBServicer(session_pb2_grpc.SessionServiceServicer):
                 chunk = await stream.read(4096)
                 if not chunk:
                     return
-                await out_q.put(
-                    session_pb2.ExecServerFrame(
-                        data=session_pb2.ExecData(stream=kind, chunk=chunk)
-                    )
-                )
+                await out_q.put(session_pb2.ExecServerFrame(data=session_pb2.ExecData(stream=kind, chunk=chunk)))
 
         stdin_task = asyncio.create_task(pump_stdin())
         assert proc.stdout is not None and proc.stderr is not None
@@ -438,7 +434,9 @@ def test_stage_b_exports() -> None:
     assert SyncSandboxFilesystem is ClientSyncSandboxFilesystem is StreamSyncSandboxFilesystem
     assert "Sandbox" in hedra.__all__
     assert "Sandbox" in hedra.client.__all__
-    assert hedra.Sandbox is AsyncSandbox
+    assert hedra.Sandbox is SyncSandbox
+    for colliding in ("SandboxEvent", "SandboxConnectToken", "SandboxSnapshot", "SandboxTunnel"):
+        assert colliding not in hedra.__all__
 
 
 # ------------------------------------------------------------------ 1. Native Fs* RPCs & sb.open()
@@ -618,7 +616,13 @@ async def test_tunnels_labels_idle_timeout_snapshots_and_egress(
         if request.method == "PATCH" and path == "/v3/sandboxes/sandbox_b":
             return httpx.Response(
                 200,
-                json={"id": "sandbox_b", "name": "b", "status": "active", "labels": {"env": "prod", "team": "ml"}, **body},
+                json={
+                    "id": "sandbox_b",
+                    "name": "b",
+                    "status": "active",
+                    "labels": {"env": "prod", "team": "ml"},
+                    **body,
+                },
             )
         # PATCH /sandboxes/sandbox_b/egress
         if request.method == "PATCH" and path == "/v3/sandboxes/sandbox_b/egress":
@@ -690,7 +694,10 @@ async def test_tunnels_labels_idle_timeout_snapshots_and_egress(
             if cur is None:
                 return httpx.Response(
                     200,
-                    json={"data": [{"id": "snap_1", "status": "ready", "image": "reg/a@sha256:1"}], "next_cursor": "p2"},
+                    json={
+                        "data": [{"id": "snap_1", "status": "ready", "image": "reg/a@sha256:1"}],
+                        "next_cursor": "p2",
+                    },
                 )
             return httpx.Response(
                 200,
@@ -893,12 +900,22 @@ def test_sync_sandbox_stage_b_end_to_end(tmp_path: Path) -> None:
             assert body["protocol"] == "encrypted"
             return httpx.Response(
                 201,
-                json={"id": "t1", "port": body["port"], "protocol": body["protocol"], "auth_mode": "none", "url": "https://t.run"},
+                json={
+                    "id": "t1",
+                    "port": body["port"],
+                    "protocol": body["protocol"],
+                    "auth_mode": "none",
+                    "url": "https://t.run",
+                },
             )
         if request.method == "GET" and path == "/v3/sandboxes/sandbox_sync_b/tunnels":
             return httpx.Response(
                 200,
-                json={"data": [{"id": "t1", "port": 3000, "protocol": "encrypted", "auth_mode": "none", "url": "https://t.run"}]},
+                json={
+                    "data": [
+                        {"id": "t1", "port": 3000, "protocol": "encrypted", "auth_mode": "none", "url": "https://t.run"}
+                    ]
+                },
             )
         if request.method == "POST" and path == "/v3/sandboxes/sandbox_sync_b/tunnels/connect-token":
             assert body == {"port": 3000, "user_metadata": {"user": "alice"}, "ttl_seconds": 300}
@@ -908,7 +925,9 @@ def test_sync_sandbox_stage_b_end_to_end(tmp_path: Path) -> None:
         if request.method == "POST" and path == "/v3/sandboxes/sandbox_sync_b/snapshots":
             return httpx.Response(200, json={"id": "snap_sync", "status": "ready", "image": "reg/sync@sha256:1"})
         if request.method == "GET" and path == "/v3/sandboxes/snapshots":
-            return httpx.Response(200, json={"data": [{"id": "snap_sync", "status": "ready", "image": "reg/sync@sha256:1"}]})
+            return httpx.Response(
+                200, json={"data": [{"id": "snap_sync", "status": "ready", "image": "reg/sync@sha256:1"}]}
+            )
         if request.method == "DELETE" and path == "/v3/sandboxes/snapshots/snap_sync":
             return httpx.Response(204)
         return None
@@ -1099,7 +1118,7 @@ async def test_hybrid_blob_transfer_cp_to_cp_from_and_fallbacks(
         assert len(transfer_calls) == 0
 
         # 2. First large upload -> PUTs to presigned storage (NO API key!) + extracts via env URL
-        big_payload = (b"hedra-blob-transfer-data\n" * 400)  # ~10 KiB
+        big_payload = b"hedra-blob-transfer-data\n" * 400  # ~10 KiB
         big = tmp_path / "big.bin"
         big.write_bytes(big_payload)
         await sb.cp_to(

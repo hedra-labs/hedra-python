@@ -121,11 +121,7 @@ class _FakeSessionServicer(session_pb2_grpc.SessionServiceServicer):
                 chunk = await stream.read(16384)
                 if not chunk:
                     return
-                await out_q.put(
-                    session_pb2.ExecServerFrame(
-                        data=session_pb2.ExecData(stream=kind, chunk=chunk)
-                    )
-                )
+                await out_q.put(session_pb2.ExecServerFrame(data=session_pb2.ExecData(stream=kind, chunk=chunk)))
 
         stdin_task = asyncio.create_task(pump_stdin())
         assert proc.stdout is not None and proc.stderr is not None
@@ -232,15 +228,11 @@ async def test_exec_live_callbacks_and_stdin(grpc_broker: tuple[str, _FakeSessio
             elif which == "stdin_eof":
                 got_eof = True
                 break
-        yield session_pb2.ExecServerFrame(
-            data=session_pb2.ExecData(stream=session_pb2.STREAM_STDOUT, chunk=b"hello ")
-        )
+        yield session_pb2.ExecServerFrame(data=session_pb2.ExecData(stream=session_pb2.STREAM_STDOUT, chunk=b"hello "))
         yield session_pb2.ExecServerFrame(
             data=session_pb2.ExecData(stream=session_pb2.STREAM_STDERR, chunk=b"warn-1\n")
         )
-        yield session_pb2.ExecServerFrame(
-            data=session_pb2.ExecData(stream=session_pb2.STREAM_STDOUT, chunk=b"world")
-        )
+        yield session_pb2.ExecServerFrame(data=session_pb2.ExecData(stream=session_pb2.STREAM_STDOUT, chunk=b"world"))
         yield session_pb2.ExecServerFrame(exit_code=0)
 
     servicer.exec_handler = handler
@@ -580,9 +572,7 @@ async def test_jwt_transparent_remint_on_unauthenticated(
         await request_iterator.__anext__()
         if auth == "Bearer jwt-1":
             await context.abort(grpc.StatusCode.UNAUTHENTICATED, "token expired")
-        yield session_pb2.ExecServerFrame(
-            data=session_pb2.ExecData(stream=session_pb2.STREAM_STDOUT, chunk=b"ok")
-        )
+        yield session_pb2.ExecServerFrame(data=session_pb2.ExecData(stream=session_pb2.STREAM_STDOUT, chunk=b"ok"))
         yield session_pb2.ExecServerFrame(exit_code=0)
 
     servicer.exec_handler = auth_handler
@@ -606,7 +596,9 @@ async def test_shared_channel_reuse_across_sandboxes(
 
     async def mint(sandbox: str, replica: int) -> SessionCredentials:
         url = broker_url if sandbox != "sandbox_other_broker" else "127.0.0.1:1"
-        return SessionCredentials(token=f"tok-{sandbox}-{replica}", broker_url=url, expires_at=now + timedelta(minutes=10))
+        return SessionCredentials(
+            token=f"tok-{sandbox}-{replica}", broker_url=url, expires_at=now + timedelta(minutes=10)
+        )
 
     manager = AsyncSandboxSessionManager(mint, insecure=True)
     try:
@@ -1083,11 +1075,7 @@ async def test_cp_to_and_cp_from_gzip_compression_and_fallback(
                     return
                 if kind == session_pb2.STREAM_STDOUT:
                     out_buf.extend(chunk)
-                await out_q.put(
-                    session_pb2.ExecServerFrame(
-                        data=session_pb2.ExecData(stream=kind, chunk=chunk)
-                    )
-                )
+                await out_q.put(session_pb2.ExecServerFrame(data=session_pb2.ExecData(stream=kind, chunk=chunk)))
 
         stdin_task = asyncio.create_task(pump_stdin())
         assert proc.stdout is not None and proc.stderr is not None
@@ -1116,7 +1104,7 @@ async def test_cp_to_and_cp_from_gzip_compression_and_fallback(
 
     servicer.exec_handler = recording_exec
 
-    payload = (b"import hedra\nprint('modal-speed-transfer')\n" * 4000)  # ~168 KiB repetitive text
+    payload = b"import hedra\nprint('modal-speed-transfer')\n" * 4000  # ~168 KiB repetitive text
     src = tmp_path / "src.py"
     src.write_bytes(payload)
     remote_dir = tmp_path / "remote"
@@ -1206,4 +1194,3 @@ async def test_cp_from_truncated_gzip_raises(
         assert "truncated" in exc_info.value.message or "corrupt" in exc_info.value.message
     finally:
         await manager.aclose()
-

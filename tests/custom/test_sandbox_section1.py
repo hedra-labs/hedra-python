@@ -34,13 +34,10 @@ from hedra import (
     AsyncSandbox,
     Hedra,
     Image,
-    Sandbox,
-    SandboxEvent,
-    SandboxSnapshot,
     Secret,
     SyncSandbox,
 )
-from hedra.sandbox_stream import SandboxStreamError, _proto
+from hedra.sandbox_stream import SandboxEvent, SandboxSnapshot, SandboxStreamError, _proto
 from hedra.sandbox_stream._proto import session_pb2, session_pb2_grpc
 from hedra.sandbox_stream.image import _pack_build_context
 
@@ -96,9 +93,7 @@ class _Section1Servicer(session_pb2_grpc.SessionServiceServicer):
             yield session_pb2.ExecServerFrame(exit_code=int(proc.returncode or 0))
             return
 
-        yield session_pb2.ExecServerFrame(
-            data=session_pb2.ExecData(stream=session_pb2.STREAM_STDOUT, chunk=bytes(buf))
-        )
+        yield session_pb2.ExecServerFrame(data=session_pb2.ExecData(stream=session_pb2.STREAM_STDOUT, chunk=bytes(buf)))
         yield session_pb2.ExecServerFrame(exit_code=0)
 
     async def FsStat(self, request: Any, context: Any) -> Any:
@@ -163,7 +158,9 @@ async def test_sandboxes_namespace_workspace_methods_async_and_sync() -> None:
             if var_type == "secret":
                 return httpx.Response(200, json={"data": [{"name": "API_KEY", "type": "secret"}], "next_cursor": None})
             if var_type == "config":
-                return httpx.Response(200, json={"data": [{"name": "LOG_LEVEL", "type": "config"}], "next_cursor": None})
+                return httpx.Response(
+                    200, json={"data": [{"name": "LOG_LEVEL", "type": "config"}], "next_cursor": None}
+                )
             if cursor is None:
                 return httpx.Response(
                     200,
@@ -226,9 +223,7 @@ async def test_sandboxes_namespace_workspace_methods_async_and_sync() -> None:
             {"name": "LOG_LEVEL", "type": "config", "value": "info"},
         )
 
-        created_sec = await async_client.sandboxes.set_env_var(
-            "TOKEN", "xyz", variable_type="secret"
-        )
+        created_sec = await async_client.sandboxes.set_env_var("TOKEN", "xyz", variable_type="secret")
         assert created_sec == {"name": "TOKEN", "type": "secret"}
 
         deleted = await async_client.sandboxes.delete_env_var("LOG_LEVEL")
@@ -241,9 +236,7 @@ async def test_sandboxes_namespace_workspace_methods_async_and_sync() -> None:
         assert len(sync_client.sandboxes.list_gpus()) == 2
         assert sync_client.sandboxes.get_quota() == {"gpu_quota_remaining": 16}
         assert len(sync_client.sandboxes.list_env_vars()) == 2
-        assert sync_client.sandboxes.list_env_vars(variable_type="config") == [
-            {"name": "LOG_LEVEL", "type": "config"}
-        ]
+        assert sync_client.sandboxes.list_env_vars(variable_type="config") == [{"name": "LOG_LEVEL", "type": "config"}]
         assert sync_client.sandboxes.get_env_var("LOG_LEVEL")["value"] == "debug"
         assert sync_client.sandboxes.set_env_var("FOO", "bar")["type"] == "config"
         assert sync_client.sandboxes.delete_env_var("LOG_LEVEL")["name"] == "LOG_LEVEL"
@@ -484,7 +477,7 @@ async def test_pause_and_resume_inherits_source_config_and_allows_overrides() ->
         assert "env" not in resumed_default
 
         # 2. Resume overriding GPU to A100
-        await Sandbox.resume(async_client, snap, gpu="A100", probe_exec=False)
+        await AsyncSandbox.resume(async_client, snap, gpu="A100", probe_exec=False)
         assert created_payloads[-1]["gpu"] == "a100:1"
         assert created_payloads[-1]["resources"]["cpu"] == 4
 
@@ -581,9 +574,7 @@ async def test_grpc_stdin_str_fs_exists_and_logs_lines(
         assert len(servicer.exec_stdin_frames[0]) == 32 * 1024
         assert servicer.exec_got_eof is True
 
-        sync_res = await asyncio.to_thread(
-            sync_sb.exec, ["python3", "-"], stdin="print(20 + 22)"
-        )
+        sync_res = await asyncio.to_thread(sync_sb.exec, ["python3", "-"], stdin="print(20 + 22)")
         assert sync_res.stdout.strip() == "42"
 
         with pytest.raises(TypeError):

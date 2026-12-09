@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import TracebackType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import grpc  # type: ignore[import-untyped]
-import grpc.aio  # type: ignore[import-untyped]
+from ._grpc import require_grpc
 from .errors import SandboxStreamError
+
+if TYPE_CHECKING:
+    import grpc.aio  # type: ignore[import-untyped]
 
 _GRPC_OPTIONS: tuple[tuple[str, Any], ...] = (
     ("grpc.max_receive_message_length", 8 << 20),
@@ -38,10 +41,15 @@ def _parse_broker_target(broker_url: str, *, default_insecure: bool) -> tuple[st
 
 
 def _is_auth_error(exc: BaseException) -> bool:
-    if isinstance(exc, grpc.aio.AioRpcError):
-        return bool(exc.code() == grpc.StatusCode.UNAUTHENTICATED)
     if isinstance(exc, SandboxStreamError):
         return exc.code == "unauthenticated"
+    grpc_aio = sys.modules.get("grpc.aio")
+    grpc_mod = sys.modules.get("grpc")
+    if grpc_aio is not None and grpc_mod is not None:
+        aio_err = getattr(grpc_aio, "AioRpcError", None)
+        if isinstance(aio_err, type) and isinstance(exc, aio_err):
+            code_fn = getattr(exc, "code", None)
+            return callable(code_fn) and bool(code_fn() == grpc_mod.StatusCode.UNAUTHENTICATED)
     return False
 
 
@@ -54,10 +62,7 @@ class SessionCredentials:
     expires_at: datetime
 
     def __repr__(self) -> str:
-        return (
-            f"SessionCredentials(token='<redacted>', "
-            f"broker_url={self.broker_url!r}, expires_at={self.expires_at!r})"
-        )
+        return f"SessionCredentials(token='<redacted>', broker_url={self.broker_url!r}, expires_at={self.expires_at!r})"
 
 
 class AsyncSandboxSessionManager:
@@ -115,11 +120,12 @@ class AsyncSandboxSessionManager:
         if not target:
             raise SandboxStreamError("internal", "the api named no broker for this session")
 
+        grpc, grpc_aio = require_grpc()
         if use_insecure:
-            channel = grpc.aio.insecure_channel(target, options=self._grpc_options)
+            channel = grpc_aio.insecure_channel(target, options=self._grpc_options)
         else:
             creds = grpc.ssl_channel_credentials(root_certificates=self._root_certificates)
-            channel = grpc.aio.secure_channel(target, creds, options=self._grpc_options)
+            channel = grpc_aio.secure_channel(target, creds, options=self._grpc_options)
         self._channels[broker_url] = channel
         return channel
 

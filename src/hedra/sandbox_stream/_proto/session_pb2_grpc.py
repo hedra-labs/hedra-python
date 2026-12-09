@@ -64,11 +64,6 @@ class SessionServiceStub:
             request_serializer=session_pb2.FsRemoveRequest.SerializeToString,
             response_deserializer=session_pb2.FsRemoveResponse.FromString,
         )
-        self.FsRename = channel.unary_unary(
-            f"/{SERVICE_NAME}/FsRename",
-            request_serializer=session_pb2.FsRenameRequest.SerializeToString,
-            response_deserializer=session_pb2.FsRenameResponse.FromString,
-        )
         self.FsWatch = channel.unary_stream(
             f"/{SERVICE_NAME}/FsWatch",
             request_serializer=session_pb2.FsWatchRequest.SerializeToString,
@@ -125,11 +120,6 @@ class SessionServiceServicer:
         raise NotImplementedError("Method not implemented!")
 
     def FsRemove(self, request: Any, context: Any) -> Any:
-        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
-        context.set_details("Method not implemented!")
-        raise NotImplementedError("Method not implemented!")
-
-    def FsRename(self, request: Any, context: Any) -> Any:
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details("Method not implemented!")
         raise NotImplementedError("Method not implemented!")
@@ -191,11 +181,6 @@ def add_SessionServiceServicer_to_server(servicer: Any, server: Any) -> None:
             servicer.FsRemove,
             request_deserializer=session_pb2.FsRemoveRequest.FromString,
             response_serializer=session_pb2.FsRemoveResponse.SerializeToString,
-        ),
-        "FsRename": grpc.unary_unary_rpc_method_handler(
-            servicer.FsRename,
-            request_deserializer=session_pb2.FsRenameRequest.FromString,
-            response_serializer=session_pb2.FsRenameResponse.SerializeToString,
         ),
         "FsWatch": grpc.unary_stream_rpc_method_handler(
             servicer.FsWatch,

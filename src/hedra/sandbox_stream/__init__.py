@@ -23,7 +23,6 @@ from .process import (
 )
 from .sandbox import (
     AsyncSandbox,
-    Sandbox,
     SandboxConnectToken,
     SandboxEvent,
     SandboxSnapshot,
@@ -45,6 +44,7 @@ from .stream import (
     OutputCallback,
 )
 from .sync import (
+    Sandbox,
     SyncPortForward,
     SyncProcess,
     SyncProcessStream,

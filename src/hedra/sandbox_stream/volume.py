@@ -33,9 +33,7 @@ _MAX_COMMIT_RETRIES = 3
 
 def _validate_volume_name(name: str) -> str:
     if not isinstance(name, str) or not _VOLUME_NAME_RE.fullmatch(name):
-        raise ValueError(
-            f"invalid volume name {name!r}: must match ^[a-z0-9][a-z0-9._-]{{0,62}}$"
-        )
+        raise ValueError(f"invalid volume name {name!r}: must match ^[a-z0-9][a-z0-9._-]{{0,62}}$")
     return name
 
 
@@ -106,9 +104,9 @@ def _resolve_async_client(client: AsyncHedra | None) -> AsyncHedra:
 def _resolve_sync_client(client: Hedra | None) -> Hedra:
     if client is not None:
         return client
-    from ..client import Hedra
+    from .sync import _resolve_sync_client as _shared_resolve_sync_client
 
-    return Hedra()
+    return _shared_resolve_sync_client(None)
 
 
 def _is_cas_conflict(exc: SandboxStreamError) -> bool:
@@ -135,9 +133,7 @@ def _map_unimplemented(
     if status == 404:
         if allow_domain_not_found and exc.code == "not_found":
             msg_lower = exc.message.lower()
-            if (
-                not any(tok in msg_lower for tok in ("unhandled", "not enabled", "disabled"))
-            ):
+            if not any(tok in msg_lower for tok in ("unhandled", "not enabled", "disabled")):
                 return exc
         return SandboxStreamError(
             "unimplemented",
@@ -236,9 +232,7 @@ def _commit_from_dict(data: Mapping[str, Any]) -> VolumeCommit:
         generation=int(generation) if generation is not None else 0,
         parent_generation=int(parent_gen) if parent_gen is not None else None,
         manifest_key=str(data["manifest_key"]) if data.get("manifest_key") is not None else None,
-        manifest_sha256=(
-            str(data["manifest_sha256"]) if data.get("manifest_sha256") is not None else None
-        ),
+        manifest_sha256=(str(data["manifest_sha256"]) if data.get("manifest_sha256") is not None else None),
         total_bytes=int(total_bytes) if total_bytes is not None else 0,
         file_count=int(file_count) if file_count is not None else 0,
         committed_by=str(data["committed_by"]) if data.get("committed_by") is not None else None,
@@ -389,9 +383,7 @@ class Volume:
             if callable(fn):
                 dumped = _to_dict(await fn(**payload))
             else:
-                _, data = await _api_request(
-                    resolved, "POST", "sandboxes/volumes", json=payload
-                )
+                _, data = await _api_request(resolved, "POST", "sandboxes/volumes", json=payload)
                 dumped = _to_dict(data)
         except SandboxStreamError as exc:
             raise _map_unimplemented(exc, "POST /sandboxes/volumes") from None
@@ -417,9 +409,7 @@ class Volume:
                 _, data = await _api_request(resolved, "GET", f"sandboxes/volumes/{quoted}")
                 dumped = _to_dict(data)
         except SandboxStreamError as exc:
-            raise _map_unimplemented(
-                exc, f"GET /sandboxes/volumes/{clean}", allow_domain_not_found=True
-            ) from None
+            raise _map_unimplemented(exc, f"GET /sandboxes/volumes/{clean}", allow_domain_not_found=True) from None
         return cls(str(dumped.get("name") or clean), data=dumped, client=resolved)
 
     async def areload(self, *, client: AsyncHedra | None = None) -> Volume:
@@ -435,9 +425,7 @@ class Volume:
                 _, data = await _api_request(resolved, "GET", f"sandboxes/volumes/{quoted}")
                 dumped = _to_dict(data)
         except SandboxStreamError as exc:
-            raise _map_unimplemented(
-                exc, f"GET /sandboxes/volumes/{self._name}", allow_domain_not_found=True
-            ) from None
+            raise _map_unimplemented(exc, f"GET /sandboxes/volumes/{self._name}", allow_domain_not_found=True) from None
         self._apply_view(dumped)
         return self
 
@@ -482,19 +470,13 @@ class Volume:
                 if callable(fn):
                     resp = await (fn(cursor=cursor) if cursor is not None else fn())
                     if isinstance(resp, list):
-                        return [
-                            cls(str(_to_dict(item)["name"]), data=_to_dict(item), client=resolved)
-                            for item in resp
-                        ]
+                        return [cls(str(_to_dict(item)["name"]), data=_to_dict(item), client=resolved) for item in resp]
                     dumped = _to_dict(resp)
                 else:
                     params = {"cursor": cursor} if cursor is not None else None
                     _, data = await _api_request(resolved, "GET", "sandboxes/volumes", params=params)
                     if isinstance(data, list):
-                        return [
-                            cls(str(_to_dict(item)["name"]), data=_to_dict(item), client=resolved)
-                            for item in data
-                        ]
+                        return [cls(str(_to_dict(item)["name"]), data=_to_dict(item), client=resolved) for item in data]
                     dumped = _to_dict(data)
             except SandboxStreamError as exc:
                 raise _map_unimplemented(exc, "GET /sandboxes/volumes") from None
@@ -719,9 +701,7 @@ class Volume:
                             headers=upload_headers,
                         )
                 except httpx.HTTPError as exc:
-                    raise SandboxUnreachableError(
-                        f"failed to upload volume blob: {exc}"
-                    ) from exc
+                    raise SandboxUnreachableError(f"failed to upload volume blob: {exc}") from exc
                 if put_resp.status_code >= 300:
                     raise SandboxStreamError(
                         "upload_failed",
@@ -956,9 +936,7 @@ class Volume:
     ) -> Volume:
         resolved = _resolve_sync_client(client)
         runner, async_client = resolved._get_sandbox_sync_bridge()
-        vol = runner.run(
-            cls.aensure(name, storage_class=storage_class, client=async_client)
-        )
+        vol = runner.run(cls.aensure(name, storage_class=storage_class, client=async_client))
         vol._sync_client = resolved
         return vol
 
@@ -1012,9 +990,7 @@ class Volume:
     ) -> VolumeCommit:
         resolved = _resolve_sync_client(client or self._sync_client)
         runner, async_client = resolved._get_sandbox_sync_bridge()
-        return runner.run(
-            self.aput_bytes(remote_path, data, mode=mode, client=async_client)
-        )
+        return runner.run(self.aput_bytes(remote_path, data, mode=mode, client=async_client))
 
     def put_file(
         self,
@@ -1026,9 +1002,7 @@ class Volume:
     ) -> VolumeCommit:
         resolved = _resolve_sync_client(client or self._sync_client)
         runner, async_client = resolved._get_sandbox_sync_bridge()
-        return runner.run(
-            self.aput_file(local_path, remote_path, mode=mode, client=async_client)
-        )
+        return runner.run(self.aput_file(local_path, remote_path, mode=mode, client=async_client))
 
     def read_file(
         self,
@@ -1039,9 +1013,7 @@ class Volume:
     ) -> bytes:
         resolved = _resolve_sync_client(client or self._sync_client)
         runner, async_client = resolved._get_sandbox_sync_bridge()
-        return runner.run(
-            self.aread_file(remote_path, generation=generation, client=async_client)
-        )
+        return runner.run(self.aread_file(remote_path, generation=generation, client=async_client))
 
     def download_file(
         self,
@@ -1053,11 +1025,7 @@ class Volume:
     ) -> None:
         resolved = _resolve_sync_client(client or self._sync_client)
         runner, async_client = resolved._get_sandbox_sync_bridge()
-        runner.run(
-            self.adownload_file(
-                remote_path, local_path, generation=generation, client=async_client
-            )
-        )
+        runner.run(self.adownload_file(remote_path, local_path, generation=generation, client=async_client))
 
     def remove_file(
         self,

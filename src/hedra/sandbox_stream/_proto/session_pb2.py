@@ -259,15 +259,6 @@ def _build_agent_file() -> Any:
     fs_remove_resp = f.message_type.add()
     fs_remove_resp.name = "FsRemoveResponse"
 
-    fs_rename_req = f.message_type.add()
-    fs_rename_req.name = "FsRenameRequest"
-    _add_field(fs_rename_req, "old_path", 1, _F.TYPE_STRING)
-    _add_field(fs_rename_req, "new_path", 2, _F.TYPE_STRING)
-
-    fs_rename_resp = f.message_type.add()
-    fs_rename_resp.name = "FsRenameResponse"
-    _add_field(fs_rename_resp, "info", 1, _F.TYPE_MESSAGE, type_name=".hedra.sandbox.v1.FsFileInfo")
-
     _add_enum(
         f,
         "FsWatchEventType",
@@ -559,8 +550,6 @@ FsMkdirRequest = _msg("FsMkdirRequest")
 FsMkdirResponse = _msg("FsMkdirResponse")
 FsRemoveRequest = _msg("FsRemoveRequest")
 FsRemoveResponse = _msg("FsRemoveResponse")
-FsRenameRequest = _msg("FsRenameRequest")
-FsRenameResponse = _msg("FsRenameResponse")
 FsWatchRequest = _msg("FsWatchRequest")
 FsWatchEvent = _msg("FsWatchEvent")
 
@@ -611,8 +600,6 @@ __all__ = [
     "FsReadRequest",
     "FsRemoveRequest",
     "FsRemoveResponse",
-    "FsRenameRequest",
-    "FsRenameResponse",
     "FsStatRequest",
     "FsStatResponse",
     "FsWatchEvent",

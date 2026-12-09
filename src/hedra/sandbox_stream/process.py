@@ -6,17 +6,23 @@ import asyncio
 import codecs
 import contextlib
 import math
+import time
 from collections.abc import AsyncIterator, Coroutine, Generator, Mapping, Sequence
 from types import TracebackType
 from typing import Any
 
-import grpc.aio  # type: ignore[import-untyped]
-from ._proto import session_pb2, session_pb2_grpc
+from ._grpc import require_grpc, require_proto
 from .errors import SandboxStreamError, _from_rpc
 from .secret import Secret, _merge_exec_env_and_secrets
 from .session import AsyncSandboxSessionManager, _is_auth_error
 
 _STDIN_CHUNK = 32 << 10
+
+
+def _client_exec_deadline(timeout_s: float) -> float:
+    """Compute client-side RPC timeout (requested timeout + grace for server exit frame)."""
+    grace = min(2.0, max(0.25, timeout_s * 0.1))
+    return timeout_s + grace
 
 
 class AsyncProcessStream:
@@ -111,8 +117,24 @@ class AsyncProcess:
     the process is still running on context exit.
     """
 
-    def __init__(self, call: Any) -> None:
+    def __init__(
+        self,
+        call: Any,
+        *,
+        manager: AsyncSandboxSessionManager | None = None,
+        sandbox: str = "",
+        replica: int = 0,
+        token: str | None = None,
+        client_timeout: float | None = None,
+    ) -> None:
         self._call = call
+        self._manager = manager
+        self._sandbox = sandbox
+        self._replica = replica
+        self._token = token
+        self._client_deadline: float | None = (
+            (time.monotonic() + client_timeout) if client_timeout is not None else None
+        )
         self._stdout_q: asyncio.Queue[bytes | None] = asyncio.Queue()
         self._stderr_q: asyncio.Queue[bytes | None] = asyncio.Queue()
         self._write_lock = asyncio.Lock()
@@ -149,16 +171,21 @@ class AsyncProcess:
             raise ValueError("specify either 'timeout' or 'timeout_seconds', not both")
         effective_workdir = cwd if cwd is not None else workdir
         effective_timeout: int | None = None
+        effective_timeout_float: float | None = None
         if timeout is not None:
             if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout < 0:
                 raise ValueError(f"timeout must be a finite number >= 0, got {timeout!r}")
+            effective_timeout_float = float(timeout)
             effective_timeout = 0 if timeout == 0 else max(1, int(math.ceil(float(timeout))))
         elif timeout_seconds is not None:
             if isinstance(timeout_seconds, bool) or timeout_seconds < 0:
                 raise ValueError(f"timeout_seconds must be >= 0, got {timeout_seconds!r}")
+            effective_timeout_float = float(timeout_seconds)
             effective_timeout = timeout_seconds
 
         merged_env, merged_secret_names = _merge_exec_env_and_secrets(env, secret_names, secrets)
+        _, grpc_aio = require_grpc()
+        session_pb2, session_pb2_grpc = require_proto()
         start_kwargs: dict[str, Any] = {
             "argv": list(argv),
             "tty": False,
@@ -171,6 +198,11 @@ class AsyncProcess:
         if merged_secret_names:
             start_kwargs["secret_names"] = merged_secret_names
         start_frame = session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**start_kwargs))
+        client_timeout = (
+            _client_exec_deadline(effective_timeout_float)
+            if effective_timeout_float is not None and effective_timeout_float > 0
+            else None
+        )
 
         stale_token: str | None = None
         for attempt in range(2):
@@ -181,17 +213,28 @@ class AsyncProcess:
                 stale_token=stale_token,
             )
             stub = session_pb2_grpc.SessionServiceStub(channel)
-            call = stub.Exec(metadata=(("authorization", f"Bearer {creds.token}"),))
+            call_kwargs: dict[str, Any] = {"metadata": (("authorization", f"Bearer {creds.token}"),)}
+            if client_timeout is not None:
+                call_kwargs["timeout"] = client_timeout
+            call = stub.Exec(**call_kwargs)
             try:
                 await call.write(start_frame)
-                return cls(call)
-            except grpc.aio.AioRpcError as exc:
+                return cls(
+                    call,
+                    manager=manager,
+                    sandbox=sandbox,
+                    replica=replica,
+                    token=creds.token,
+                    client_timeout=client_timeout,
+                )
+            except grpc_aio.AioRpcError as exc:
                 with contextlib.suppress(Exception):
                     call.cancel()
-                if attempt == 0 and _is_auth_error(exc):
+                if _is_auth_error(exc):
                     manager.invalidate(sandbox, replica, token=creds.token)
-                    stale_token = creds.token
-                    continue
+                    if attempt == 0:
+                        stale_token = creds.token
+                        continue
                 raise _from_rpc(exc) from None
             except BaseException:
                 with contextlib.suppress(Exception):
@@ -201,11 +244,32 @@ class AsyncProcess:
         raise SandboxStreamError("unauthenticated", "authentication failed after session refresh")
 
     async def _pump(self) -> None:
+        grpc, grpc_aio = require_grpc()
+        session_pb2, _ = require_proto()
+        received_any_frame = False
         try:
             while True:
-                frame = await self._call.read()
-                if frame == grpc.aio.EOF:
+                if self._client_deadline is not None:
+                    remaining = self._client_deadline - time.monotonic()
+                    if remaining <= 0:
+                        self._timed_out = True
+                        self._returncode = 124
+                        with contextlib.suppress(Exception):
+                            self._call.cancel()
+                        break
+                    try:
+                        frame = await asyncio.wait_for(self._call.read(), timeout=remaining)
+                    except asyncio.TimeoutError:
+                        self._timed_out = True
+                        self._returncode = 124
+                        with contextlib.suppress(Exception):
+                            self._call.cancel()
+                        break
+                else:
+                    frame = await self._call.read()
+                if frame == grpc_aio.EOF:
                     break
+                received_any_frame = True
                 which = frame.WhichOneof("frame")
                 if which == "data":
                     chunk = bytes(frame.data.chunk)
@@ -220,8 +284,13 @@ class AsyncProcess:
                     self._timed_out = bool(frame.exit_timed_out)
         except asyncio.CancelledError:
             raise
-        except grpc.aio.AioRpcError as exc:
-            if not self._killed:
+        except grpc_aio.AioRpcError as exc:
+            if not received_any_frame and _is_auth_error(exc) and self._manager is not None:
+                self._manager.invalidate(self._sandbox, self._replica, token=self._token)
+            if self._client_deadline is not None and exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
+                self._timed_out = True
+                self._returncode = 124
+            elif not self._killed:
                 self._error = _from_rpc(exc)
         finally:
             if self._returncode is None and (self._killed or self._error is None):
@@ -257,19 +326,21 @@ class AsyncProcess:
         raw = bytes(data)
         if not raw:
             return
+        _, grpc_aio = require_grpc()
+        session_pb2, _ = require_proto()
         async with self._write_lock:
             if self._stdin_closed:
                 raise BrokenPipeError("process stdin is already closed")
             try:
                 for offset in range(0, len(raw), _STDIN_CHUNK):
-                    await self._call.write(
-                        session_pb2.ExecClientFrame(stdin=raw[offset : offset + _STDIN_CHUNK])
-                    )
-            except grpc.aio.AioRpcError as exc:
+                    await self._call.write(session_pb2.ExecClientFrame(stdin=raw[offset : offset + _STDIN_CHUNK]))
+            except grpc_aio.AioRpcError as exc:
                 raise _from_rpc(exc) from None
 
     async def close_stdin(self) -> None:
         """Close the process's stdin (sending ``stdin_eof``)."""
+        _, grpc_aio = require_grpc()
+        session_pb2, _ = require_proto()
         async with self._write_lock:
             if self._stdin_closed:
                 return
@@ -277,7 +348,7 @@ class AsyncProcess:
             try:
                 await self._call.write(session_pb2.ExecClientFrame(stdin_eof=True))
                 await self._call.done_writing()
-            except (grpc.aio.AioRpcError, asyncio.InvalidStateError):
+            except (grpc_aio.AioRpcError, asyncio.InvalidStateError):
                 return
 
     async def wait(self, timeout: float | None = None) -> int:

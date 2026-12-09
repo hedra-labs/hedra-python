@@ -51,6 +51,7 @@ class _SyncLoopRunner:
 
     def __init__(self, on_close: Callable[[], Coroutine[Any, Any, None]] | None = None) -> None:
         self._lock = threading.Lock()
+        self._pid: int = os.getpid()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
@@ -61,19 +62,26 @@ class _SyncLoopRunner:
 
         def _atexit_close() -> None:
             inst = weak_self()
-            if inst is not None:
+            if inst is not None and inst._pid == os.getpid():
                 with contextlib.suppress(Exception):
                     inst.close()
 
         atexit.register(_atexit_close)
 
     def _ensure_started(self) -> asyncio.AbstractEventLoop:
+        current_pid = os.getpid()
         with self._lock:
+            if self._pid != current_pid:
+                raise RuntimeError(
+                    "sandbox sync runner cannot be used across os.fork(); "
+                    "create a new Hedra() client in the child process"
+                )
             if self._closed:
                 raise RuntimeError("sandbox sync runner has been closed")
             if self._loop is not None:
                 return self._loop
 
+            self._pid = current_pid
             loop = asyncio.new_event_loop()
             self._loop = loop
             self._ready.clear()
@@ -96,20 +104,41 @@ class _SyncLoopRunner:
 
     def run(self, coro: Coroutine[Any, Any, _T]) -> _T:
         """Execute ``coro`` on the background event loop and return its result."""
-        loop = self._ensure_started()
+        try:
+            loop = self._ensure_started()
+        except BaseException:
+            coro.close()
+            raise
         if self._thread is not None and threading.current_thread() is self._thread:
             coro.close()
             raise RuntimeError("cannot call synchronous sandbox method from inside its own event loop")
 
-        future = asyncio.run_coroutine_threadsafe(coro, loop)
+        finished = threading.Event()
+
+        async def _tracked() -> _T:
+            try:
+                return await coro
+            finally:
+                finished.set()
+
+        future = asyncio.run_coroutine_threadsafe(_tracked(), loop)
         try:
             return future.result()
         except KeyboardInterrupt:
             future.cancel()
+            # Let the coroutine's own cleanup (e.g. create's shielded terminate)
+            # finish while the httpx client is still open; a second Ctrl-C ends the wait.
+            finished.wait(timeout=30.0)
             raise
 
     def close(self) -> None:
         """Run async cleanup, stop the background event loop, and join its thread."""
+        if self._pid != os.getpid():
+            self._closed = True
+            self._loop = None
+            self._thread = None
+            self._on_close = None
+            return
         with self._lock:
             if self._closed:
                 return
@@ -260,9 +289,7 @@ class SyncSandboxFilesystem:
         recursive: bool = False,
         max_entries: int = 0,
     ) -> list[FileInfo]:
-        return self._runner.run(
-            self._inner.list_files(path, recursive=recursive, max_entries=max_entries)
-        )
+        return self._runner.run(self._inner.list_files(path, recursive=recursive, max_entries=max_entries))
 
     def read_bytes(self, path: str, *, offset: int = 0, length: int = 0) -> bytes:
         return self._runner.run(self._inner.read_bytes(path, offset=offset, length=length))
@@ -315,9 +342,7 @@ class SyncSandboxFilesystem:
         )
 
     def mkdir(self, path: str, *, create_parents: bool = True, mode: int = 0) -> FileInfo:
-        return self._runner.run(
-            self._inner.mkdir(path, create_parents=create_parents, mode=mode)
-        )
+        return self._runner.run(self._inner.mkdir(path, create_parents=create_parents, mode=mode))
 
     def remove(self, path: str, *, recursive: bool = False) -> None:
         self._runner.run(self._inner.remove(path, recursive=recursive))
@@ -600,7 +625,8 @@ class SyncSandbox:
         secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = None,
         timeout: int | None = None,
-        idle_timeout: int | None = None,
+        idle_timeout: int | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
         egress: Mapping[str, Any] | None = None,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
@@ -642,6 +668,7 @@ class SyncSandbox:
                 labels=labels,
                 timeout=timeout,
                 idle_timeout=idle_timeout,
+                stop_after_inactive_seconds=stop_after_inactive_seconds,
                 egress=egress,
                 block_network=block_network,
                 cidr_allowlist=cidr_allowlist,
@@ -685,7 +712,8 @@ class SyncSandbox:
         secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = None,
         timeout: int | None = None,
-        idle_timeout: int | None = None,
+        idle_timeout: int | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
         egress: Mapping[str, Any] | None = None,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
@@ -727,7 +755,8 @@ class SyncSandbox:
         secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = None,
         timeout: int | None = None,
-        idle_timeout: int | None = None,
+        idle_timeout: int | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
         egress: Mapping[str, Any] | None = None,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
@@ -769,7 +798,8 @@ class SyncSandbox:
         secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = None,
         timeout: int | None = None,
-        idle_timeout: int | None = None,
+        idle_timeout: int | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
         egress: Mapping[str, Any] | None = None,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
@@ -810,7 +840,8 @@ class SyncSandbox:
         secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = None,
         timeout: int | None = None,
-        idle_timeout: int | None = None,
+        idle_timeout: int | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
         egress: Mapping[str, Any] | None = None,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
@@ -854,6 +885,7 @@ class SyncSandbox:
                 labels=labels,
                 timeout=timeout,
                 idle_timeout=idle_timeout,
+                stop_after_inactive_seconds=stop_after_inactive_seconds,
                 egress=egress,
                 block_network=block_network,
                 cidr_allowlist=cidr_allowlist,
@@ -897,7 +929,8 @@ class SyncSandbox:
         secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = _UNSET,
         timeout: int | None = None,
-        idle_timeout: int | None = None,
+        idle_timeout: int | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
         egress: Mapping[str, Any] | None = _UNSET,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
@@ -938,7 +971,8 @@ class SyncSandbox:
         secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = _UNSET,
         timeout: int | None = None,
-        idle_timeout: int | None = None,
+        idle_timeout: int | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
         egress: Mapping[str, Any] | None = _UNSET,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
@@ -979,7 +1013,8 @@ class SyncSandbox:
         secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = _UNSET,
         timeout: int | None = None,
-        idle_timeout: int | None = None,
+        idle_timeout: int | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
         egress: Mapping[str, Any] | None = _UNSET,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
@@ -1019,7 +1054,8 @@ class SyncSandbox:
         secrets: Sequence[Secret | str] | None = None,
         labels: Mapping[str, str] | None = _UNSET,
         timeout: int | None = None,
-        idle_timeout: int | None = None,
+        idle_timeout: int | None = _UNSET,
+        stop_after_inactive_seconds: int | None = _UNSET,
         egress: Mapping[str, Any] | None = _UNSET,
         block_network: bool = False,
         cidr_allowlist: Sequence[str] | None = None,
@@ -1075,6 +1111,7 @@ class SyncSandbox:
                 labels=labels,
                 timeout=timeout,
                 idle_timeout=idle_timeout,
+                stop_after_inactive_seconds=stop_after_inactive_seconds,
                 egress=egress,
                 block_network=block_network,
                 cidr_allowlist=cidr_allowlist,
@@ -1231,9 +1268,7 @@ class SyncSandbox:
 
     @overload
     @classmethod
-    def delete_snapshot(
-        cls, *, snapshot_id: str, client: Hedra | None = None
-    ) -> None: ...
+    def delete_snapshot(cls, *, snapshot_id: str, client: Hedra | None = None) -> None: ...
 
     @classmethod
     def delete_snapshot(
@@ -1308,9 +1343,9 @@ class SyncSandbox:
 
     # ------------------------------------------------------------ lifecycle
 
-    def refresh(self) -> SyncSandbox:
+    def refresh(self, *, wait_seconds: float | None = None) -> SyncSandbox:
         """Reload the sandbox state from ``GET /sandboxes/{id}``."""
-        self._runner.run(self._inner.refresh())
+        self._runner.run(self._inner.refresh(wait_seconds=wait_seconds))
         return self
 
     def poll(self) -> str | None:
@@ -1452,9 +1487,7 @@ class SyncSandbox:
         poll_interval: float = 0.5,
     ) -> None:
         """Stop the sandbox via ``POST /sandboxes/{id}/stop`` (idempotent on 404)."""
-        self._runner.run(
-            self._inner.terminate(wait=wait, timeout=timeout, poll_interval=poll_interval)
-        )
+        self._runner.run(self._inner.terminate(wait=wait, timeout=timeout, poll_interval=poll_interval))
 
     def stop(
         self,
@@ -1557,10 +1590,7 @@ class SyncSandbox:
             elif hasattr(stdin, "__iter__"):
                 async_stdin = _bridge_sync_stdin(stdin)
             else:
-                raise TypeError(
-                    "stdin must be str, bytes, or an Iterable of bytes, "
-                    f"not {type(stdin).__name__}"
-                )
+                raise TypeError(f"stdin must be str, bytes, or an Iterable of bytes, not {type(stdin).__name__}")
 
         return self._runner.run(
             self._inner.exec(
@@ -1838,12 +1868,26 @@ class SyncSandbox:
         return f"<SyncSandbox id={self.id!r} name={self.name!r} status={self.status!r}>"
 
 
+_default_sync_client: Hedra | None = None
+_default_sync_client_pid: int | None = None
+_default_sync_client_lock = threading.Lock()
+
+
 def _resolve_sync_client(client: Hedra | None) -> Hedra:
+    """Reuse one process-wide default ``Hedra()`` (reset across ``os.fork()``)
+    so each no-client call does not start its own loop thread and HTTP pool.
+    """
+    global _default_sync_client, _default_sync_client_pid
     if client is not None:
         return client
-    from ..client import Hedra
+    current_pid = os.getpid()
+    with _default_sync_client_lock:
+        if _default_sync_client is None or _default_sync_client_pid != current_pid:
+            from ..client import Hedra
 
-    return Hedra()
+            _default_sync_client = Hedra()
+            _default_sync_client_pid = current_pid
+        return _default_sync_client
 
 
 def _resolve_sync_client_and_id(
@@ -1866,7 +1910,12 @@ def _get_sync_bridge(client: Hedra) -> tuple[_SyncLoopRunner, AsyncHedra]:
     return client._get_sandbox_sync_bridge()
 
 
+# Primary top-level handle alias following repo convention (Hedra/Sandbox = sync,
+# AsyncHedra/AsyncSandbox = async).
+Sandbox = SyncSandbox
+
 __all__ = [
+    "Sandbox",
     "SyncPortForward",
     "SyncProcess",
     "SyncProcessStream",
