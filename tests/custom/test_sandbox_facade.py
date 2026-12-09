@@ -16,25 +16,28 @@ import grpc.aio  # type: ignore[import-untyped]
 import httpx
 import pytest
 
-from hedra import AsyncHedra, Image, Sandbox, SandboxBuildError
+import hedra
+import hedra.client
+from hedra import AsyncHedra, AsyncSandbox, Image, SandboxBuildError
 from hedra.client import (
-    Image as ClientImage,
+    AsyncSandbox as ClientAsyncSandbox,
 )
 from hedra.client import (
-    Sandbox as ClientSandbox,
+    Image as ClientImage,
 )
 from hedra.client import (
     SandboxBuildError as ClientSandboxBuildError,
 )
 from hedra.sandbox_stream import (
+    AsyncSandbox as StreamAsyncSandbox,
+)
+from hedra.sandbox_stream import (
     ExecResult,
+    Sandbox,
     SandboxStreamError,
 )
 from hedra.sandbox_stream import (
     Image as StreamImage,
-)
-from hedra.sandbox_stream import (
-    Sandbox as StreamSandbox,
 )
 from hedra.sandbox_stream import (
     SandboxBuildError as StreamSandboxBuildError,
@@ -195,9 +198,13 @@ async def grpc_broker() -> AsyncIterator[tuple[str, _FacadeSessionServicer]]:
 
 def test_public_exports_consistent() -> None:
     assert Image is ClientImage is StreamImage
-    assert Sandbox is ClientSandbox is StreamSandbox
+    assert AsyncSandbox is ClientAsyncSandbox is StreamAsyncSandbox is Sandbox
     assert SandboxBuildError is ClientSandboxBuildError is StreamSandboxBuildError
     assert issubclass(SandboxBuildError, SandboxStreamError)
+    # Top-level hedra and hedra.client do NOT export `Sandbox` so Fern can generate
+    # `hedra.types.Sandbox` without collision.
+    assert "Sandbox" not in hedra.__all__
+    assert "Sandbox" not in hedra.client.__all__
 
 
 # ------------------------------------------------------------------ Image tests
@@ -488,7 +495,7 @@ async def test_sandbox_create_payload_options_and_validation() -> None:
     )
 
     # 1. Single GPU + flat resources + block_network + spot + idle default True + omitted name
-    sb1 = await Sandbox.create(
+    sb1 = await AsyncSandbox.create(
         client,
         image="python:3.12-slim",
         gpu="h100:1",
@@ -677,7 +684,7 @@ async def test_sandbox_end_to_end_context_manager_exec_cp_port_forward_and_termi
     img = Image.debian_slim("3.12").run_commands("echo built")
 
     try:
-        async with Sandbox.create(client, image=img, gpu="h100:1", poll_interval=0.01) as sb:
+        async with AsyncSandbox.create(client, image=img, gpu="h100:1", poll_interval=0.01) as sb:
             assert sb.id == "sandbox_e2e"
             assert sb.status == "active"
             assert sb.url == "https://e2e-box.hedra.internal"
@@ -729,9 +736,9 @@ async def test_sandbox_end_to_end_context_manager_exec_cp_port_forward_and_termi
             ]
 
             # 5. from_id and list
-            fetched = await Sandbox.from_id(client, "sandbox_e2e")
+            fetched = await AsyncSandbox.from_id(client, "sandbox_e2e")
             assert fetched.id == "sandbox_e2e"
-            listed = await Sandbox.list(client)
+            listed = await AsyncSandbox.list(client)
             assert [s.id for s in listed] == ["sandbox_e2e"]
 
         # Context manager exit called terminate()
@@ -797,8 +804,8 @@ async def test_sandbox_create_wait_cancellation_stops_sandbox_and_failure_raises
     assert "image pull failed" in exc_info.value.message
 
 
-async def _await_create(client: AsyncHedra) -> Sandbox:
-    return await Sandbox.create(client, image="python:3.12-slim", poll_interval=0.02)
+async def _await_create(client: AsyncHedra) -> AsyncSandbox:
+    return await AsyncSandbox.create(client, image="python:3.12-slim", poll_interval=0.02)
 
 
 async def test_generated_sandboxes_client_hooks_used_when_present() -> None:

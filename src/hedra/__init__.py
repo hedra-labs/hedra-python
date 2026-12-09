@@ -1342,7 +1342,7 @@ if typing.TYPE_CHECKING:
     from . import billing, files, jobs, keys, log_drains, models, run_a_model, tokens, webhooks
     from ._default_clients import DefaultAioHttpClient, DefaultAsyncHttpxClient
     from .client import AsyncHedra, Hedra
-    from .sandbox_stream import Image, Sandbox, SandboxBuildError
+    from .sandbox_stream import AsyncSandbox, Image, SandboxBuildError
     from .environment import HedraEnvironment
     from .jobs import JobsStreamResponse
     from .version import __version__
@@ -1358,6 +1358,7 @@ _dynamic_imports: typing.Dict[str, str] = {
     "ApiKeyKind": ".types",
     "ApiKeyScope": ".types",
     "AsyncHedra": ".client",
+    "AsyncSandbox": ".sandbox_stream",
     "BadRequestError": ".errors",
     "BalanceResponse": ".types",
     "BillingError": ".types",
@@ -2660,7 +2661,6 @@ _dynamic_imports: typing.Dict[str, str] = {
     "OutputStatus": ".types",
     "PaymentRequiredError": ".errors",
     "ResultResponse": ".types",
-    "Sandbox": ".sandbox_stream",
     "SandboxBuildError": ".sandbox_stream",
     "SandboxCreator": ".types",
     "ServiceUnavailableError": ".errors",
@@ -2737,6 +2737,7 @@ __all__ = [
     "ApiKeyKind",
     "ApiKeyScope",
     "AsyncHedra",
+    "AsyncSandbox",
     "BadRequestError",
     "BalanceResponse",
     "BillingError",
@@ -4039,7 +4040,6 @@ __all__ = [
     "OutputStatus",
     "PaymentRequiredError",
     "ResultResponse",
-    "Sandbox",
     "SandboxBuildError",
     "SandboxCreator",
     "ServiceUnavailableError",

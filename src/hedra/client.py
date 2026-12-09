@@ -17,12 +17,12 @@ from .core.logging import LogConfig, Logger
 from .environment import HedraEnvironment
 from .sandbox_stream import (
     AsyncPortForward,
+    AsyncSandbox,
     AsyncSandboxSessionManager,
     AsyncSandboxStream,
     AsyncTTYSession,
     ExecResult,
     Image,
-    Sandbox,
     SandboxBuildError,
     SandboxDisconnectedError,
     SandboxStreamError,
@@ -34,13 +34,13 @@ from .sandbox_stream.sandbox import _SandboxCreateContext
 __all__ = [
     "AsyncHedra",
     "AsyncPortForward",
+    "AsyncSandbox",
     "AsyncSandboxSessionManager",
     "AsyncSandboxStream",
     "AsyncTTYSession",
     "ExecResult",
     "Hedra",
     "Image",
-    "Sandbox",
     "SandboxBuildError",
     "SandboxDisconnectedError",
     "SandboxStreamError",
@@ -238,12 +238,12 @@ class AsyncHedra(AsyncBaseHedra):
         force_build: bool = False,
         idempotency_key: typing.Optional[str] = None,
     ) -> _SandboxCreateContext:
-        """Create a sandbox (delegating to ``Sandbox.create(self, ...)``).
+        """Create a sandbox (delegating to ``AsyncSandbox.create(self, ...)``).
 
         Supports both ``await client.create_sandbox(...)`` and
         ``async with client.create_sandbox(...) as sb:``.
         """
-        return Sandbox.create(
+        return AsyncSandbox.create(
             self,
             image=image,
             name=name,

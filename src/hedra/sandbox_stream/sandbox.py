@@ -1,4 +1,4 @@
-"""Modal-style async ``Sandbox`` handle built on ``AsyncHedra`` and ``AsyncSandboxStream``."""
+"""Modal-style async ``AsyncSandbox`` handle built on ``AsyncHedra`` and ``AsyncSandboxStream``."""
 
 from __future__ import annotations
 
@@ -42,22 +42,22 @@ def _format_utc_iso(dt: datetime) -> str:
 
 
 class _SandboxCreateContext:
-    """Awaitable and async context manager returned by ``Sandbox.create`` / ``AsyncHedra.create_sandbox``.
+    """Awaitable and async context manager returned by ``AsyncSandbox.create`` / ``AsyncHedra.create_sandbox``.
 
     Supports all three ergonomic forms:
-    - ``sb = await Sandbox.create(client, ...)``
-    - ``async with Sandbox.create(client, ...) as sb:``
-    - ``async with await Sandbox.create(client, ...) as sb:``
+    - ``sb = await AsyncSandbox.create(client, ...)``
+    - ``async with AsyncSandbox.create(client, ...) as sb:``
+    - ``async with await AsyncSandbox.create(client, ...) as sb:``
     """
 
-    def __init__(self, coro: Coroutine[Any, Any, Sandbox]) -> None:
+    def __init__(self, coro: Coroutine[Any, Any, AsyncSandbox]) -> None:
         self._coro = coro
-        self._sandbox: Sandbox | None = None
+        self._sandbox: AsyncSandbox | None = None
 
-    def __await__(self) -> Generator[Any, None, Sandbox]:
+    def __await__(self) -> Generator[Any, None, AsyncSandbox]:
         return self._coro.__await__()
 
-    async def __aenter__(self) -> Sandbox:
+    async def __aenter__(self) -> AsyncSandbox:
         self._sandbox = await self._coro
         return await self._sandbox.__aenter__()
 
@@ -71,10 +71,10 @@ class _SandboxCreateContext:
             await self._sandbox.__aexit__(exc_type, exc_val, exc_tb)
 
 
-class Sandbox:
+class AsyncSandbox:
     """High-level async handle for a Hedra sandbox lifecycle and gRPC streams.
 
-    Supports ``async with await Sandbox.create(client, ...) as sb:`` to ensure
+    Supports ``async with AsyncSandbox.create(client, ...) as sb:`` to ensure
     the sandbox is terminated on context exit.
     """
 
@@ -125,8 +125,8 @@ class Sandbox:
     ) -> _SandboxCreateContext:
         """Create a sandbox (building ``Image`` first if needed) and optionally wait until active.
 
-        Supports both ``await Sandbox.create(client, ...)`` and
-        ``async with Sandbox.create(client, ...) as sb:``.
+        Supports both ``await AsyncSandbox.create(client, ...)`` and
+        ``async with AsyncSandbox.create(client, ...) as sb:``.
         When ``name`` is omitted, ``POST /sandboxes`` auto-generates a name.
         ``gpu`` may be a single shape (``"h100:1"``) or an ordered fallback list
         (``["h100:1", "a100:1"]``, mapped to ``gpu`` + ``gpu_fallbacks``).
@@ -192,7 +192,7 @@ class Sandbox:
         poll_interval: float = 1.0,
         force_build: bool = False,
         idempotency_key: str | None = None,
-    ) -> Sandbox:
+    ) -> AsyncSandbox:
         if isinstance(image, Image):
             image_ref = await image.build(client, force=force_build)
         elif isinstance(image, str) and image.strip():
@@ -303,13 +303,13 @@ class Sandbox:
         sandbox_id: str,
         *,
         replica: int = 0,
-    ) -> Sandbox:
-        """Fetch an existing sandbox by id or name and return a ``Sandbox`` handle."""
+    ) -> AsyncSandbox:
+        """Fetch an existing sandbox by id or name and return an ``AsyncSandbox`` handle."""
         data = await _get_sandbox_request(client, sandbox_id)
         return cls(client, data, replica=replica)
 
     @classmethod
-    async def list(cls, client: AsyncHedra) -> list[Sandbox]:
+    async def list(cls, client: AsyncHedra) -> list[AsyncSandbox]:
         """List sandboxes visible to the client's API key."""
         items = await _list_sandboxes_request(client)
         return [cls(client, item) for item in items]
@@ -364,7 +364,7 @@ class Sandbox:
 
     # ------------------------------------------------------------ lifecycle
 
-    async def refresh(self) -> Sandbox:
+    async def refresh(self) -> AsyncSandbox:
         """Reload the sandbox state from ``GET /sandboxes/{id}``."""
         self._data = await _get_sandbox_request(self._client, self.id)
         return self
@@ -374,7 +374,7 @@ class Sandbox:
         *,
         timeout: float = 600.0,
         poll_interval: float = 1.0,
-    ) -> Sandbox:
+    ) -> AsyncSandbox:
         """Poll ``GET /sandboxes/{id}`` until ``status == "active"``."""
         deadline = time.monotonic() + timeout
         while True:
@@ -404,7 +404,7 @@ class Sandbox:
             await asyncio.sleep(min(poll_interval, remaining))
             await self.refresh()
 
-    async def set_ttl(self, ttl_ends_at: datetime | None) -> Sandbox:
+    async def set_ttl(self, ttl_ends_at: datetime | None) -> AsyncSandbox:
         """Update or clear the sandbox's end time via ``PATCH /sandboxes/{id}``."""
         formatted = _format_utc_iso(ttl_ends_at) if ttl_ends_at is not None else None
         self._data = await _update_sandbox_request(self._client, self.id, ttl_ends_at=formatted)
@@ -507,7 +507,7 @@ class Sandbox:
 
     # ------------------------------------------------------------ context manager
 
-    async def __aenter__(self) -> Sandbox:
+    async def __aenter__(self) -> AsyncSandbox:
         return self
 
     async def __aexit__(
@@ -519,7 +519,7 @@ class Sandbox:
         await self.terminate()
 
     def __repr__(self) -> str:
-        return f"<Sandbox id={self.id!r} name={self.name!r} status={self.status!r}>"
+        return f"<AsyncSandbox id={self.id!r} name={self.name!r} status={self.status!r}>"
 
 
 # ------------------------------------------------------------------ REST wrappers
@@ -601,4 +601,8 @@ async def _stop_sandbox_request(client: Any, sandbox_id: str) -> dict[str, Any]:
     return _to_dict(data)
 
 
-__all__ = ["Sandbox"]
+# Backwards-compatible alias inside hedra.sandbox_stream only (top-level `hedra`
+# exports `AsyncSandbox` so it never collides with generated `hedra.types.Sandbox`).
+Sandbox = AsyncSandbox
+
+__all__ = ["AsyncSandbox", "Sandbox"]

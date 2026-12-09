@@ -7,7 +7,7 @@ from .errors import (
     SandboxUnreachableError,
 )
 from .image import Image
-from .sandbox import Sandbox
+from .sandbox import AsyncSandbox, Sandbox
 from .session import (
     AsyncSandboxSessionManager,
     SessionCredentials,
@@ -23,6 +23,7 @@ from .stream import (
 
 __all__ = [
     "AsyncPortForward",
+    "AsyncSandbox",
     "AsyncSandboxSessionManager",
     "AsyncSandboxStream",
     "AsyncTTYSession",
