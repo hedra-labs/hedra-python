@@ -1,4 +1,4 @@
-"""Modal-style ``Volume`` handle and out-of-band Tigris file I/O (aligned with ``hedra-compute#1314`` + ``diffusion#9539``)."""
+"""Modal-style ``Volume`` handle and out-of-band persistent volume file I/O."""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ def _validate_mount_path(path: str) -> str:
 
 
 def _normalize_volume_file_path(remote_path: str) -> str:
-    """Validate and canonicalize a relative POSIX path inside a volume (matching ``hedra-compute#1314``)."""
+    """Validate and canonicalize a relative POSIX path inside a volume."""
     if not isinstance(remote_path, str):
         raise ValueError("volume file path must be a string")
     if "\\" in remote_path or _CONTROL_OR_SEP_RE.search(remote_path):
@@ -133,7 +133,10 @@ def _map_unimplemented(
     if status == 404:
         if allow_domain_not_found and exc.code == "not_found":
             msg_lower = exc.message.lower()
-            if not any(tok in msg_lower for tok in ("unhandled", "not enabled", "disabled")):
+            if not any(
+                tok in msg_lower
+                for tok in ("unhandled", "not enabled", "disabled", "are not available", "is not available")
+            ):
                 return exc
         return SandboxStreamError(
             "unimplemented",
@@ -241,7 +244,7 @@ def _commit_from_dict(data: Mapping[str, Any]) -> VolumeCommit:
 
 
 class Volume:
-    """Mountable persistent volume handle aligned with ``hedra-compute#1314`` Tigris Volumes."""
+    """Mountable persistent volume handle."""
 
     def __init__(
         self,
@@ -483,7 +486,12 @@ class Volume:
 
             items = dumped.get("data")
             if not isinstance(items, list):
-                items = dumped.get("volumes", [])
+                items = dumped.get("volumes")
+            if not isinstance(items, list):
+                raise SandboxStreamError(
+                    "unimplemented",
+                    "sandbox volumes API (GET /sandboxes/volumes) is not enabled on this server",
+                )
             for item in items:
                 item_dict = _to_dict(item)
                 results.append(cls(str(item_dict["name"]), data=item_dict, client=resolved))
@@ -510,7 +518,7 @@ class Volume:
                 raise _map_unimplemented(exc, f"DELETE /sandboxes/volumes/{self._name}") from None
             if status == 404 and exc.code == "internal":
                 raise _map_unimplemented(exc, f"DELETE /sandboxes/volumes/{self._name}") from None
-            if exc.code == "not_found" or status == 404:
+            if exc.code == "not_found" or (status == 404 and exc.code != "unimplemented"):
                 return
             raise
 
@@ -554,28 +562,38 @@ class Volume:
         """List files stored in this volume via ``GET /sandboxes/volumes/{name}/files``."""
         if not path or not path.startswith("/"):
             raise ValueError(f"path must start with '/': {path!r}")
+        if generation is not None:
+            raise ValueError("list_files(generation=...) is not supported by GET /files")
         resolved = _resolve_async_client(client or self._client)
         raw = _generated_sandboxes_client(resolved)
         fn = getattr(raw, "list_volume_files", None)
         quoted = urllib.parse.quote(self._name, safe="")
+
+        stripped = path.strip("/")
+        prefix = f"{stripped}/" if stripped else ""
+
+        def _keep_entry(entry: VolumeFileEntry) -> bool:
+            if recursive:
+                return True
+            rel = entry.path.lstrip("/")
+            if prefix and rel.startswith(prefix):
+                rel = rel[len(prefix) :]
+            return "/" not in rel
 
         results: list[VolumeFileEntry] = []
         seen_cursors: set[str] = set()
         cursor: str | None = None
 
         while True:
-            params: dict[str, Any] = {"path": path}
-            if recursive:
-                params["recursive"] = True
-            if generation is not None:
-                params["generation"] = generation
+            params: dict[str, Any] = {"prefix": prefix}
             if cursor is not None:
-                params["cursor"] = cursor
+                params["after"] = cursor
             try:
                 if callable(fn):
                     resp = await fn(self._name, **params)
                     if isinstance(resp, list):
-                        return [_entry_from_dict(_to_dict(item)) for item in resp]
+                        entries = [_entry_from_dict(_to_dict(item)) for item in resp]
+                        return [e for e in entries if _keep_entry(e)]
                     dumped = _to_dict(resp)
                 else:
                     _, data = await _api_request(
@@ -585,7 +603,8 @@ class Volume:
                         params=params,
                     )
                     if isinstance(data, list):
-                        return [_entry_from_dict(_to_dict(item)) for item in data]
+                        entries = [_entry_from_dict(_to_dict(item)) for item in data]
+                        return [e for e in entries if _keep_entry(e)]
                     dumped = _to_dict(data)
             except SandboxStreamError as exc:
                 raise _map_unimplemented(
@@ -596,8 +615,14 @@ class Volume:
             if not isinstance(items, list):
                 items = dumped.get("data")
             if not isinstance(items, list):
-                items = dumped.get("entries", [])
-            results.extend(_entry_from_dict(_to_dict(item)) for item in items)
+                items = dumped.get("entries")
+            if not isinstance(items, list):
+                raise SandboxStreamError(
+                    "unimplemented",
+                    f"sandbox volumes API (GET /sandboxes/volumes/{self._name}/files) is not enabled on this server",
+                )
+            entries = [_entry_from_dict(_to_dict(item)) for item in items]
+            results.extend(e for e in entries if _keep_entry(e))
 
             next_cursor = dumped.get("next") or dumped.get("next_cursor")
             if not next_cursor or not isinstance(next_cursor, str) or next_cursor in seen_cursors:

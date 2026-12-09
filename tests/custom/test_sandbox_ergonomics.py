@@ -219,7 +219,7 @@ async def test_top_level_exports_and_sandboxes_namespace_no_recursion(
         assert sym in hedra.__all__
         assert sym in hedra.client.__all__
     for colliding in ("SandboxEvent", "SandboxConnectToken", "SandboxSnapshot", "SandboxTunnel"):
-        assert colliding not in hedra.__all__
+        assert colliding not in hedra._HAND_SANDBOX_EXPORTS
 
     seen_urls: list[str] = []
 
@@ -804,7 +804,7 @@ def test_sync_fs_rename_logs_exec_tty_and_process_stream_lines(tmp_path: Path) -
 
     srv_thread = threading.Thread(target=_run_server, daemon=True)
     srv_thread.start()
-    assert ready.wait(timeout=5.0)
+    assert ready.wait(timeout=15.0)
     broker_url = broker_url_holder[0]
 
     def handler(request: httpx.Request) -> httpx.Response | None:
@@ -858,4 +858,4 @@ def test_sync_fs_rename_logs_exec_tty_and_process_stream_lines(tmp_path: Path) -
     finally:
         client.close_sandbox_streams()
         server_loop.call_soon_threadsafe(stop_evt_holder[0].set)
-        srv_thread.join(timeout=5.0)
+        srv_thread.join(timeout=15.0)

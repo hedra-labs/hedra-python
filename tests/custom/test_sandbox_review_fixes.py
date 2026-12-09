@@ -24,8 +24,6 @@ import grpc.aio  # type: ignore[import-untyped]
 import httpx
 import pytest
 
-import hedra
-import hedra.client
 from hedra import AsyncHedra, AsyncSandbox, Hedra, Secret, SyncSandbox
 from hedra.sandbox_stream import (
     AsyncSandboxSessionManager,
@@ -200,6 +198,13 @@ async def test_create_cancel_mid_post_recovers_and_stops_leaked_sandbox() -> Non
                 post_started.set()
                 # Simulate slow `up` window during which caller cancels
                 await asyncio.sleep(10.0)
+            if post_count in (2, 3):
+                # Real server behavior: answers 409 in-progress while POST #1 is still committing
+                return httpx.Response(
+                    409,
+                    headers={"Retry-After": "0.02"},
+                    json={"error": {"code": "ALREADY_IN_PROGRESS", "message": "sandbox creation in progress"}},
+                )
             return httpx.Response(
                 201,
                 json={"id": "sb_leaked_mid_post", "name": "slow", "status": "active"},
@@ -224,9 +229,9 @@ async def test_create_cancel_mid_post_recovers_and_stops_leaked_sandbox() -> Non
     with pytest.raises(asyncio.CancelledError):
         await task
 
-    # Recovery replayed with the SAME Idempotency-Key and stopped the leaked sandbox!
-    assert len(seen_keys) == 2
-    assert seen_keys[0] == seen_keys[1]
+    # Recovery replayed through 409 in-progress with the SAME Idempotency-Key and stopped the leaked sandbox!
+    assert len(seen_keys) == 4
+    assert len(set(seen_keys)) == 1
     assert stopped_ids == ["sb_leaked_mid_post"]
 
 
@@ -427,7 +432,7 @@ async def test_queue_writer_retries_concurrent_futures_timeout_error_r7() -> Non
 
 
 class _HangingExecServicer(session_pb2_grpc.SessionServiceServicer):
-    """Simulates a pre-#1485 broker that ignores ExecStart.timeout_seconds and never exits."""
+    """Simulates a legacy broker that ignores ExecStart.timeout_seconds and never exits."""
 
     def __init__(self) -> None:
         self.cancelled_count = 0
@@ -464,14 +469,14 @@ async def test_client_side_timeout_enforcement_for_exec_spawn_and_tty_r8() -> No
     stream = AsyncSandboxStream(mgr, "sb_hang")
     try:
         # 1. exec(timeout=0.15) enforces client-side deadline and returns timed_out=True
-        res = await asyncio.wait_for(stream.exec(["sleep", "999"], timeout=0.15), timeout=3.0)
+        res = await asyncio.wait_for(stream.exec(["sleep", "999"], timeout=0.15), timeout=5.0)
         assert res.timed_out is True
         assert res.exit_code == 124
         assert res.stdout == b"partial"
 
         # 2. spawn(timeout=0.15) enforces client-side deadline and sets proc.timed_out=True
         async with await stream.spawn(["sleep", "999"], timeout=0.15) as proc:
-            rc = await asyncio.wait_for(proc.wait(), timeout=3.0)
+            rc = await asyncio.wait_for(proc.wait(), timeout=5.0)
             assert rc == 124
             assert proc.timed_out is True
             assert await proc.stdout.read() == b"partial"
@@ -541,14 +546,59 @@ async def test_exec_and_spawn_refuse_renamed_named_secret_r22() -> None:
 # ------------------------------------------------------------------ 7. Windows path traversal (R9) + bsdtar NUL padding (T2s1) + T2 totals/leaf-symlink
 
 
-def test_cp_from_rejects_windows_backslash_drive_and_traversal_on_all_platforms_r9(
+def test_cp_from_rejects_windows_backslash_drive_and_traversal_and_allows_posix_names_r9_nf4(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # 1. On POSIX, '..' and NUL and absolute paths are rejected, while legal POSIX names with ':' or '\' pass (N-F4).
+    for bad in ("results/../../escape.txt", "/etc/passwd", "results/bad\x00name"):
+        with pytest.raises(SandboxStreamError) as exc_info:
+            _local_name(bad, "results", "results")
+        assert exc_info.value.code == "invalid_argument"
+
+    for good in (
+        "results/a:b.txt",
+        "results/C:foo",
+        "results/dosdevices/c:",
+        r"results/dev-disk-by\x2duuid.device",
+    ):
+        mapped = _local_name(good, "results", "results")
+        assert mapped == good
+
+    # End-to-end POSIX extraction of legal ':' and '\' filenames succeeds on POSIX
+    if os.sep == "/":
+        buf_ok = io.BytesIO()
+        with tarfile.open(fileobj=buf_ok, mode="w") as tf:
+            for member_name, payload in (
+                ("results/a:b.txt", b"colon"),
+                ("results/C:foo", b"drive-like"),
+                (r"results/dev-disk-by\x2duuid.device", b"systemd"),
+            ):
+                ti = tarfile.TarInfo(name=member_name)
+                ti.size = len(payload)
+                tf.addfile(ti, io.BytesIO(payload))
+        q_ok: queue.Queue[bytes | Any] = queue.Queue()
+        q_ok.put(buf_ok.getvalue())
+        q_ok.put(None)
+        dest_ok = tmp_path / "posix_ok"
+        dest_ok.mkdir()
+        _extract_tar(_QueueReader(q_ok), str(dest_ok), "results", "results", umask=0o022)
+        assert (dest_ok / "results" / "a:b.txt").read_bytes() == b"colon"
+        assert (dest_ok / "results" / "C:foo").read_bytes() == b"drive-like"
+        assert (dest_ok / "results" / r"dev-disk-by\x2duuid.device").read_bytes() == b"systemd"
+
+    # 2. Under a Windows/ntpath model, backslashes, drive prefixes, and NTFS streams are rejected (R9).
+    import ntpath
+
+    monkeypatch.setattr(os, "sep", "\\")
+    monkeypatch.setattr(os, "altsep", "/")
+    monkeypatch.setattr(os.path, "splitdrive", ntpath.splitdrive)
     for bad in (
         r"results\..\..\..\evil.bat",
         r"results/..\..\..\evil.bat",
         "results/C:\\x.bat",
         "results/C:evil.bat",
+        "results/a:stream",
         "results/sub\\..\\..\\up",
         "results/../../escape.txt",
         "/etc/passwd",
@@ -557,12 +607,12 @@ def test_cp_from_rejects_windows_backslash_drive_and_traversal_on_all_platforms_
             _local_name(bad, "results", "results")
         assert exc_info.value.code == "invalid_argument"
 
-    for bad_rel in (r"sub\..\evil", "C:evil", "sub/C:\\evil", "a/../b"):
+    for bad_rel in (r"sub\..\evil", "C:evil", "sub/C:\\evil", "a:stream", "a/../b"):
         with pytest.raises(SandboxStreamError) as exc_info2:
             _safe_join(str(tmp_path), bad_rel)
         assert exc_info2.value.code == "invalid_argument"
 
-    # End-to-end _extract_tar with malicious backslash archive member
+    # End-to-end _extract_tar with malicious backslash archive member under Windows model
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tf:
         info = tarfile.TarInfo(name=r"results/..\..\evil.bat")
@@ -678,12 +728,18 @@ def test_r5_helpers_ignore_fern_generated_sandboxes_property() -> None:
 
 
 def test_r6_and_r6b_top_level_exports() -> None:
+    import hedra.types
+
     assert hedra.Sandbox is SyncSandbox
     assert hedra.client.Sandbox is SyncSandbox
+    generated_types = set(hedra.types.__all__)
     for colliding in ("SandboxEvent", "SandboxConnectToken", "SandboxSnapshot", "SandboxTunnel"):
-        assert colliding not in hedra.__all__
-        assert not hasattr(hedra, colliding)
+        # Hand-owned exports never claim these 4 DTO names (safe both before and after generated types include them).
+        assert colliding not in hedra._HAND_SANDBOX_EXPORTS
         assert hasattr(hedra.sandbox_stream, colliding)
+        if colliding not in generated_types:
+            assert colliding not in hedra.__all__
+            assert not hasattr(hedra, colliding)
 
 
 def test_s1r1_hand_sandbox_exports_do_not_overlap_generated_hedra_types() -> None:
@@ -696,6 +752,6 @@ def test_s1r1_hand_sandbox_exports_do_not_overlap_generated_hedra_types() -> Non
     overlap = sorted(hand_exports & generated_types)
     assert not overlap, (
         "Hand-owned sandbox export(s) overlap generated hedra.types; "
-        "add an x-fern-type-name rename in fern-config's fern/openapi/overrides-sdk.yml. "
+        "rename the conflicting generated type or remove it from _HAND_SANDBOX_EXPORTS. "
         f"Overlapping names: {overlap}"
     )

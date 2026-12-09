@@ -86,19 +86,17 @@ class SandboxBuildError(SandboxStreamError):
         self.log_tail: str | None = log_tail
 
 
-def _from_rpc(exc: grpc.aio.AioRpcError) -> SandboxStreamError:
-    """Decode a ``grpc.aio.AioRpcError`` into a ``SandboxStreamError``.
-
-    Extracts ``google.rpc.ErrorInfo`` with ``domain == "sandbox.hedra.dev"``
-    from the ``grpc-status-details-bin`` trailing metadata when present.
-    """
+def _from_rpc_parts(
+    code: Any,
+    message: str = "",
+    trailing: Any = None,
+) -> SandboxStreamError:
+    """Decode gRPC status code, details message, and trailing metadata into a ``SandboxStreamError``."""
     grpc, _ = require_grpc()
     status_pb2, DecodeError = require_status_pb2()
     reason = ""
     metadata: dict[str, Any] | None = None
-    message = exc.details() or ""
 
-    trailing = exc.trailing_metadata()
     if trailing:
         for key, value in trailing:
             if key != "grpc-status-details-bin":
@@ -130,7 +128,6 @@ def _from_rpc(exc: grpc.aio.AioRpcError) -> SandboxStreamError:
     if reason:
         return SandboxStreamError(reason, message, details=metadata)
 
-    code = exc.code()
     if code == grpc.StatusCode.UNAVAILABLE:
         return SandboxUnreachableError(
             f"the broker is unreachable: {message}" if message else "the broker is unreachable"
@@ -162,10 +159,20 @@ def _from_rpc(exc: grpc.aio.AioRpcError) -> SandboxStreamError:
     return SandboxStreamError("internal", f"{code_name}: {message}" if message else code_name)
 
 
+def _from_rpc(exc: grpc.aio.AioRpcError) -> SandboxStreamError:
+    """Decode a ``grpc.aio.AioRpcError`` into a ``SandboxStreamError``.
+
+    Extracts ``google.rpc.ErrorInfo`` with ``domain == "sandbox.hedra.dev"``
+    from the ``grpc-status-details-bin`` trailing metadata when present.
+    """
+    return _from_rpc_parts(exc.code(), exc.details() or "", exc.trailing_metadata())
+
+
 __all__ = [
     "SandboxBuildError",
     "SandboxDisconnectedError",
     "SandboxStreamError",
     "SandboxUnreachableError",
     "_from_rpc",
+    "_from_rpc_parts",
 ]

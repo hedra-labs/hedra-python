@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fnmatch
+import functools
 import gzip
 import hashlib
 import importlib.util
@@ -157,6 +158,10 @@ def _check_remote_path(remote_path: Any) -> str:
     cleaned = _check_text(remote_path, "remote_path").strip()
     if not cleaned:
         raise ValueError("remote_path must be a non-empty string")
+    if "$" in cleaned:
+        raise ValueError(
+            f"remote_path must not contain '$' (Dockerfile COPY expands environment variables): {remote_path!r}"
+        )
     return cleaned
 
 
@@ -196,8 +201,92 @@ def _parse_dockerignore(root: Path) -> list[tuple[bool, str]]:
     return _parse_ignore_patterns(ignore_path.read_text(encoding="utf-8", errors="replace").splitlines())
 
 
+def _glob_segment_to_regex(seg: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(seg)
+    while i < n:
+        ch = seg[i]
+        if ch == "*":
+            out.append("[^/]*")
+            i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and seg[j] in ("!", "^"):
+                j += 1
+            if j < n and seg[j] == "]":
+                j += 1
+            while j < n and seg[j] != "]":
+                j += 1
+            if j >= n:
+                out.append(re.escape(ch))
+                i += 1
+            else:
+                inner = seg[i + 1 : j]
+                if inner.startswith("!"):
+                    inner = "^" + inner[1:]
+                if inner.startswith("^"):
+                    out.append(f"[{inner}/]")
+                else:
+                    out.append(f"(?!/)([{inner}])")
+                i = j + 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    return "".join(out)
+
+
+@functools.lru_cache(maxsize=512)
+def _compile_dockerignore_pattern(pattern: str) -> re.Pattern[str]:
+    raw_segs = [s for s in pattern.split("/") if s]
+    segs: list[str] = []
+    for s in raw_segs:
+        if s == "**" and segs and segs[-1] == "**":
+            continue
+        segs.append(s)
+    if not segs:
+        return re.compile(r"^$")
+    parts: list[str] = ["^"]
+    for idx, seg in enumerate(segs):
+        if seg == "**":
+            if idx == 0 and len(segs) == 1:
+                parts.append(".*")
+            elif idx == 0:
+                parts.append("(?:.+/)?")
+            elif idx == len(segs) - 1:
+                parts.append("/.*")
+            else:
+                parts.append("(?:/|/.+/)")
+        else:
+            if idx > 0 and segs[idx - 1] != "**":
+                parts.append("/")
+            parts.append(_glob_segment_to_regex(seg))
+    parts.append("$")
+    return re.compile("".join(parts))
+
+
+def _dockerignore_pattern_matches(rel_posix: str, pattern: str) -> bool:
+    """Match ``rel_posix`` using Docker/BuildKit ``.dockerignore`` semantics.
+
+    Patterns are anchored to the build context root, ``*``/``?`` do not cross ``/``,
+    ``**`` spans zero or more directories, and matching an ancestor directory
+    also excludes its descendants.
+    """
+    regex = _compile_dockerignore_pattern(pattern)
+    if regex.match(rel_posix):
+        return True
+    parts = rel_posix.split("/")
+    for idx in range(1, len(parts)):
+        if regex.match("/".join(parts[:idx])):
+            return True
+    return False
+
+
 def _pattern_matches(rel_posix: str, pattern: str) -> bool:
-    """Match a relative POSIX path against a single ``.dockerignore`` pattern."""
+    """Match a relative POSIX path against a single ``add_local_dir(ignore=...)`` pattern."""
     parts = rel_posix.split("/")
     # Exact or prefix match for directory patterns (e.g. "node_modules" matches "node_modules/a/b").
     if fnmatch.fnmatchcase(rel_posix, pattern):
@@ -219,13 +308,20 @@ def _pattern_matches(rel_posix: str, pattern: str) -> bool:
     return False
 
 
-def _is_ignored(rel_posix: str, rules: list[tuple[bool, str]], *, has_dockerignore: bool) -> bool:
+def _is_ignored(
+    rel_posix: str,
+    rules: list[tuple[bool, str]],
+    *,
+    has_dockerignore: bool,
+    dockerignore_semantics: bool = False,
+) -> bool:
     if not has_dockerignore:
         first = rel_posix.split("/", 1)[0]
         return first == ".git"
+    matcher = _dockerignore_pattern_matches if dockerignore_semantics else _pattern_matches
     ignored = False
     for negated, pattern in rules:
-        if _pattern_matches(rel_posix, pattern):
+        if matcher(rel_posix, pattern):
             ignored = not negated
     return ignored
 
@@ -236,6 +332,7 @@ def _walk_directory_entries(
     *,
     has_rules: bool,
     arc_prefix: str = "",
+    dockerignore_semantics: bool = False,
 ) -> list[tuple[str, Path]]:
     entries: list[tuple[str, Path]] = []
     has_negation = any(neg for neg, _ in rules)
@@ -251,17 +348,36 @@ def _walk_directory_entries(
             rel_posix = f"{rel_dir_posix}/{d}" if rel_dir_posix else d
             if not has_rules and d == ".git":
                 continue
-            if has_rules and not has_negation and _is_ignored(rel_posix, rules, has_dockerignore=True):
+            if (
+                has_rules
+                and not has_negation
+                and _is_ignored(
+                    rel_posix,
+                    rules,
+                    has_dockerignore=True,
+                    dockerignore_semantics=dockerignore_semantics,
+                )
+            ):
                 continue
             kept_dirs.append(d)
-            if not _is_ignored(rel_posix, rules, has_dockerignore=has_rules):
+            if not _is_ignored(
+                rel_posix,
+                rules,
+                has_dockerignore=has_rules,
+                dockerignore_semantics=dockerignore_semantics,
+            ):
                 arcname = f"{arc_prefix}/{rel_posix}" if arc_prefix else rel_posix
                 entries.append((arcname, Path(dirpath) / d))
         dirnames[:] = kept_dirs
 
         for f in filenames:
             rel_posix = f"{rel_dir_posix}/{f}" if rel_dir_posix else f
-            if _is_ignored(rel_posix, rules, has_dockerignore=has_rules):
+            if _is_ignored(
+                rel_posix,
+                rules,
+                has_dockerignore=has_rules,
+                dockerignore_semantics=dockerignore_semantics,
+            ):
                 continue
             arcname = f"{arc_prefix}/{rel_posix}" if arc_prefix else rel_posix
             entries.append((arcname, Path(dirpath) / f))
@@ -285,7 +401,12 @@ def _pack_build_context(
             raise ValueError(f"context_dir {context_dir!r} is not an existing directory")
         has_dockerignore = (root / ".dockerignore").is_file()
         rules = _parse_dockerignore(root)
-        ctx_entries = _walk_directory_entries(root, rules, has_rules=has_dockerignore)
+        ctx_entries = _walk_directory_entries(
+            root,
+            rules,
+            has_rules=has_dockerignore,
+            dockerignore_semantics=True,
+        )
         if staged_sources:
             for arcname, _ in ctx_entries:
                 if arcname == _STAGING_ROOT or arcname.startswith(f"{_STAGING_ROOT}/"):

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
+import threading
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -21,6 +23,8 @@ _GRPC_OPTIONS: tuple[tuple[str, Any], ...] = (
     ("grpc.keepalive_time_ms", 30_000),
 )
 _DEFAULT_REFRESH_MARGIN = timedelta(seconds=60)
+_GRPC_OWNER_PID: int | None = None
+_GRPC_PID_LOCK = threading.Lock()
 
 SessionMinter = Callable[[str, int], Awaitable["SessionCredentials"]]
 
@@ -110,6 +114,13 @@ class AsyncSandboxSessionManager:
         return lock
 
     def _get_or_create_channel(self, broker_url: str) -> grpc.aio.Channel:
+        global _GRPC_OWNER_PID
+        current_pid = os.getpid()
+        with _GRPC_PID_LOCK:
+            if _GRPC_OWNER_PID is not None and _GRPC_OWNER_PID != current_pid:
+                raise RuntimeError(
+                    "gRPC was used before os.fork(); use multiprocessing 'spawn' or 'forkserver' start method"
+                )
         if not broker_url or not broker_url.strip():
             raise SandboxStreamError("internal", "the api named no broker for this session")
         channel = self._channels.get(broker_url)
@@ -121,6 +132,13 @@ class AsyncSandboxSessionManager:
             raise SandboxStreamError("internal", "the api named no broker for this session")
 
         grpc, grpc_aio = require_grpc()
+        with _GRPC_PID_LOCK:
+            if _GRPC_OWNER_PID is None:
+                _GRPC_OWNER_PID = current_pid
+            elif _GRPC_OWNER_PID != current_pid:
+                raise RuntimeError(
+                    "gRPC was used before os.fork(); use multiprocessing 'spawn' or 'forkserver' start method"
+                )
         if use_insecure:
             channel = grpc_aio.insecure_channel(target, options=self._grpc_options)
         else:

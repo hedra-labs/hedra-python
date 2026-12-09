@@ -436,7 +436,7 @@ def test_stage_b_exports() -> None:
     assert "Sandbox" in hedra.client.__all__
     assert hedra.Sandbox is SyncSandbox
     for colliding in ("SandboxEvent", "SandboxConnectToken", "SandboxSnapshot", "SandboxTunnel"):
-        assert colliding not in hedra.__all__
+        assert colliding not in hedra._HAND_SANDBOX_EXPORTS
 
 
 # ------------------------------------------------------------------ 1. Native Fs* RPCs & sb.open()

@@ -7,6 +7,7 @@ import atexit
 import contextlib
 import os
 import threading
+import warnings
 import weakref
 from collections.abc import (
     AsyncIterator,
@@ -21,6 +22,8 @@ from datetime import datetime, timedelta
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
+from . import sandbox as _sandbox_mod
+from .errors import SandboxStreamError
 from .filesystem import AsyncSandboxFile, AsyncSandboxFilesystem, FileInfo, FileWatchEvent
 from .image import Image
 from .process import AsyncProcess, AsyncProcessStream
@@ -44,6 +47,14 @@ _List = list
 
 _T = TypeVar("_T")
 _STOP_SENTINEL = object()
+_SYNC_INTERRUPT_CLEANUP_WAIT_SECONDS: float | None = None
+_SYNC_CLOSE_DRAIN_TIMEOUT_SECONDS: float = 30.0
+
+
+def _effective_interrupt_cleanup_wait_seconds() -> float:
+    if _SYNC_INTERRUPT_CLEANUP_WAIT_SECONDS is not None:
+        return _SYNC_INTERRUPT_CLEANUP_WAIT_SECONDS
+    return float(_sandbox_mod._POST_RECOVERY_BUDGET_SECONDS) + 15.0
 
 
 class _SyncLoopRunner:
@@ -74,7 +85,8 @@ class _SyncLoopRunner:
             if self._pid != current_pid:
                 raise RuntimeError(
                     "sandbox sync runner cannot be used across os.fork(); "
-                    "create a new Hedra() client in the child process"
+                    "gRPC is not fork-safe — use multiprocessing 'spawn' or 'forkserver' start method "
+                    "(or create a new Hedra() client in the child process if gRPC was not used before fork)"
                 )
             if self._closed:
                 raise RuntimeError("sandbox sync runner has been closed")
@@ -114,25 +126,67 @@ class _SyncLoopRunner:
             raise RuntimeError("cannot call synchronous sandbox method from inside its own event loop")
 
         finished = threading.Event()
+        create_meta: dict[str, Any] = {}
+        inner_exc_holder: list[BaseException] = []
 
         async def _tracked() -> _T:
+            task = asyncio.current_task()
+            if task is not None:
+                setattr(task, "_hedra_create_meta", create_meta)
             try:
                 return await coro
+            except BaseException as inner_exc:
+                inner_exc_holder.append(inner_exc)
+                raise
             finally:
                 finished.set()
 
         future = asyncio.run_coroutine_threadsafe(_tracked(), loop)
         try:
             return future.result()
-        except KeyboardInterrupt:
+        except KeyboardInterrupt as kb_exc:
             future.cancel()
-            # Let the coroutine's own cleanup (e.g. create's shielded terminate)
+            # Let the coroutine's own cleanup (e.g. create's shielded recovery/terminate)
             # finish while the httpx client is still open; a second Ctrl-C ends the wait.
-            finished.wait(timeout=30.0)
+            wait_budget = _effective_interrupt_cleanup_wait_seconds()
+            completed = finished.wait(timeout=wait_budget)
+            merged: dict[str, Any] = dict(create_meta)
+            if inner_exc_holder:
+                inner = inner_exc_holder[0]
+                for attr in ("idempotency_key", "sandbox_id", "cleanup_error"):
+                    val = getattr(inner, attr, None)
+                    if val is None and isinstance(inner, SandboxStreamError):
+                        val = inner.details.get(attr)
+                    if val is not None:
+                        merged[attr] = val
+                inner_notes = getattr(inner, "__notes__", None)
+                if inner_notes and hasattr(kb_exc, "add_note"):
+                    for note in inner_notes:
+                        kb_exc.add_note(note)
+            for attr in ("idempotency_key", "sandbox_id", "cleanup_error"):
+                if attr in merged and merged[attr] is not None:
+                    with contextlib.suppress(Exception):
+                        setattr(kb_exc, attr, merged[attr])
+            if not getattr(kb_exc, "__notes__", None) and hasattr(kb_exc, "add_note"):
+                parts = [
+                    f"{attr}={merged[attr]}"
+                    for attr in ("idempotency_key", "sandbox_id", "cleanup_error")
+                    if merged.get(attr) is not None
+                ]
+                if parts:
+                    kb_exc.add_note(" ".join(parts))
+            if not completed:
+                key_info = merged.get("idempotency_key")
+                warnings.warn(
+                    f"sandbox cleanup did not finish within {wait_budget:.1f}s after KeyboardInterrupt"
+                    + (f" (idempotency_key={key_info})" if key_info else ""),
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
             raise
 
     def close(self) -> None:
-        """Run async cleanup, stop the background event loop, and join its thread."""
+        """Cancel pending tasks, run async cleanup, stop the background event loop, and join its thread."""
         if self._pid != os.getpid():
             self._closed = True
             self._loop = None
@@ -153,10 +207,21 @@ class _SyncLoopRunner:
         if loop is None:
             return
 
-        if on_close is not None and loop.is_running():
-            fut = asyncio.run_coroutine_threadsafe(on_close(), loop)
+        if loop.is_running():
+
+            async def _drain_and_close() -> None:
+                me = asyncio.current_task()
+                pending = [t for t in asyncio.all_tasks() if t is not me and not t.done()]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                if on_close is not None:
+                    await on_close()
+
+            fut = asyncio.run_coroutine_threadsafe(_drain_and_close(), loop)
             with contextlib.suppress(Exception):
-                fut.result(timeout=10.0)
+                fut.result(timeout=_SYNC_CLOSE_DRAIN_TIMEOUT_SECONDS)
 
         if loop.is_running():
             loop.call_soon_threadsafe(loop.stop)
@@ -348,6 +413,10 @@ class SyncSandboxFilesystem:
         self._runner.run(self._inner.remove(path, recursive=recursive))
 
     def rename(self, old_path: str, new_path: str) -> FileInfo | None:
+        """Rename/move ``old_path`` to ``new_path`` via ``Exec`` (``sh`` + ``mv``) + ``FsStat``.
+
+        Requires the ``sandboxes:exec`` scope and ``sh`` in the sandbox image.
+        """
         return self._runner.run(self._inner.rename(old_path, new_path))
 
     def watch(
@@ -1843,7 +1912,13 @@ class SyncSandbox:
         local_host: str = "127.0.0.1",
         local_port: int = 0,
     ) -> SyncPortForward:
-        """Return a ``SyncPortForward`` context manager for ``remote_port``."""
+        """Return a ``SyncPortForward`` context manager for ``remote_port``.
+
+        Note: traffic over ``port_forward`` does not count as sandbox activity
+        for ``stop_after_inactive_seconds``; pass ``idle_timeout=None`` on
+        create (or ``set_idle_timeout(None)``) for long-lived port-forwarded
+        services.
+        """
         inner_pf = self._inner.port_forward(
             remote_port,
             local_host=local_host,
@@ -1868,26 +1943,35 @@ class SyncSandbox:
         return f"<SyncSandbox id={self.id!r} name={self.name!r} status={self.status!r}>"
 
 
-_default_sync_client: Hedra | None = None
-_default_sync_client_pid: int | None = None
+_default_sync_clients: dict[tuple[int, str | None, str | None], Hedra] = {}
 _default_sync_client_lock = threading.Lock()
 
 
 def _resolve_sync_client(client: Hedra | None) -> Hedra:
-    """Reuse one process-wide default ``Hedra()`` (reset across ``os.fork()``)
-    so each no-client call does not start its own loop thread and HTTP pool.
+    """Reuse a process-wide default ``Hedra()`` keyed by ``(pid, HEDRA_API_KEY, HEDRA_BASE_URL)``.
+
+    Rebuilds when the PID, ``HEDRA_API_KEY``, or ``HEDRA_BASE_URL`` changes without
+    closing previously created default clients under threads that may still use them.
     """
-    global _default_sync_client, _default_sync_client_pid
     if client is not None:
         return client
     current_pid = os.getpid()
+    api_key = os.environ.get("HEDRA_API_KEY")
+    base_url = os.environ.get("HEDRA_BASE_URL")
+    key = (current_pid, api_key, base_url)
     with _default_sync_client_lock:
-        if _default_sync_client is None or _default_sync_client_pid != current_pid:
-            from ..client import Hedra
+        existing = _default_sync_clients.get(key)
+        if existing is not None:
+            return existing
+        # Drop stale parent-PID entries after os.fork() without touching parent state.
+        for old_key in [k for k in _default_sync_clients if k[0] != current_pid]:
+            _default_sync_clients.pop(old_key, None)
+        from ..client import Hedra
 
-            _default_sync_client = Hedra()
-            _default_sync_client_pid = current_pid
-        return _default_sync_client
+        created = Hedra(base_url=base_url or None)
+        setattr(created, "_is_shared_default_sync_client", True)
+        _default_sync_clients[key] = created
+        return created
 
 
 def _resolve_sync_client_and_id(

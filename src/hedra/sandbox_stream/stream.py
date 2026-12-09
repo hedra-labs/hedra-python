@@ -23,7 +23,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import TracebackType
-from typing import IO, TYPE_CHECKING, Any, cast
+from typing import IO, TYPE_CHECKING, Any, NoReturn, cast
 
 from ._grpc import require_grpc, require_proto
 from .errors import (
@@ -31,6 +31,7 @@ from .errors import (
     SandboxStreamError,
     SandboxUnreachableError,
     _from_rpc,
+    _from_rpc_parts,
 )
 from .filesystem import AsyncSandboxFilesystem
 from .process import AsyncProcess, _AsyncProcessSpawnContext, _client_exec_deadline
@@ -46,7 +47,7 @@ _STDERR_MAX = 64 << 10
 _PROBE_MAX = 4 << 10
 _QUEUE_DEPTH = 16
 
-# Exact match of hedra-compute's go/sandbox/cmd/sandbox/cp.go and hedra_sandbox/_cp.py.
+# Tar streaming helper scripts for cp_to / cp_from.
 _UPLOAD_SCRIPT = 'if [ -d "$1" ]; then cd -- "$1" && echo dir; else cd -- "$2" && echo new; fi && exec tar -xf -'
 _UPLOAD_SCRIPT_GZ = (
     'if [ -d "$1" ]; then cd -- "$1" && mode=dir; else cd -- "$2" && mode=new; fi && '
@@ -263,6 +264,7 @@ class AsyncTTYSession:
         )
         self._exit_code: int | None = None
         self._timed_out: bool = False
+        self._received_any_frame: bool = False
         self._closed: bool = False
         self._write_lock = asyncio.Lock()
 
@@ -275,6 +277,46 @@ class AsyncTTYSession:
     def timed_out(self) -> bool:
         """Whether the supervisor or client-side deadline terminated the command due to timeout."""
         return self._timed_out
+
+    async def _handle_write_error(self, exc: BaseException) -> NoReturn:
+        grpc, grpc_aio = require_grpc()
+        if isinstance(exc, grpc_aio.AioRpcError):
+            if not self._received_any_frame and _is_auth_error(exc) and self._manager is not None:
+                self._manager.invalidate(self._sandbox, self._replica, token=self._token)
+            if self._client_deadline is not None and exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
+                self._timed_out = True
+                self._exit_code = 124
+            raise _from_rpc(exc) from None
+        if isinstance(exc, asyncio.InvalidStateError):
+            code = None
+            details = ""
+            trailing = None
+            with contextlib.suppress(Exception):
+                code = await self._call.code()
+            with contextlib.suppress(Exception):
+                details = (await self._call.details()) or ""
+            with contextlib.suppress(Exception):
+                trailing = await self._call.trailing_metadata()
+            if code is not None and code != grpc.StatusCode.OK:
+                if (
+                    code == grpc.StatusCode.UNAUTHENTICATED
+                    and not self._received_any_frame
+                    and self._manager is not None
+                ):
+                    self._manager.invalidate(self._sandbox, self._replica, token=self._token)
+                if code == grpc.StatusCode.DEADLINE_EXCEEDED and self._client_deadline is not None:
+                    self._timed_out = True
+                    self._exit_code = 124
+                if self._timed_out and code in (grpc.StatusCode.CANCELLED, grpc.StatusCode.DEADLINE_EXCEEDED):
+                    raise SandboxStreamError("timeout", "the sandbox did not answer within the deadline") from None
+                raise _from_rpc_parts(code, details, trailing) from None
+            if self._timed_out or (self._client_deadline is not None and time.monotonic() >= self._client_deadline):
+                self._timed_out = True
+                if self._exit_code is None:
+                    self._exit_code = 124
+                raise SandboxStreamError("timeout", "the sandbox did not answer within the deadline") from None
+            raise SandboxStreamError("cancelled", str(exc) or "PTY stream is already closed") from None
+        raise exc
 
     async def send_stdin(self, data: bytes) -> None:
         """Send raw input bytes to the PTY."""
@@ -289,8 +331,8 @@ class AsyncTTYSession:
             try:
                 for offset in range(0, len(raw), _STDIN_CHUNK):
                     await self._call.write(session_pb2.ExecClientFrame(stdin=raw[offset : offset + _STDIN_CHUNK]))
-            except grpc_aio.AioRpcError as exc:
-                raise _from_rpc(exc) from None
+            except (grpc_aio.AioRpcError, asyncio.InvalidStateError) as exc:
+                await self._handle_write_error(exc)
 
     async def send_eof(self) -> None:
         """Signal end-of-input on the PTY stream."""
@@ -300,8 +342,8 @@ class AsyncTTYSession:
             try:
                 await self._call.write(session_pb2.ExecClientFrame(stdin_eof=True))
                 await self._call.done_writing()
-            except grpc_aio.AioRpcError as exc:
-                raise _from_rpc(exc) from None
+            except (grpc_aio.AioRpcError, asyncio.InvalidStateError) as exc:
+                await self._handle_write_error(exc)
 
     async def resize(self, rows: int, cols: int) -> None:
         """Resize the remote PTY window."""
@@ -312,13 +354,13 @@ class AsyncTTYSession:
         async with self._write_lock:
             try:
                 await self._call.write(session_pb2.ExecClientFrame(resize=session_pb2.ExecResize(rows=rows, cols=cols)))
-            except grpc_aio.AioRpcError as exc:
-                raise _from_rpc(exc) from None
+            except (grpc_aio.AioRpcError, asyncio.InvalidStateError) as exc:
+                await self._handle_write_error(exc)
 
     async def read_output(self) -> AsyncIterator[bytes]:
         """Yield live output chunks from the PTY until the process exits."""
         grpc, grpc_aio = require_grpc()
-        received_any_frame = False
+        received_exit_code = False
         try:
             while True:
                 if self._client_deadline is not None:
@@ -341,7 +383,7 @@ class AsyncTTYSession:
                     frame = await self._call.read()
                 if frame == grpc_aio.EOF:
                     break
-                received_any_frame = True
+                self._received_any_frame = True
                 which = frame.WhichOneof("frame")
                 if which == "data":
                     chunk = bytes(frame.data.chunk)
@@ -350,9 +392,14 @@ class AsyncTTYSession:
                 elif which == "exit_code":
                     self._exit_code = int(frame.exit_code)
                     self._timed_out = bool(frame.exit_timed_out)
+                    received_exit_code = True
+                    # Exit frame arrived; drop client deadline so a late EOF never overwrites exit code.
+                    self._client_deadline = None
         except grpc_aio.AioRpcError as exc:
-            if not received_any_frame and _is_auth_error(exc) and self._manager is not None:
+            if not self._received_any_frame and _is_auth_error(exc) and self._manager is not None:
                 self._manager.invalidate(self._sandbox, self._replica, token=self._token)
+            if received_exit_code and exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
+                return
             if self._client_deadline is not None and exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
                 self._timed_out = True
                 self._exit_code = 124
@@ -960,24 +1007,21 @@ def _local_target(local_str: str, base: str) -> tuple[str, str]:
 
 
 def _has_unsafe_path_component(part: str) -> bool:
-    """Return True if ``part`` could traverse directories or escape root on POSIX or Windows."""
-    if part == ".." or "\\" in part or "\x00" in part:
+    """Return True if ``part`` could traverse directories or escape root on this platform."""
+    if part == ".." or "\x00" in part:
         return True
-    if os.sep != "/" and os.sep in part:
+    if os.sep == "/":
+        # POSIX: '\\' and ':' are ordinary filename bytes.
+        return False
+    if os.sep in part or (os.altsep is not None and os.altsep in part):
         return True
-    if os.altsep is not None and os.altsep != "/" and os.altsep in part:
-        return True
-    # Reject Windows drive letters (e.g. "C:", "C:foo") on ALL platforms.
-    if len(part) >= 2 and part[1] == ":" and part[0].isascii() and part[0].isalpha():
-        return True
-    if os.path.splitdrive(part)[0]:
-        return True
-    return False
+    # Windows: drive prefixes ("C:", "C:foo") and NTFS streams ("a:b").
+    return ":" in part or bool(os.path.splitdrive(part)[0])
 
 
 def _local_name(entry: str, base: str, name: str) -> str:
-    """Match ``localName`` in ``cp_tar.go``, rejecting POSIX and Windows traversal paths."""
-    if entry.startswith("/") or entry.startswith("\\") or "\x00" in entry or "\\" in entry:
+    """Validate and map a tar archive member path to its destination path."""
+    if entry.startswith("/") or "\x00" in entry or (os.sep != "/" and "\\" in entry):
         raise SandboxStreamError("invalid_argument", f"unsafe archive member {entry!r}")
     if any(_has_unsafe_path_component(p) for p in entry.split("/")):
         raise SandboxStreamError("invalid_argument", f"unsafe archive member {entry!r}")
@@ -1020,7 +1064,7 @@ def _safe_join(root: str, rel_posix: str) -> str:
     """Resolve ``rel_posix`` under ``root``, rejecting traversal, drive prefixes, and symlink components."""
     if rel_posix == ".":
         return root
-    if "\\" in rel_posix or "\x00" in rel_posix:
+    if "\x00" in rel_posix or (os.sep != "/" and "\\" in rel_posix):
         raise SandboxStreamError("invalid_argument", f"unsafe archive path {rel_posix!r}")
     parts = [p for p in rel_posix.split("/") if p and p != "."]
     if any(_has_unsafe_path_component(p) for p in parts):
@@ -1199,11 +1243,13 @@ class AsyncSandboxStream:
         )
 
         stale_token: str | None = None
-        for attempt in range(2):
+        auth_retried = False
+        dropped_server_timeout = False
+        while True:
             channel, creds = await self._manager.get_session(
                 self._sandbox,
                 self._replica,
-                force_refresh=(attempt > 0),
+                force_refresh=auth_retried,
                 stale_token=stale_token,
             )
             stub = session_pb2_grpc.SessionServiceStub(channel)
@@ -1218,6 +1264,7 @@ class AsyncSandboxStream:
             exit_code = -1
             timed_out = False
             received_any_frame = False
+            received_exit_code = False
             stdin_error: BaseException | None = None
 
             async def _send_input(
@@ -1229,6 +1276,8 @@ class AsyncSandboxStream:
                     await _call.write(_start)
                     if stdin_bytes is not None:
                         for offset in range(0, len(stdin_bytes), _STDIN_CHUNK):
+                            if _call.done():
+                                return
                             await _call.write(
                                 session_pb2.ExecClientFrame(stdin=stdin_bytes[offset : offset + _STDIN_CHUNK])
                             )
@@ -1240,10 +1289,16 @@ class AsyncSandboxStream:
                             if not data:
                                 continue
                             for offset in range(0, len(data), _STDIN_CHUNK):
+                                if _call.done():
+                                    return
                                 await _call.write(
                                     session_pb2.ExecClientFrame(stdin=data[offset : offset + _STDIN_CHUNK])
                                 )
+                    if _call.done():
+                        return
                     await _call.write(session_pb2.ExecClientFrame(stdin_eof=True))
+                    if _call.done():
+                        return
                     await _call.done_writing()
                 except asyncio.CancelledError:
                     raise
@@ -1297,6 +1352,9 @@ class AsyncSandboxStream:
                     elif which == "exit_code":
                         exit_code = int(frame.exit_code)
                         timed_out = bool(frame.exit_timed_out)
+                        received_exit_code = True
+                        # Exit frame arrived; drop client deadline so a late EOF never overwrites exit code.
+                        client_deadline = None
             except asyncio.CancelledError:
                 if stdin_error is not None:
                     raise stdin_error from None
@@ -1305,18 +1363,37 @@ class AsyncSandboxStream:
             except grpc_aio.AioRpcError as exc:
                 if stdin_error is not None:
                     raise stdin_error
-                if client_deadline is not None and exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
+                if received_exit_code and exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
+                    pass
+                elif client_deadline is not None and exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
                     timed_out = True
                     exit_code = 124
                 else:
-                    can_retry = attempt == 0 and _is_auth_error(exc) and not received_any_frame and stdin_stream is None
                     if _is_auth_error(exc):
                         self._manager.invalidate(self._sandbox, self._replica, token=creds.token)
-                    if can_retry:
-                        stale_token = creds.token
-                        should_retry = True
+                        if not auth_retried and not received_any_frame and stdin_stream is None:
+                            stale_token = creds.token
+                            auth_retried = True
+                            should_retry = True
+                        else:
+                            raise _from_rpc(exc) from None
                     else:
-                        raise _from_rpc(exc) from None
+                        mapped = _from_rpc(exc)
+                        # On older supervisors that reject ExecStart.timeout_seconds with
+                        # `unsupported`, fall back cleanly to the client-side deadline alone.
+                        if (
+                            mapped.code == "unsupported"
+                            and not dropped_server_timeout
+                            and not received_any_frame
+                            and stdin_stream is None
+                            and "timeout_seconds" in start_kwargs
+                        ):
+                            dropped_server_timeout = True
+                            start_kwargs.pop("timeout_seconds", None)
+                            start_frame = session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**start_kwargs))
+                            should_retry = True
+                        else:
+                            raise mapped from None
             except BaseException:
                 call.cancel()
                 raise
@@ -1336,8 +1413,6 @@ class AsyncSandboxStream:
                 stderr=bytes(err),
                 timed_out=timed_out,
             )
-
-        raise SandboxStreamError("unauthenticated", "authentication failed after session refresh")
 
     @asynccontextmanager
     async def exec_tty(

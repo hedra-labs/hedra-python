@@ -168,7 +168,7 @@ def _build_agent_file() -> Any:
     _add_field(log_chunk, "eof", 4, _F.TYPE_BOOL)
     _add_field(log_chunk, "stream", 5, _F.TYPE_ENUM, type_name=".hedra.sandbox.v1.Stream")
 
-    # Filesystem messages & enums (hedra-compute#1486)
+    # Filesystem messages & enums
     _add_enum(
         f,
         "FsFileType",
@@ -440,7 +440,7 @@ def _build_session_file() -> Any:
     _add_field(invoke_done, "code", 4, _F.TYPE_ENUM, type_name=".hedra.sandbox.v1.ErrorCode")
     _add_field(invoke_done, "result_url", 5, _F.TYPE_MESSAGE, type_name=".hedra.sandbox.v1.PresignedUrl")
 
-    # FsWriteChunk (hedra-compute#1486)
+    # FsWriteChunk
     fs_write_chunk = f.message_type.add()
     fs_write_chunk.name = "FsWriteChunk"
     fs_write_chunk.oneof_decl.add().name = "frame"

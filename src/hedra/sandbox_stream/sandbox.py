@@ -15,6 +15,7 @@ import posixpath
 import queue
 import stat
 import tarfile
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -25,7 +26,7 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Literal, overload
+from typing import IO, TYPE_CHECKING, Any, Literal, overload
 
 import httpx
 from ._http import _api_request, _generated_sandboxes_client, _to_dict
@@ -62,8 +63,11 @@ _List = list
 
 _DEFAULT_SANDBOX_IMAGE = "python:3.12-slim"
 _DEFAULT_IDLE_TIMEOUT_SECONDS = 3600
-_IN_PROGRESS_RETRY_WINDOW_SECONDS = 35.0
-_POST_RECOVERY_MAX_ATTEMPTS = 5
+_IN_PROGRESS_RETRY_WINDOW_SECONDS = 95.0
+_POST_RECOVERY_BUDGET_SECONDS = 95.0
+_POST_CREATE_DEFAULT_MAX_RETRIES = 2
+_MAX_BLOB_TRANSFER_BYTES = 512 << 20
+_BLOB_UPLOAD_CHUNK_BYTES = 64 << 10
 _CPU_SECRET_HINT = (
     "Hint: CPU MicroVM sandboxes do not support workspace Secret refs at create time; "
     "use Secret.from_config(...) for non-sensitive configs, or pass "
@@ -444,9 +448,13 @@ class AsyncSandbox:
         Supports both ``await AsyncSandbox.create(client, ...)`` and
         ``async with AsyncSandbox.create(client, ...) as sb:``.
         When ``name`` is omitted, ``POST /sandboxes`` auto-generates a name.
-        Defaults ``stop_after_inactive_seconds`` to ``3600`` (1 hour) so
-        abandoned sandboxes auto-stop; pass ``stop_after_inactive_seconds=None``
-        (or ``idle_timeout=None``) to explicitly opt out.
+        For idle sandboxes (no explicit ``command``), defaults
+        ``stop_after_inactive_seconds`` to ``3600`` (1 hour) so abandoned
+        interactive sandboxes auto-stop; pass ``stop_after_inactive_seconds=None``
+        (or ``idle_timeout=None``) to explicitly opt out. Sandboxes started with
+        ``command=...`` (or ``idle=False``) do not receive the 1-hour idle default.
+        Note that port-forward traffic, the main container ``command``, and
+        detached background processes do not count as activity for idle-stop.
         Automatically generates a UUID ``Idempotency-Key`` when omitted and
         reuses it across retries and cancel/timeout recovery.
         ``gpu`` may be a single shape (``"H100"`` / ``"h100:1"``) or an ordered
@@ -605,8 +613,13 @@ class AsyncSandbox:
             effective_idle_timeout: int | None = stop_after_inactive_seconds
         elif idle_timeout is not _UNSET:
             effective_idle_timeout = idle_timeout
-        else:
+        elif effective_idle:
+            # Default 1 h idle-stop applies only to idle sandboxes (not `command=` jobs).
+            # Note: port-forward traffic, the main container command, and detached
+            # background processes do not count as activity on the server.
             effective_idle_timeout = _DEFAULT_IDLE_TIMEOUT_SECONDS
+        else:
+            effective_idle_timeout = None
         if effective_idle_timeout is not None:
             payload["stop_after_inactive_seconds"] = effective_idle_timeout
 
@@ -631,15 +644,24 @@ class AsyncSandbox:
             payload["replicas"] = replicas
 
         has_workspace_secret_ref = _has_named_workspace_secret_ref(env, secrets)
+        caller_supplied_key = idempotency_key is not None
         effective_idempotency_key = idempotency_key if idempotency_key is not None else str(uuid.uuid4())
+        cur_task = asyncio.current_task()
+        create_meta = getattr(cur_task, "_hedra_create_meta", None) if cur_task is not None else None
+        if isinstance(create_meta, dict):
+            create_meta["idempotency_key"] = effective_idempotency_key
+
+        attempt_state: dict[str, Any] = {"ever_uncertain": False, "in_flight": False}
         try:
             created_data = await _create_sandbox_request(
                 resolved_client,
                 payload,
                 idempotency_key=effective_idempotency_key,
+                attempt_state=attempt_state,
             )
         except BaseException as exc:
             if isinstance(exc, SandboxStreamError):
+                exc.details.setdefault("idempotency_key", effective_idempotency_key)
                 http_status = exc.details.get("http_status")
                 is_client_error = http_status in (400, 422) or (
                     http_status is None
@@ -652,27 +674,27 @@ class AsyncSandbox:
                         exc.details,
                     ) from exc
 
-            is_uncertain_post = (
-                isinstance(exc, (asyncio.CancelledError, TimeoutError, KeyboardInterrupt))
-                or (isinstance(exc, SandboxUnreachableError) and not isinstance(exc.__cause__, httpx.ConnectError))
-                or (
-                    isinstance(exc, SandboxStreamError)
-                    and (_is_in_progress_conflict(exc) or exc.details.get("http_status") in (408, 502, 503, 504))
-                )
-            )
-            if is_uncertain_post:
+            if attempt_state.get("ever_uncertain"):
                 leaked_id: str | None = None
                 cleanup_err: BaseException | None = None
-                try:
-                    leaked_id, cleanup_err = await asyncio.shield(
-                        _recover_and_stop_post_leak(
-                            resolved_client,
-                            payload,
-                            effective_idempotency_key,
-                        )
+                recovery_task: asyncio.Task[tuple[str | None, BaseException | None]] = asyncio.create_task(
+                    _recover_and_stop_post_leak(
+                        resolved_client,
+                        payload,
+                        effective_idempotency_key,
+                        stop_recovered=not caller_supplied_key,
                     )
+                )
+                _track_recovery_task(resolved_client, recovery_task)
+                try:
+                    leaked_id, cleanup_err = await asyncio.shield(recovery_task)
                 except BaseException as rec_exc:
                     cleanup_err = rec_exc
+                if isinstance(create_meta, dict):
+                    if leaked_id is not None:
+                        create_meta["sandbox_id"] = leaked_id
+                    if cleanup_err is not None:
+                        create_meta["cleanup_error"] = cleanup_err
                 if isinstance(exc, SandboxStreamError):
                     exc.details["idempotency_key"] = effective_idempotency_key
                     if name is not None:
@@ -717,6 +739,7 @@ class AsyncSandbox:
         if normalized_volumes:
             create_config["volumes"] = [dict(v) for v in normalized_volumes]
         create_config["idle"] = effective_idle
+        create_config["stop_after_inactive_seconds"] = effective_idle_timeout
         if command is not None:
             create_config["command"] = list(command)
         if egress_payload is not None:
@@ -730,6 +753,8 @@ class AsyncSandbox:
             replica=replica,
             create_config=create_config,
         )
+        if isinstance(create_meta, dict):
+            create_meta["sandbox_id"] = sandbox.id
 
         if wait or tunnel_specs:
             try:
@@ -747,10 +772,14 @@ class AsyncSandbox:
                     )
             except BaseException as exc:
                 wait_cleanup_err: BaseException | None = None
+                term_task: asyncio.Task[None] = asyncio.create_task(sandbox.terminate())
+                _track_recovery_task(resolved_client, term_task)
                 try:
-                    await asyncio.shield(sandbox.terminate())
+                    await asyncio.shield(term_task)
                 except BaseException as term_exc:
                     wait_cleanup_err = term_exc
+                if isinstance(create_meta, dict) and wait_cleanup_err is not None:
+                    create_meta["cleanup_error"] = wait_cleanup_err
                 if wait_cleanup_err is not None:
                     if isinstance(exc, SandboxStreamError):
                         exc.details["sandbox_id"] = sandbox.id
@@ -1029,7 +1058,7 @@ class AsyncSandbox:
         try:
             existing = await cls.from_name(client, name, replica=replica)
         except SandboxStreamError as exc:
-            if exc.code != "not_found" and exc.details.get("http_status") != 404:
+            if exc.code != "not_found" and not (exc.details.get("http_status") == 404 and exc.code != "unimplemented"):
                 raise
         if existing is not None and existing.status not in _TERMINAL_SANDBOX_STATUSES:
             if wait:
@@ -1466,6 +1495,10 @@ class AsyncSandbox:
         else:
             effective_ports = ports
 
+        effective_stop_after_inactive: int | None = stop_after_inactive_seconds
+        if idle_timeout is _UNSET and stop_after_inactive_seconds is _UNSET and "stop_after_inactive_seconds" in src:
+            effective_stop_after_inactive = src["stop_after_inactive_seconds"]
+
         return await cls._create(
             client,
             image=snap_obj.to_image(),
@@ -1482,7 +1515,7 @@ class AsyncSandbox:
             labels=effective_labels,
             timeout=timeout,
             idle_timeout=idle_timeout,
-            stop_after_inactive_seconds=stop_after_inactive_seconds,
+            stop_after_inactive_seconds=effective_stop_after_inactive,
             egress=effective_egress,
             block_network=block_network,
             cidr_allowlist=cidr_allowlist,
@@ -1650,7 +1683,7 @@ class AsyncSandbox:
         try:
             await _delete_snapshot_request(resolved_client, resolved_id)
         except SandboxStreamError as exc:
-            if exc.code == "not_found" or exc.details.get("http_status") == 404:
+            if exc.code == "not_found" or (exc.details.get("http_status") == 404 and exc.code != "unimplemented"):
                 return
             raise
 
@@ -2081,7 +2114,7 @@ class AsyncSandbox:
         try:
             await _delete_tunnel_request(self._client, self.id, port, replica=self._replica)
         except SandboxStreamError as exc:
-            if exc.code == "not_found" or exc.details.get("http_status") == 404:
+            if exc.code == "not_found" or (exc.details.get("http_status") == 404 and exc.code != "unimplemented"):
                 return
             raise
 
@@ -2303,7 +2336,7 @@ class AsyncSandbox:
         try:
             self._data = await _stop_sandbox_request(self._client, self.id)
         except SandboxStreamError as exc:
-            if exc.code == "not_found" or exc.details.get("http_status") == 404:
+            if exc.code == "not_found" or (exc.details.get("http_status") == 404 and exc.code != "unimplemented"):
                 return
             raise
 
@@ -2323,7 +2356,7 @@ class AsyncSandbox:
             try:
                 await self.refresh()
             except SandboxStreamError as exc:
-                if exc.code == "not_found" or exc.details.get("http_status") == 404:
+                if exc.code == "not_found" or (exc.details.get("http_status") == 404 and exc.code != "unimplemented"):
                     return
                 raise
 
@@ -2669,47 +2702,68 @@ class AsyncSandbox:
         top_name = "." if merge_contents else os.path.basename(abs_local)
         target_basename = posixpath.basename(clean_remote)
 
-        tar_bytes, sha256_hex = await asyncio.to_thread(_pack_deterministic_tar_gz, src, top_name)
-        if len(tar_bytes) > 512 << 20:  # diffusion MAX_TRANSFER_SIZE_BYTES; larger -> 400
+        packed = await asyncio.to_thread(
+            _pack_deterministic_tar_gz_to_tempfile,
+            src,
+            top_name,
+            _MAX_BLOB_TRANSFER_BYTES,
+        )
+        if packed is None:
             return False
+        tmp_file, size_bytes, sha256_hex = packed
         try:
-            transfer = await _create_transfer_request(
-                self._client,
-                self.id,
-                {
-                    "direction": "upload",
-                    "sha256": sha256_hex,
-                    "size_bytes": len(tar_bytes),
-                    "replica": self._replica,
-                },
-            )
-        except SandboxStreamError as exc:
-            if _is_transfer_unavailable(exc):
-                return False
-            raise
-
-        reused = bool(transfer.get("reused", False))
-        upload_url = transfer.get("upload_url")
-        upload_headers = _extract_str_headers(transfer.get("upload_headers"))
-        download_url = transfer.get("download_url")
-        download_headers = _extract_str_headers(transfer.get("download_headers"))
-        if not download_url or not isinstance(download_url, str):
-            return False
-
-        if not reused:
-            if not upload_url or not isinstance(upload_url, str):
-                return False
             try:
-                async with httpx.AsyncClient(timeout=300.0) as upload_client:
-                    resp = await upload_client.put(
-                        upload_url,
-                        content=tar_bytes,
-                        headers=upload_headers,
-                    )
-            except httpx.HTTPError:
+                transfer = await _create_transfer_request(
+                    self._client,
+                    self.id,
+                    {
+                        "direction": "upload",
+                        "sha256": sha256_hex,
+                        "size_bytes": size_bytes,
+                        "replica": self._replica,
+                    },
+                )
+            except SandboxStreamError as exc:
+                if _is_transfer_unavailable(exc):
+                    return False
+                raise
+
+            reused = bool(transfer.get("reused", False))
+            upload_url = transfer.get("upload_url")
+            upload_headers = _extract_str_headers(transfer.get("upload_headers"))
+            download_url = transfer.get("download_url")
+            download_headers = _extract_str_headers(transfer.get("download_headers"))
+            if not download_url or not isinstance(download_url, str):
                 return False
-            if resp.status_code >= 300:
-                return False
+
+            if not reused:
+                if not upload_url or not isinstance(upload_url, str):
+                    return False
+                put_headers = dict(upload_headers)
+                if not any(k.lower() == "content-length" for k in put_headers):
+                    put_headers["Content-Length"] = str(size_bytes)
+
+                async def _iter_tmp_chunks() -> AsyncIterator[bytes]:
+                    tmp_file.seek(0)
+                    while True:
+                        chunk = await asyncio.to_thread(tmp_file.read, _BLOB_UPLOAD_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        yield chunk
+
+                try:
+                    async with httpx.AsyncClient(timeout=300.0) as upload_client:
+                        resp = await upload_client.put(
+                            upload_url,
+                            content=_iter_tmp_chunks(),
+                            headers=put_headers,
+                        )
+                except httpx.HTTPError:
+                    return False
+                if resp.status_code >= 300:
+                    return False
+        finally:
+            tmp_file.close()
 
         pull_env: dict[str, str] = {"_HEDRA_TRANSFER_URL": download_url}
         if download_headers:
@@ -2848,7 +2902,13 @@ class AsyncSandbox:
         local_host: str = "127.0.0.1",
         local_port: int = 0,
     ) -> AsyncPortForward:
-        """Return an ``AsyncPortForward`` context manager for ``remote_port``."""
+        """Return an ``AsyncPortForward`` context manager for ``remote_port``.
+
+        Note: traffic over ``port_forward`` does not count as sandbox activity
+        for ``stop_after_inactive_seconds``; pass ``idle_timeout=None`` on
+        create (or ``set_idle_timeout(None)``) for long-lived port-forwarded
+        services.
+        """
         return self.stream.port_forward(
             remote_port,
             local_host=local_host,
@@ -2875,6 +2935,14 @@ class AsyncSandbox:
 # ------------------------------------------------------------------ REST wrappers
 
 
+def _track_recovery_task(client: Any, task: asyncio.Task[Any]) -> None:
+    """Register a background create-recovery/cleanup task so client close awaits it."""
+    pending = getattr(client, "_pending_create_recoveries", None)
+    if isinstance(pending, set):
+        pending.add(task)
+        task.add_done_callback(pending.discard)
+
+
 def _is_in_progress_conflict(exc: SandboxStreamError) -> bool:
     if exc.code == "already_in_progress":
         return True
@@ -2885,12 +2953,109 @@ def _is_in_progress_conflict(exc: SandboxStreamError) -> bool:
     return False
 
 
+_UNSENT_HTTPX_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
+
+def _is_definitely_unsent_error(exc: BaseException) -> bool:
+    """Return True if the HTTP request could not have reached the server."""
+    if isinstance(exc, _UNSENT_HTTPX_ERRORS):
+        return True
+    if isinstance(exc, SandboxUnreachableError):
+        return isinstance(exc.__cause__, _UNSENT_HTTPX_ERRORS)
+    return False
+
+
+def _is_permanent_create_4xx(exc: BaseException) -> bool:
+    """Return True if the server definitively rejected POST /sandboxes without creating one."""
+    if not isinstance(exc, SandboxStreamError):
+        return False
+    if _is_in_progress_conflict(exc):
+        return False
+    status = exc.details.get("http_status")
+    if status in (408, 429):
+        return False
+    if isinstance(status, int) and 400 <= status < 500:
+        return True
+    if status is None and exc.code in (
+        "invalid_argument",
+        "failed_precondition",
+        "bad_request",
+        "unprocessable_entity",
+        "unauthenticated",
+        "permission_denied",
+        "not_found",
+        "already_exists",
+        "conflict",
+        "unimplemented",
+    ):
+        return True
+    return False
+
+
+def _is_retryable_create_error(exc: BaseException) -> bool:
+    """Return True if POST /sandboxes may be retried with the same Idempotency-Key."""
+    if isinstance(exc, SandboxUnreachableError):
+        return True
+    if isinstance(exc, SandboxStreamError):
+        status = exc.details.get("http_status")
+        if status in (408, 429, 500, 502, 503, 504):
+            return True
+        if exc.code in ("unavailable", "timeout", "deadline_exceeded", "resource_exhausted"):
+            return True
+    return False
+
+
+def _is_uncertain_post_error(exc: BaseException) -> bool:
+    """Return True if a failed POST /sandboxes attempt may have reached the server."""
+    if _is_definitely_unsent_error(exc):
+        return False
+    if _is_permanent_create_4xx(exc):
+        return False
+    if isinstance(exc, (asyncio.CancelledError, asyncio.TimeoutError, TimeoutError, KeyboardInterrupt)):
+        return True
+    if isinstance(exc, SandboxUnreachableError):
+        return True
+    if isinstance(exc, SandboxStreamError):
+        return True
+    return False
+
+
+def _retry_delay(exc: BaseException | None, default_backoff: float, remaining: float) -> float:
+    """Compute sleep duration honoring server Retry-After when present."""
+    if isinstance(exc, SandboxStreamError):
+        ra = exc.details.get("retry_after")
+        if isinstance(ra, (int, float)) and math.isfinite(ra) and ra >= 0:
+            return min(float(ra), remaining)
+    return min(default_backoff, remaining)
+
+
+def _client_max_retries(client: Any) -> int:
+    wrapper = getattr(client, "_client_wrapper", None)
+    getter = getattr(wrapper, "get_max_retries", None)
+    if callable(getter):
+        val = getter()
+        if isinstance(val, int) and val >= 0:
+            return val
+    return _POST_CREATE_DEFAULT_MAX_RETRIES
+
+
+def _client_timeout_seconds(client: Any) -> float | None:
+    wrapper = getattr(client, "_client_wrapper", None)
+    getter = getattr(wrapper, "get_timeout", None)
+    if callable(getter):
+        val = getter()
+        if isinstance(val, (int, float)) and math.isfinite(val) and val > 0:
+            return float(val)
+    return None
+
+
 async def _create_sandbox_once(
     client: Any,
     payload: dict[str, Any],
     *,
     idempotency_key: str,
     max_retries: int | None = None,
+    timeout: float | None = None,
 ) -> dict[str, Any]:
     sandboxes = _generated_sandboxes_client(client)
     fn = getattr(sandboxes, "create", None)
@@ -2906,6 +3071,7 @@ async def _create_sandbox_once(
         json=payload,
         headers=headers,
         max_retries=max_retries,
+        timeout=timeout,
     )
     return _to_dict(data)
 
@@ -2915,67 +3081,142 @@ async def _create_sandbox_request(
     payload: dict[str, Any],
     *,
     idempotency_key: str | None = None,
-    in_progress_timeout: float = _IN_PROGRESS_RETRY_WINDOW_SECONDS,
+    in_progress_timeout: float | None = None,
+    attempt_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     effective_key = idempotency_key if idempotency_key is not None else str(uuid.uuid4())
-    deadline = time.monotonic() + in_progress_timeout
-    backoff = 0.25
+    effective_in_progress_timeout = (
+        _IN_PROGRESS_RETRY_WINDOW_SECONDS if in_progress_timeout is None else in_progress_timeout
+    )
+    max_transient_retries = _client_max_retries(client)
+    state = attempt_state if attempt_state is not None else {}
+    state.setdefault("ever_uncertain", False)
+    state.setdefault("in_flight", False)
+
+    in_progress_deadline: float | None = None
+    in_progress_backoff = 0.25
+    transient_attempts = 0
+    transient_backoff = 0.25
+
     while True:
+        state["in_flight"] = True
         try:
-            return await _create_sandbox_once(
+            data = await _create_sandbox_once(
                 client,
                 payload,
                 idempotency_key=effective_key,
+                max_retries=0,
             )
+            state["in_flight"] = False
+            return data
         except SandboxStreamError as exc:
-            if not _is_in_progress_conflict(exc):
-                raise
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise
-            await asyncio.sleep(min(backoff, remaining))
-            backoff = min(backoff * 2.0, 2.0)
+            state["in_flight"] = False
+            if _is_uncertain_post_error(exc):
+                state["ever_uncertain"] = True
+
+            if _is_in_progress_conflict(exc):
+                now = time.monotonic()
+                if in_progress_deadline is None:
+                    # Start the in-progress budget on the first 409 in-progress, not before POST #1.
+                    in_progress_deadline = now + effective_in_progress_timeout
+                remaining = in_progress_deadline - now
+                if remaining <= 0:
+                    exc.details["idempotency_key"] = effective_key
+                    raise
+                sleep_for = _retry_delay(exc, in_progress_backoff, remaining)
+                if sleep_for > 0:
+                    await asyncio.sleep(sleep_for)
+                in_progress_backoff = min(in_progress_backoff * 2.0, 2.0)
+                continue
+
+            if _is_retryable_create_error(exc):
+                if in_progress_deadline is not None:
+                    remaining = in_progress_deadline - time.monotonic()
+                    if remaining > 0:
+                        sleep_for = _retry_delay(exc, in_progress_backoff, remaining)
+                        if sleep_for > 0:
+                            await asyncio.sleep(sleep_for)
+                        in_progress_backoff = min(in_progress_backoff * 2.0, 2.0)
+                        continue
+                if transient_attempts < max_transient_retries:
+                    transient_attempts += 1
+                    sleep_for = _retry_delay(exc, transient_backoff, transient_backoff)
+                    if sleep_for > 0:
+                        await asyncio.sleep(sleep_for)
+                    transient_backoff = min(transient_backoff * 2.0, 2.0)
+                    continue
+
+            exc.details["idempotency_key"] = effective_key
+            raise
+        except BaseException as exc:
+            was_in_flight = bool(state.get("in_flight"))
+            state["in_flight"] = False
+            if was_in_flight and _is_uncertain_post_error(exc):
+                state["ever_uncertain"] = True
+            raise
 
 
 async def _recover_and_stop_post_leak(
     client: Any,
     payload: dict[str, Any],
     idempotency_key: str,
+    *,
+    stop_recovered: bool = True,
+    budget_seconds: float | None = None,
 ) -> tuple[str | None, BaseException | None]:
-    """Replay ``POST /sandboxes`` under the same ``idempotency_key`` and stop any committed sandbox."""
+    """Replay ``POST /sandboxes`` under ``idempotency_key`` across the server create window.
+
+    Stops the recovered sandbox only when ``stop_recovered=True`` (SDK-generated key).
+    When ``stop_recovered=False`` (caller-supplied key), returns ``(leaked_id, None)``
+    without calling ``/stop`` so the caller can decide.
+    """
+    budget = _POST_RECOVERY_BUDGET_SECONDS if budget_seconds is None else budget_seconds
+    deadline = time.monotonic() + budget
     backoff = 0.15
     last_err: BaseException | None = None
-    for attempt in range(_POST_RECOVERY_MAX_ATTEMPTS):
+
+    while True:
+        remaining = deadline - time.monotonic()
+        req_timeout = min(30.0, max(1.0, remaining)) if remaining > 0 else 1.0
         try:
             data = await _create_sandbox_once(
                 client,
                 payload,
                 idempotency_key=idempotency_key,
                 max_retries=0,
+                timeout=req_timeout,
             )
         except SandboxStreamError as exc:
             last_err = exc
-            if _is_in_progress_conflict(exc) and attempt < _POST_RECOVERY_MAX_ATTEMPTS - 1:
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2.0, 1.5)
-                continue
-            return None, exc
+            if _is_permanent_create_4xx(exc):
+                return None, exc
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, last_err
+            sleep_for = _retry_delay(exc, backoff, remaining)
+            if sleep_for > 0:
+                await asyncio.sleep(sleep_for)
+            backoff = min(backoff * 2.0, 2.0)
+            continue
         except BaseException as exc:
             return None, exc
 
         leaked_id = data.get("id")
         if isinstance(leaked_id, str) and leaked_id:
+            if not stop_recovered:
+                return leaked_id, None
             try:
                 await _stop_sandbox_request(client, leaked_id)
             except SandboxStreamError as stop_exc:
-                if stop_exc.code == "not_found" or stop_exc.details.get("http_status") == 404:
+                if stop_exc.code == "not_found" or (
+                    stop_exc.details.get("http_status") == 404 and stop_exc.code != "unimplemented"
+                ):
                     return leaked_id, None
                 return leaked_id, stop_exc
             except BaseException as stop_exc:
                 return leaked_id, stop_exc
             return leaked_id, None
         return None, None
-    return None, last_err
 
 
 def _normalize_volumes(
@@ -3039,6 +3280,12 @@ async def _get_sandbox_request(
     *,
     wait_seconds: float | None = None,
 ) -> dict[str, Any]:
+    client_timeout = _client_timeout_seconds(client)
+    req_timeout: float | None = None
+    if wait_seconds is not None:
+        min_timeout = wait_seconds + 10.0
+        req_timeout = max(client_timeout, min_timeout) if client_timeout is not None else min_timeout
+
     sandboxes = _generated_sandboxes_client(client)
     fn = getattr(sandboxes, "get", None)
     if callable(fn):
@@ -3048,7 +3295,7 @@ async def _get_sandbox_request(
                     await fn(
                         sandbox_id,
                         wait_seconds=round(wait_seconds, 3),
-                        request_options={"timeout": wait_seconds + 10.0},
+                        request_options={"timeout": req_timeout},
                     )
                 )
             except TypeError:
@@ -3059,7 +3306,6 @@ async def _get_sandbox_request(
         return _to_dict(await fn(sandbox_id))
     quoted = urllib.parse.quote(sandbox_id, safe="")
     params = {"wait_seconds": round(wait_seconds, 3)} if wait_seconds is not None else None
-    req_timeout = (wait_seconds + 10.0) if wait_seconds is not None else None
     _, data = await _api_request(
         client,
         "GET",
@@ -3365,25 +3611,42 @@ async def _list_snapshots_request(client: Any) -> list[dict[str, Any]]:
     cursor: str | None = None
 
     while True:
-        if callable(fn):
-            resp = await (fn(cursor=cursor) if cursor is not None else fn())
-            if hasattr(resp, "__aiter__"):
-                async for item in resp:
-                    results.append(_to_dict(item))
-                return results
-            if isinstance(resp, list):
-                results.extend(_to_dict(item) for item in resp)
-                return results
-            dumped = _to_dict(resp)
-        else:
-            params = {"cursor": cursor} if cursor is not None else None
-            _, data = await _api_request(client, "GET", "sandboxes/snapshots", params=params)
-            if isinstance(data, list):
-                results.extend(_to_dict(item) for item in data)
-                return results
-            dumped = _to_dict(data)
+        try:
+            if callable(fn):
+                resp = await (fn(cursor=cursor) if cursor is not None else fn())
+                if hasattr(resp, "__aiter__"):
+                    async for item in resp:
+                        results.append(_to_dict(item))
+                    return results
+                if isinstance(resp, list):
+                    results.extend(_to_dict(item) for item in resp)
+                    return results
+                dumped = _to_dict(resp)
+            else:
+                params = {"cursor": cursor} if cursor is not None else None
+                _, data = await _api_request(client, "GET", "sandboxes/snapshots", params=params)
+                if isinstance(data, list):
+                    results.extend(_to_dict(item) for item in data)
+                    return results
+                dumped = _to_dict(data)
+        except SandboxStreamError as exc:
+            status = exc.details.get("http_status")
+            if status in (404, 405, 501) or exc.code == "unimplemented":
+                raise SandboxStreamError(
+                    "unimplemented",
+                    exc.message or "sandbox snapshots API is not available on this server",
+                    exc.details,
+                ) from None
+            raise
 
-        items = dumped.get("data", [])
+        items = dumped.get("data")
+        if not isinstance(items, list):
+            items = dumped.get("snapshots")
+        if not isinstance(items, list):
+            raise SandboxStreamError(
+                "unimplemented",
+                "sandbox snapshots API is not available on this server",
+            )
         results.extend(_to_dict(item) for item in items)
 
         next_cursor = dumped.get("next_cursor")
@@ -3505,6 +3768,61 @@ def _add_sorted_to_tar(archive: tarfile.TarFile, path: str, arcname: str) -> Non
             _add_sorted_to_tar(archive, child_path, child_arc)
     else:
         archive.add(path, arcname=arcname, recursive=False, filter=_deterministic_cp_tar_filter)
+
+
+class _TransferSizeExceeded(Exception):
+    pass
+
+
+class _CappedHashFile:
+    """File-like sink that hashes bytes into a TemporaryFile and aborts once ``limit`` is exceeded."""
+
+    def __init__(self, tmp: IO[bytes], limit: int) -> None:
+        self._tmp = tmp
+        self._limit = limit
+        self._hasher = hashlib.sha256()
+        self.size = 0
+
+    def write(self, data: bytes | bytearray | memoryview) -> int:
+        mv = memoryview(data)
+        n = mv.nbytes
+        if self.size + n > self._limit:
+            raise _TransferSizeExceeded()
+        self._tmp.write(mv)
+        self._hasher.update(mv)
+        self.size += n
+        return n
+
+    def flush(self) -> None:
+        self._tmp.flush()
+
+    @property
+    def sha256_hex(self) -> str:
+        return self._hasher.hexdigest()
+
+
+def _pack_deterministic_tar_gz_to_tempfile(
+    src: str,
+    arcname: str,
+    max_bytes: int,
+) -> tuple[IO[bytes], int, str] | None:
+    tmp: IO[bytes] = tempfile.TemporaryFile(mode="w+b")
+    sink = _CappedHashFile(tmp, max_bytes)
+    try:
+        with (
+            gzip.GzipFile(fileobj=sink, mode="wb", compresslevel=1, mtime=0) as gz,
+            tarfile.open(fileobj=gz, mode="w", dereference=False) as archive,
+        ):
+            _add_sorted_to_tar(archive, src, arcname)
+        sink.flush()
+    except _TransferSizeExceeded:
+        tmp.close()
+        return None
+    except BaseException:
+        tmp.close()
+        raise
+    tmp.seek(0)
+    return tmp, sink.size, sink.sha256_hex
 
 
 def _pack_deterministic_tar_gz(src: str, arcname: str) -> tuple[bytes, str]:

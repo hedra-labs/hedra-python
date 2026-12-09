@@ -6,8 +6,10 @@
 # works regardless of import order. AsyncHedra also exposes the built-in async
 # gRPC sandbox streaming client (`sandbox_stream` / `aclose_sandbox_streams`).
 
+import asyncio
 import contextlib
 import os
+import sys
 import threading
 import typing
 import urllib.parse
@@ -63,7 +65,23 @@ if typing.TYPE_CHECKING:
     from .sandbox_stream.sandbox import _SandboxCreateContext
     from .sandbox_stream.sync import _SyncLoopRunner
 
+
+def _user_stacklevel() -> int:
+    """Return the warnings stacklevel pointing at the first frame outside the ``hedra`` package."""
+    pkg_dir = os.path.dirname(os.path.abspath(__file__))
+    frame: typing.Any = sys._getframe(1)
+    level = 1
+    while frame is not None:
+        filename = os.path.abspath(frame.f_code.co_filename)
+        if not filename.startswith(pkg_dir + os.sep):
+            return level
+        frame = frame.f_back
+        level += 1
+    return 2
+
+
 _UNSET_SENTINEL: typing.Any = object()
+
 
 _LAZY_SANDBOX_EXPORTS = frozenset(
     {
@@ -286,7 +304,7 @@ class Hedra(BaseHedra):
                         "pass sandbox_async_client=AsyncHedra(httpx_client=httpx.AsyncClient(...)) "
                         "to reuse custom transports, proxies, or CA bundles.",
                         UserWarning,
-                        stacklevel=3,
+                        stacklevel=_user_stacklevel(),
                     )
                 wrapper = self._client_wrapper
                 async_client = AsyncHedra(
@@ -403,7 +421,15 @@ class Hedra(BaseHedra):
         )
 
     def close_sandbox_streams(self) -> None:
-        """Close all sandbox gRPC channels and stop the background sync event loop."""
+        """Close all sandbox gRPC channels and stop the background sync event loop.
+
+        No-op on the shared process-wide default client (created when no explicit
+        ``client`` is passed to ``SyncSandbox`` / ``Volume`` / ``Secret``), so
+        closing one handle never disrupts other threads; that shared client is
+        cleaned up at process exit.
+        """
+        if getattr(self, "_is_shared_default_sync_client", False):
+            return
         with self._sandbox_sync_lock:
             runner = self._sandbox_sync_runner
             self._sandbox_sync_runner = None
@@ -449,6 +475,7 @@ class AsyncHedra(AsyncBaseHedra):
         self._sandbox_session_manager: typing.Optional["AsyncSandboxSessionManager"] = None
         self._sandboxes_client: typing.Optional["AsyncSandboxesClient"] = None
         self._sandboxes_generated_override: typing.Any = None
+        self._pending_create_recoveries: typing.Set[asyncio.Task[typing.Any]] = set()
 
     def _get_generated_sandboxes_client(self) -> typing.Any:
         if self._sandboxes_generated_override is not None:
@@ -640,7 +667,10 @@ class AsyncHedra(AsyncBaseHedra):
         )
 
     async def aclose_sandbox_streams(self) -> None:
-        """Close all open sandbox broker gRPC channels created by this client."""
+        """Await any pending create-recovery tasks and close all open sandbox broker gRPC channels."""
+        pending = list(self._pending_create_recoveries)
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         manager = self._sandbox_session_manager
         self._sandbox_session_manager = None
         if manager is not None:

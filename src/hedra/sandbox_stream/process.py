@@ -9,10 +9,10 @@ import math
 import time
 from collections.abc import AsyncIterator, Coroutine, Generator, Mapping, Sequence
 from types import TracebackType
-from typing import Any
+from typing import Any, NoReturn
 
 from ._grpc import require_grpc, require_proto
-from .errors import SandboxStreamError, _from_rpc
+from .errors import SandboxStreamError, _from_rpc, _from_rpc_parts
 from .secret import Secret, _merge_exec_env_and_secrets
 from .session import AsyncSandboxSessionManager, _is_auth_error
 
@@ -21,7 +21,7 @@ _STDIN_CHUNK = 32 << 10
 
 def _client_exec_deadline(timeout_s: float) -> float:
     """Compute client-side RPC timeout (requested timeout + grace for server exit frame)."""
-    grace = min(2.0, max(0.25, timeout_s * 0.1))
+    grace = max(2.0, timeout_s * 0.1)
     return timeout_s + grace
 
 
@@ -142,6 +142,7 @@ class AsyncProcess:
         self._killed = False
         self._returncode: int | None = None
         self._timed_out = False
+        self._received_any_frame = False
         self._error: SandboxStreamError | None = None
         self._done = asyncio.Event()
         self._stdout = AsyncProcessStream(self._stdout_q, lambda: self._error)
@@ -246,7 +247,7 @@ class AsyncProcess:
     async def _pump(self) -> None:
         grpc, grpc_aio = require_grpc()
         session_pb2, _ = require_proto()
-        received_any_frame = False
+        received_exit_code = False
         try:
             while True:
                 if self._client_deadline is not None:
@@ -269,7 +270,7 @@ class AsyncProcess:
                     frame = await self._call.read()
                 if frame == grpc_aio.EOF:
                     break
-                received_any_frame = True
+                self._received_any_frame = True
                 which = frame.WhichOneof("frame")
                 if which == "data":
                     chunk = bytes(frame.data.chunk)
@@ -282,12 +283,17 @@ class AsyncProcess:
                 elif which == "exit_code":
                     self._returncode = int(frame.exit_code)
                     self._timed_out = bool(frame.exit_timed_out)
+                    received_exit_code = True
+                    # Exit frame arrived; drop client deadline so a late EOF never overwrites exit code.
+                    self._client_deadline = None
         except asyncio.CancelledError:
             raise
         except grpc_aio.AioRpcError as exc:
-            if not received_any_frame and _is_auth_error(exc) and self._manager is not None:
+            if not self._received_any_frame and _is_auth_error(exc) and self._manager is not None:
                 self._manager.invalidate(self._sandbox, self._replica, token=self._token)
-            if self._client_deadline is not None and exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
+            if received_exit_code and exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
+                pass
+            elif self._client_deadline is not None and exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
                 self._timed_out = True
                 self._returncode = 124
             elif not self._killed:
@@ -319,6 +325,46 @@ class AsyncProcess:
         """Return the process exit code if finished, else ``None``."""
         return self._returncode
 
+    async def _handle_write_error(self, exc: BaseException) -> NoReturn:
+        grpc, grpc_aio = require_grpc()
+        if isinstance(exc, grpc_aio.AioRpcError):
+            if not self._received_any_frame and _is_auth_error(exc) and self._manager is not None:
+                self._manager.invalidate(self._sandbox, self._replica, token=self._token)
+            if self._client_deadline is not None and exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
+                self._timed_out = True
+                self._returncode = 124
+            raise _from_rpc(exc) from None
+        if isinstance(exc, asyncio.InvalidStateError):
+            code = None
+            details = ""
+            trailing = None
+            with contextlib.suppress(Exception):
+                code = await self._call.code()
+            with contextlib.suppress(Exception):
+                details = (await self._call.details()) or ""
+            with contextlib.suppress(Exception):
+                trailing = await self._call.trailing_metadata()
+            if code is not None and code != grpc.StatusCode.OK:
+                if (
+                    code == grpc.StatusCode.UNAUTHENTICATED
+                    and not self._received_any_frame
+                    and self._manager is not None
+                ):
+                    self._manager.invalidate(self._sandbox, self._replica, token=self._token)
+                if code == grpc.StatusCode.DEADLINE_EXCEEDED and self._client_deadline is not None:
+                    self._timed_out = True
+                    self._returncode = 124
+                if self._timed_out and code in (grpc.StatusCode.CANCELLED, grpc.StatusCode.DEADLINE_EXCEEDED):
+                    raise SandboxStreamError("timeout", "the sandbox did not answer within the deadline") from None
+                raise _from_rpc_parts(code, details, trailing) from None
+            if self._timed_out or (self._client_deadline is not None and time.monotonic() >= self._client_deadline):
+                self._timed_out = True
+                if self._returncode is None:
+                    self._returncode = 124
+                raise SandboxStreamError("timeout", "the sandbox did not answer within the deadline") from None
+            raise SandboxStreamError("cancelled", str(exc) or "process stream is already closed") from None
+        raise exc
+
     async def write_stdin(self, data: bytes) -> None:
         """Write raw bytes to the process's stdin."""
         if isinstance(data, str) or not isinstance(data, (bytes, bytearray, memoryview)):
@@ -334,8 +380,8 @@ class AsyncProcess:
             try:
                 for offset in range(0, len(raw), _STDIN_CHUNK):
                     await self._call.write(session_pb2.ExecClientFrame(stdin=raw[offset : offset + _STDIN_CHUNK]))
-            except grpc_aio.AioRpcError as exc:
-                raise _from_rpc(exc) from None
+            except (grpc_aio.AioRpcError, asyncio.InvalidStateError) as exc:
+                await self._handle_write_error(exc)
 
     async def close_stdin(self) -> None:
         """Close the process's stdin (sending ``stdin_eof``)."""
@@ -354,7 +400,10 @@ class AsyncProcess:
     async def wait(self, timeout: float | None = None) -> int:
         """Wait for the process to exit and return its exit code."""
         if timeout is not None:
-            await asyncio.wait_for(self._done.wait(), timeout=timeout)
+            try:
+                await asyncio.wait_for(self._done.wait(), timeout=timeout)
+            except asyncio.TimeoutError as exc:
+                raise TimeoutError(f"process did not exit within {timeout}s") from exc
         else:
             await self._done.wait()
         if self._error is not None and not self._killed:

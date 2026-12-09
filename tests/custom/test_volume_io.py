@@ -28,7 +28,7 @@ def test_volume_commit_exports_and_path_validation() -> None:
     assert volume_mod._normalize_volume_file_path("///dir//file.bin") == "dir/file.bin"
     assert volume_mod._normalize_volume_file_path("hello.txt") == "hello.txt"
 
-    # Invalid paths rejected (matching hedra-compute#1314)
+    # Invalid paths rejected
     for bad in (
         "",
         "/",
@@ -191,7 +191,8 @@ async def test_volume_out_of_band_io_async_and_sync(
             )
 
         if request.method == "GET" and path == "/v3/sandboxes/volumes/weights/files":
-            cursor = qs.get("cursor")
+            after = qs.get("after")
+            prefix = qs.get("prefix", "")
             all_files = [
                 {
                     "path": p,
@@ -202,10 +203,11 @@ async def test_volume_out_of_band_io_async_and_sync(
                     "sha256": e["sha256"],
                 }
                 for p, e in sorted(manifest.items())
+                if not prefix or p.startswith(prefix)
             ]
-            if cursor is None and len(all_files) > 1:
+            if after is None and len(all_files) > 1:
                 return httpx.Response(200, json={"files": all_files[:1], "next": "p2"})
-            if cursor == "p2":
+            if after == "p2":
                 return httpx.Response(200, json={"files": all_files[1:], "next": None})
             return httpx.Response(200, json={"files": all_files, "next": None})
 
@@ -288,8 +290,8 @@ async def test_volume_out_of_band_io_async_and_sync(
         assert verify_calls[0]["size_bytes"] == len(big_payload)
         assert verify_calls[0]["sha256"] == hashlib.sha256(big_payload).hexdigest()
 
-        # 6. alist_files parses #1314 {"files": [...], "next": ...} with pagination
-        listed = await vol.alist_files("/")
+        # 6. alist_files parses {"files": [...], "next": ...} with prefix/after pagination
+        listed = await vol.alist_files("/", recursive=True)
         assert len(listed) == 4
         assert all(isinstance(e, VolumeFileEntry) for e in listed)
         assert {e.path for e in listed} == {
@@ -298,6 +300,11 @@ async def test_volume_out_of_band_io_async_and_sync(
             "models/retry.txt",
             "models/big.bin",
         }
+        # Non-recursive under /models returns direct children; under / returns none (all are under models/)
+        assert len(await vol.alist_files("/models")) == 4
+        assert await vol.alist_files("/") == []
+        with pytest.raises(ValueError, match="generation"):
+            await vol.alist_files("/", generation=1)
 
         # 7. aread_file happy path + SHA-256 mismatch error
         got = await vol.aread_file("/models/hello.txt", generation=2)
@@ -355,7 +362,8 @@ async def test_volume_out_of_band_io_async_and_sync(
         sc3 = lazy_sync.remove_file("sync/hello.txt")
         assert sc3.generation == 12
         assert len(lazy_sync.commits(limit=5)) >= 5
-        assert len(lazy_sync.list_files("/")) >= 1
+        assert len(lazy_sync.list_files("/", recursive=True)) >= 1
+        assert len(lazy_sync.list_files("/sync")) == 1
     finally:
         sync_client.close_sandbox_streams()
         await async_client.aclose_sandbox_streams()

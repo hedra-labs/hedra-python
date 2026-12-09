@@ -560,7 +560,14 @@ class AsyncSandboxFilesystem:
         raise SandboxStreamError("unauthenticated", "authentication failed after session refresh")
 
     async def rename(self, old_path: str, new_path: str) -> FileInfo | None:
-        """Rename/move ``old_path`` to ``new_path`` inside the sandbox via ``Exec`` (``mv``) + ``FsStat``."""
+        """Rename/move ``old_path`` to ``new_path`` inside the sandbox via ``Exec`` (``sh`` + ``mv``) + ``FsStat``.
+
+        Requires the ``sandboxes:exec`` scope and ``sh`` in the sandbox image.
+        Refuses to move onto an existing non-symlink directory (raising
+        ``SandboxStreamError("invalid_argument", ...)``) rather than nesting the
+        source inside it. Returns ``None`` if the move succeeded but the
+        follow-up ``stat`` fails.
+        """
         clean_old = _check_abs_path(old_path)
         clean_new = _check_abs_path(new_path)
         from .stream import AsyncSandboxStream
@@ -570,6 +577,8 @@ class AsyncSandboxFilesystem:
             [
                 "sh",
                 "-c",
+                'if [ ! -e "$1" ] && [ ! -L "$1" ]; then echo "$1: No such file or directory" >&2; exit 1; fi; '
+                'if [ -d "$2" ] && [ ! -L "$2" ]; then echo "$2: Is a directory" >&2; exit 1; fi; '
                 'mkdir -p -- "$(dirname "$2")" && mv -f -- "$1" "$2"',
                 "hedra-rename",
                 clean_old,
@@ -578,14 +587,18 @@ class AsyncSandboxFilesystem:
         )
         if res.exit_code != 0:
             err_msg = res.stderr.decode("utf-8", errors="replace").strip() or f"mv exited with code {res.exit_code}"
-            code = "not_found" if "No such file" in err_msg else "internal"
+            if "No such file" in err_msg:
+                code = "not_found"
+            elif "Is a directory" in err_msg:
+                code = "invalid_argument"
+            else:
+                code = "internal"
             raise SandboxStreamError(code, err_msg)
         try:
             return await self.stat(clean_new)
-        except SandboxStreamError as exc:
-            if exc.code == "unimplemented":
-                return None
-            raise
+        except SandboxStreamError:
+            # The move already happened; a failed follow-up stat must not report it as failed.
+            return None
 
     async def watch(
         self,

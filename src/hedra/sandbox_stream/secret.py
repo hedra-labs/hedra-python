@@ -264,7 +264,7 @@ class Secret:
             quoted = urllib.parse.quote(clean, safe="")
             await _api_request(resolved, "DELETE", f"sandboxes/environment-variables/{quoted}")
         except SandboxStreamError as exc:
-            if exc.code == "not_found" or exc.details.get("http_status") == 404:
+            if exc.code == "not_found" or (exc.details.get("http_status") == 404 and exc.code != "unimplemented"):
                 return
             raise
 

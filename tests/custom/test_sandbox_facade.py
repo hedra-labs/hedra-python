@@ -323,10 +323,11 @@ def test_pack_build_context_deterministic_and_dockerignore(tmp_path: Path) -> No
     (ctx / "src").mkdir(parents=True)
     (ctx / "node_modules" / "pkg").mkdir(parents=True)
     (ctx / "src" / "main.py").write_text("print('ok')\n")
-    (ctx / "src" / "debug.log").write_text("ignore me\n")
+    (ctx / "root.log").write_text("ignore root log\n")
+    (ctx / "src" / "debug.log").write_text("ignore nested log via **/*.log\n")
     (ctx / "src" / "keep.log").write_text("keep me\n")
     (ctx / "node_modules" / "pkg" / "index.js").write_text("ignored\n")
-    (ctx / ".dockerignore").write_text("# comment\nnode_modules/\n*.log\n!src/keep.log\n")
+    (ctx / ".dockerignore").write_text("# comment\nnode_modules/\n**/*.log\n!src/keep.log\n")
 
     tar1, sha1 = _pack_build_context(str(ctx))
     tar2, sha2 = _pack_build_context(str(ctx))
@@ -340,6 +341,7 @@ def test_pack_build_context_deterministic_and_dockerignore(tmp_path: Path) -> No
 
     assert "src/main.py" in names
     assert "src/keep.log" in names
+    assert "root.log" not in names
     assert "src/debug.log" not in names
     assert all(not n.startswith("node_modules") for n in names)
 
@@ -598,7 +600,6 @@ async def test_sandbox_create_payload_options_and_validation() -> None:
         "gpu_fallbacks": ["a100:1", "l40s:1"],
         "command": ["python3", "serve.py"],
         "idle": False,
-        "stop_after_inactive_seconds": 3600,
         "egress": {
             "cidrs": ["203.0.113.0/24"],
             "hosts": ["api.github.com"],
@@ -1271,7 +1272,7 @@ async def test_wait_until_active_waits_for_replica_running_and_probes_exec(
         nonlocal get_calls
         path = request.url.path
         if request.method == "POST" and path == "/v3/sandboxes":
-            # Real diffusion behavior: POST returns status="active" with instances=None!
+            # Server behavior: POST can return status="active" with instances=None!
             return httpx.Response(
                 201,
                 json={
@@ -2255,8 +2256,7 @@ async def test_zero_boilerplate_default_image_and_optional_client(
     monkeypatch.setattr(hedra.client, "Hedra", make_mock_hedra)
     import hedra.sandbox_stream.sync as _sync_mod
 
-    monkeypatch.setattr(_sync_mod, "_default_sync_client", None)
-    monkeypatch.setattr(_sync_mod, "_default_sync_client_pid", None)
+    monkeypatch.setattr(_sync_mod, "_default_sync_clients", {})
 
     # Async: zero-argument create uses default image "python:3.12-slim", default 3600s idle timeout, and lazy AsyncHedra()
     sb = await AsyncSandbox.create(wait=False)
