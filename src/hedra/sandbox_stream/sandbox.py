@@ -1325,6 +1325,11 @@ class AsyncSandbox:
           ``snap_...`` snapshot ID string, creates a new sandbox from the snapshot's
           OCI image, automatically inheriting non-sensitive ``source_config`` shape
           fields unless explicitly overridden.
+
+        An in-place resume keeps the sandbox's own configuration: the shape, idle
+        and network arguments apply only when a new sandbox is created from a
+        snapshot. Use ``update()`` / ``set_idle_timeout()`` on the returned handle
+        to change a resumed sandbox.
         """
         if isinstance(client, (AsyncSandbox, SandboxSnapshot, str)):
             if snapshot is not None:
@@ -2281,6 +2286,13 @@ class AsyncSandbox:
 
         Restore later with ``AsyncSandbox.resume(snapshot, ...)`` (or ``resume(sb)``
         for native pause).
+
+        The snapshot records an explicit ``idle_timeout`` /
+        ``stop_after_inactive_seconds`` choice (``None`` included) only on the
+        handle ``create()`` returned: the API does not report the setting, so a
+        handle from ``from_id`` / ``from_name`` / ``list`` does not know it. On
+        the fallback path, ``resume()`` of such a snapshot applies the 1 h idle
+        default again unless you pass the value.
         """
         source_config = self._extract_source_config()
         try:
@@ -2420,6 +2432,11 @@ class AsyncSandbox:
 
         Passing a ``str`` executes it via ``["bash", "-c", argv]``; passing a
         sequence of strings executes it directly as ``argv``.
+
+        ``workdir`` / ``cwd`` and ``secrets`` / ``secret_names`` need a sandbox
+        broker that includes hedra-compute#1485. A broker without it ignores them
+        and reports no error: the command runs in the image's default directory
+        and without those secrets.
         """
         raw = await self.stream.exec(
             _normalize_argv(argv),
@@ -2450,7 +2467,13 @@ class AsyncSandbox:
         secret_names: Sequence[str] | None = None,
         secrets: Sequence[Secret | str] | None = None,
     ) -> AbstractAsyncContextManager[AsyncTTYSession]:
-        """Open an interactive PTY session as an async context manager."""
+        """Open an interactive PTY session as an async context manager.
+
+        ``workdir`` / ``cwd`` and ``secrets`` / ``secret_names`` need a sandbox
+        broker that includes hedra-compute#1485. A broker without it ignores them
+        and reports no error: the command runs in the image's default directory
+        and without those secrets.
+        """
         return self.stream.exec_tty(
             _normalize_argv(argv),
             env=env,
@@ -2476,7 +2499,13 @@ class AsyncSandbox:
         secret_names: Sequence[str] | None = None,
         secrets: Sequence[Secret | str] | None = None,
     ) -> _AsyncProcessSpawnContext:
-        """Spawn a detached live process inside the sandbox."""
+        """Spawn a detached live process inside the sandbox.
+
+        ``workdir`` / ``cwd`` and ``secrets`` / ``secret_names`` need a sandbox
+        broker that includes hedra-compute#1485. A broker without it ignores them
+        and reports no error: the command runs in the image's default directory
+        and without those secrets.
+        """
         return self.stream.spawn(
             _normalize_argv(argv),
             env=env,
@@ -3055,8 +3084,15 @@ def _is_uncertain_post_error(exc: BaseException) -> bool:
     if isinstance(exc, SandboxUnreachableError):
         return True
     if isinstance(exc, SandboxStreamError):
+        status = exc.details.get("http_status")
         # The server answers 429 before any row exists (quota, rate limit): nothing to recover.
-        return exc.details.get("http_status") != 429
+        if status == 429:
+            return False
+        # A 503 in the API's own error envelope is a refusal that released the key, so a replay
+        # would be a new create. A bare 503 (a load balancer's) says nothing about the POST.
+        if status == 503 and exc.code not in ("internal", "unimplemented"):
+            return False
+        return True
     return False
 
 

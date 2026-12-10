@@ -1273,7 +1273,11 @@ class SyncSandbox:
         probe_exec: bool = True,
         idempotency_key: str | None = None,
     ) -> SyncSandbox:
-        """Resume a paused sandbox in place or recreate one from a filesystem snapshot."""
+        """Resume a paused sandbox in place or recreate one from a filesystem snapshot.
+
+        An in-place resume keeps the sandbox's own configuration; see
+        ``AsyncSandbox.resume``.
+        """
         if isinstance(client, (SyncSandbox, SandboxSnapshot, str)):
             if snapshot is not None:
                 raise TypeError("resume() received duplicate 'snapshot' arguments")
@@ -1665,6 +1669,9 @@ class SyncSandbox:
     ) -> SandboxSnapshot:
         """Pause the sandbox via native ``POST /sandboxes/{id}/pause`` when supported,
         falling back to ``snapshot_filesystem()`` + ``terminate()`` when unavailable.
+
+        Only the handle ``create()`` returned records an explicit idle setting in
+        the snapshot; see ``AsyncSandbox.pause``.
         """
         return self._runner.run(
             self._inner.pause(
@@ -1777,7 +1784,13 @@ class SyncSandbox:
         secret_names: Sequence[str] | None = None,
         secrets: Sequence[Secret | str] | None = None,
     ) -> CommandResult:
-        """Run a command inside the sandbox synchronously and return a ``CommandResult``."""
+        """Run a command inside the sandbox synchronously and return a ``CommandResult``.
+
+        ``workdir`` / ``cwd`` and ``secrets`` / ``secret_names`` need a sandbox
+        broker that includes hedra-compute#1485. A broker without it ignores them
+        and reports no error: the command runs in the image's default directory
+        and without those secrets.
+        """
         async_stdin: Any = None
         if stdin is not None:
             if isinstance(stdin, str):
@@ -1819,7 +1832,13 @@ class SyncSandbox:
         secret_names: Sequence[str] | None = None,
         secrets: Sequence[Secret | str] | None = None,
     ) -> SyncTTYSession:
-        """Open a synchronous interactive PTY session (context manager)."""
+        """Open a synchronous interactive PTY session (context manager).
+
+        ``workdir`` / ``cwd`` and ``secrets`` / ``secret_names`` need a sandbox
+        broker that includes hedra-compute#1485. A broker without it ignores them
+        and reports no error: the command runs in the image's default directory
+        and without those secrets.
+        """
         ctx = self._inner.exec_tty(
             argv,
             env=env,
@@ -1846,7 +1865,13 @@ class SyncSandbox:
         secret_names: Sequence[str] | None = None,
         secrets: Sequence[Secret | str] | None = None,
     ) -> SyncProcess:
-        """Spawn a detached live process inside the sandbox."""
+        """Spawn a detached live process inside the sandbox.
+
+        ``workdir`` / ``cwd`` and ``secrets`` / ``secret_names`` need a sandbox
+        broker that includes hedra-compute#1485. A broker without it ignores them
+        and reports no error: the command runs in the image's default directory
+        and without those secrets.
+        """
         inner_proc = self._runner.run(
             self._inner.spawn(
                 argv,

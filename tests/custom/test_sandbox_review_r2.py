@@ -28,6 +28,7 @@ import queue
 import sys
 import tarfile
 import threading
+import time
 import warnings
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
@@ -58,6 +59,15 @@ from hedra.sandbox_stream._proto import session_pb2, session_pb2_grpc, status_pb
 from hedra.sandbox_stream.image import _pack_build_context
 from hedra.sandbox_stream.process import _client_exec_deadline
 from hedra.sandbox_stream.stream import _DOWNLOAD_SCRIPT_GZ, _extract_tar, _QueueReader
+
+
+async def _wait_rpc_done(call: Any) -> None:
+    """Wait until the broker has ended ``call``, so the next client write fails for certain."""
+    deadline = time.monotonic() + 5.0
+    while not call.done():
+        assert time.monotonic() < deadline, "the RPC did not finish"
+        await asyncio.sleep(0.005)
+
 
 # ------------------------------------------------------------------ 1. Create recovery (R1r, R2r, N-C2, N-C3, R3r)
 
@@ -255,7 +265,9 @@ async def test_nc2_unsent_errors_never_replay_and_all_uncertain_arms_recover(
     assert rt_exc.value.details.get("sandbox_id") == "sb_rt"
     assert "idempotency_key" in rt_exc.value.details
 
-    # 3. 5xx (503) IS uncertain -> triggers recovery and stops leaked sandbox
+    # 3. A bare 5xx (a load balancer's 503, no API error envelope) IS uncertain -> triggers
+    # recovery and stops the leaked sandbox. An enveloped 503 is the API's own refusal, which
+    # released the key (test_n2_429_enveloped_503_refusal_skips_recovery_but_bare_503_recovers).
     s503_calls = 0
     s503_stopped: list[str] = []
 
@@ -264,7 +276,7 @@ async def test_nc2_unsent_errors_never_replay_and_all_uncertain_arms_recover(
         if request.url.path == "/v3/sandboxes":
             s503_calls += 1
             if s503_calls == 1:
-                return httpx.Response(503, json={"error": {"code": "UNAVAILABLE", "message": "gw timeout"}})
+                return httpx.Response(503, text="upstream connect error or disconnect/reset before headers")
             return httpx.Response(201, json={"id": "sb_503", "name": "s", "status": "active"})
         if request.url.path == "/v3/sandboxes/sb_503/stop":
             s503_stopped.append("sb_503")
@@ -1256,8 +1268,8 @@ async def test_r12_exec_tty_write_before_read_and_write_after_deadline() -> None
     try:
         # 1. Write-before-read when server aborts UNAUTHENTICATED
         async with stream.exec_tty(["sh"]) as tty:
-            # Give server time to abort before writing (forces InvalidStateError in grpc.aio!)
-            await asyncio.sleep(0.05)
+            # Wait until the broker's abort has ended the RPC, so the write fails for certain.
+            await _wait_rpc_done(tty._call)
             with pytest.raises(SandboxStreamError) as exc_info:
                 await tty.send_stdin(b"hello\n")
             assert exc_info.value.code == "unauthenticated"

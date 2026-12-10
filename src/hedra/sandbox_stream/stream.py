@@ -30,8 +30,12 @@ from .errors import (
     SandboxDisconnectedError,
     SandboxStreamError,
     SandboxUnreachableError,
+    _FirstRpcStatus,
     _from_rpc,
     _from_rpc_parts,
+    _unmask_rpc_error,
+    _unmask_status,
+    _watch_first_status,
 )
 from .filesystem import AsyncSandboxFilesystem
 from .process import AsyncProcess, _AsyncProcessSpawnContext, _client_exec_deadline
@@ -255,8 +259,10 @@ class AsyncTTYSession:
         client_timeout: float | None = None,
         start_kwargs: dict[str, Any] | None = None,
         fallback_client_timeout: float | None = None,
+        first_status: _FirstRpcStatus | None = None,
     ) -> None:
         self._call = call
+        self._first_status = first_status if first_status is not None else _watch_first_status(call)
         self._manager = manager
         self._sandbox = sandbox
         self._replica = replica
@@ -287,12 +293,15 @@ class AsyncTTYSession:
     async def _handle_write_error(self, exc: BaseException) -> NoReturn:
         grpc, grpc_aio = require_grpc()
         if isinstance(exc, grpc_aio.AioRpcError):
-            if not self._received_any_frame and _is_auth_error(exc) and self._manager is not None:
+            rpc_exc = _unmask_rpc_error(exc, self._first_status)
+            if rpc_exc.code() == grpc.StatusCode.OK:
+                raise SandboxStreamError("cancelled", "PTY stream is already closed") from None
+            if not self._received_any_frame and _is_auth_error(rpc_exc) and self._manager is not None:
                 self._manager.invalidate(self._sandbox, self._replica, token=self._token)
-            if self._client_deadline is not None and exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
+            if self._client_deadline is not None and rpc_exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
                 self._timed_out = True
                 self._exit_code = 124
-            raise _from_rpc(exc) from None
+            raise _from_rpc(rpc_exc) from None
         if isinstance(exc, asyncio.InvalidStateError):
             done_fn = getattr(self._call, "done", None)
             if callable(done_fn):
@@ -310,6 +319,7 @@ class AsyncTTYSession:
                 details = (await self._call.details()) or ""
             with contextlib.suppress(Exception):
                 trailing = await self._call.trailing_metadata()
+            code, details, trailing = _unmask_status(code, details, trailing, self._first_status)
             if code is not None and code != grpc.StatusCode.OK:
                 if (
                     code == grpc.StatusCode.UNAUTHENTICATED
@@ -422,9 +432,10 @@ class AsyncTTYSession:
                         # Exit frame arrived; drop client deadline so a late EOF never overwrites exit code.
                         self._client_deadline = None
             except grpc_aio.AioRpcError as exc:
+                exc = _unmask_rpc_error(exc, self._first_status)
                 if not self._received_any_frame and _is_auth_error(exc) and self._manager is not None:
                     self._manager.invalidate(self._sandbox, self._replica, token=self._token)
-                if received_exit_code:
+                if received_exit_code or exc.code() == grpc.StatusCode.OK:
                     return
                 if self._client_deadline is not None and exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
                     self._timed_out = True
@@ -459,10 +470,12 @@ class AsyncTTYSession:
                         if fallback_timeout is not None and fallback_timeout > 0:
                             call_kwargs["timeout"] = fallback_timeout
                         new_call = stub.Exec(**call_kwargs)
+                        new_first_status = _watch_first_status(new_call)
                         async with self._write_lock:
                             with contextlib.suppress(Exception):
                                 self._call.cancel()
                             self._call = new_call
+                            self._first_status = new_first_status
                             self._token = creds.token
                             await new_call.write(
                                 session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**retry_kwargs))
@@ -1275,6 +1288,11 @@ class AsyncSandboxStream:
         live to the callback instead of being buffered in
         ``ExecResult.stdout`` / ``ExecResult.stderr``. ``stdin`` accepts a
         UTF-8 ``str``, ``bytes``, or an ``AsyncIterable[bytes]``.
+
+        ``workdir`` / ``cwd`` and ``secrets`` / ``secret_names`` need a sandbox
+        broker that includes hedra-compute#1485. A broker without it ignores them
+        and reports no error: the command runs in the image's default directory
+        and without those secrets.
         """
         effective_workdir = _resolve_workdir(workdir, cwd)
         effective_timeout, effective_timeout_float = _resolve_timeout(timeout_seconds, timeout)
@@ -1334,6 +1352,7 @@ class AsyncSandboxStream:
             if client_timeout is not None:
                 call_kwargs["timeout"] = client_timeout
             call = stub.Exec(**call_kwargs)
+            first_status = _watch_first_status(call)
             client_deadline = (time.monotonic() + client_timeout) if client_timeout is not None else None
 
             out = bytearray()
@@ -1440,7 +1459,8 @@ class AsyncSandboxStream:
             except grpc_aio.AioRpcError as exc:
                 if stdin_error is not None:
                     raise stdin_error
-                if received_exit_code:
+                exc = _unmask_rpc_error(exc, first_status)
+                if received_exit_code or exc.code() == grpc.StatusCode.OK:
                     pass
                 elif client_deadline is not None and exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
                     timed_out = True
@@ -1517,7 +1537,13 @@ class AsyncSandboxStream:
         secret_names: Sequence[str] | None = None,
         secrets: Sequence[Secret | str] | None = None,
     ) -> AsyncIterator[AsyncTTYSession]:
-        """Open an interactive PTY session as an async context manager."""
+        """Open an interactive PTY session as an async context manager.
+
+        ``workdir`` / ``cwd`` and ``secrets`` / ``secret_names`` need a sandbox
+        broker that includes hedra-compute#1485. A broker without it ignores them
+        and reports no error: the command runs in the image's default directory
+        and without those secrets.
+        """
         if rows <= 0 or cols <= 0:
             raise ValueError("rows and cols must be positive integers")
         effective_workdir = _resolve_workdir(workdir, cwd)
@@ -1569,10 +1595,12 @@ class AsyncSandboxStream:
             if client_timeout is not None:
                 call_kwargs["timeout"] = client_timeout
             call = stub.Exec(**call_kwargs)
+            first_status = _watch_first_status(call)
             try:
                 await call.write(start_frame)
                 session = AsyncTTYSession(
                     call,
+                    first_status=first_status,
                     manager=self._manager,
                     sandbox=self._sandbox,
                     replica=self._replica,
@@ -1587,6 +1615,7 @@ class AsyncSandboxStream:
                 )
                 break
             except grpc_aio.AioRpcError as exc:
+                exc = _unmask_rpc_error(exc, first_status)
                 with contextlib.suppress(Exception):
                     call.cancel()
                 if _is_auth_error(exc):
@@ -1984,7 +2013,13 @@ class AsyncSandboxStream:
         secret_names: Sequence[str] | None = None,
         secrets: Sequence[Secret | str] | None = None,
     ) -> _AsyncProcessSpawnContext:
-        """Spawn a detached live process over ``SessionService.Exec``."""
+        """Spawn a detached live process over ``SessionService.Exec``.
+
+        ``workdir`` / ``cwd`` and ``secrets`` / ``secret_names`` need a sandbox
+        broker that includes hedra-compute#1485. A broker without it ignores them
+        and reports no error: the command runs in the image's default directory
+        and without those secrets.
+        """
         effective_workdir = _resolve_workdir(workdir, cwd)
         return _AsyncProcessSpawnContext(
             AsyncProcess.start(

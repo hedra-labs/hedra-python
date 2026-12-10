@@ -269,11 +269,6 @@ class Hedra(BaseHedra):
         self._sandboxes_client: typing.Optional["SyncSandboxesClient"] = None
         self._sandboxes_generated_override: typing.Any = None
 
-    def _get_generated_sandboxes_client(self) -> typing.Any:
-        if self._sandboxes_generated_override is not None:
-            return self._sandboxes_generated_override
-        return getattr(super(), "sandboxes", None)
-
     @property
     def sandboxes(self) -> "SyncSandboxesClient":  # type: ignore[override]
         """Handle-first sandboxes namespace returning live ``SyncSandbox`` handles."""
@@ -476,11 +471,6 @@ class AsyncHedra(AsyncBaseHedra):
         self._sandboxes_client: typing.Optional["AsyncSandboxesClient"] = None
         self._sandboxes_generated_override: typing.Any = None
         self._pending_create_recoveries: typing.Set[asyncio.Task[typing.Any]] = set()
-
-    def _get_generated_sandboxes_client(self) -> typing.Any:
-        if self._sandboxes_generated_override is not None:
-            return self._sandboxes_generated_override
-        return getattr(super(), "sandboxes", None)
 
     @property
     def sandboxes(self) -> "AsyncSandboxesClient":  # type: ignore[override]

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import Coroutine
 from typing import TYPE_CHECKING, Any
 
 from ._grpc import require_grpc, require_status_pb2
@@ -11,6 +13,8 @@ if TYPE_CHECKING:
 
 _ERROR_DOMAIN = "sandbox.hedra.dev"
 _ERROR_INFO_TYPE_NAME = "google.rpc.ErrorInfo"
+# Details string grpc.aio puts on the INTERNAL status it invents when a write fails.
+_CORE_WRITE_FAILURE_DETAILS = "Internal error from Core"
 
 
 def _restore_error(cls: type[BaseException], args: tuple[Any, ...], state: dict[str, Any]) -> Any:
@@ -168,11 +172,99 @@ def _from_rpc(exc: grpc.aio.AioRpcError) -> SandboxStreamError:
     return _from_rpc_parts(exc.code(), exc.details() or "", exc.trailing_metadata())
 
 
+class _FirstRpcStatus:
+    """The first terminal status ``grpc.aio`` reported for one call.
+
+    When a client write is still in flight as the server's trailers arrive,
+    ``grpc.aio`` replaces the call's status with ``INTERNAL`` "Internal error
+    from Core". That hides the broker's real answer (``UNAUTHENTICATED``,
+    ``UNIMPLEMENTED`` with an ``unsupported`` ``ErrorInfo``, or ``OK`` after an
+    exit frame). Done callbacks run when the first status lands, before that
+    replacement, so ``_watch_first_status`` records it there.
+    """
+
+    __slots__ = ("code", "details", "trailing")
+
+    def __init__(self) -> None:
+        self.code: Any = None
+        self.details: str = ""
+        self.trailing: Any = None
+
+
+def _result_if_ready(coro: Coroutine[Any, Any, Any]) -> Any:
+    """Return what ``coro`` returns if it finishes without suspending, else ``None``."""
+    try:
+        coro.send(None)
+    except StopIteration as stop:
+        return stop.value
+    except BaseException:
+        return None
+    coro.close()
+    return None
+
+
+def _watch_first_status(call: Any) -> _FirstRpcStatus:
+    """Record the first terminal status of ``call`` (see ``_FirstRpcStatus``)."""
+    first = _FirstRpcStatus()
+    add_done_callback = getattr(call, "add_done_callback", None)
+    if not callable(add_done_callback):
+        return first
+
+    def _on_done(done_call: Any) -> None:
+        if first.code is not None:
+            return
+        # The status is already set when a done callback runs, so these complete at once.
+        code = _result_if_ready(done_call.code())
+        if code is None:
+            return
+        first.details = _result_if_ready(done_call.details()) or ""
+        first.trailing = _result_if_ready(done_call.trailing_metadata())
+        first.code = code
+
+    with contextlib.suppress(Exception):
+        add_done_callback(_on_done)
+    return first
+
+
+def _unmask_status(code: Any, details: str, trailing: Any, first: _FirstRpcStatus | None) -> tuple[Any, str, Any]:
+    """Return the first status of the call when ``(code, details)`` is ``grpc.aio``'s failed-write ``INTERNAL``."""
+    if first is None or first.code is None:
+        return code, details, trailing
+    grpc, _ = require_grpc()
+    if code != grpc.StatusCode.INTERNAL or details != _CORE_WRITE_FAILURE_DETAILS:
+        return code, details, trailing
+    return first.code, first.details, first.trailing
+
+
+def _unmask_rpc_error(exc: grpc.aio.AioRpcError, first: _FirstRpcStatus | None) -> grpc.aio.AioRpcError:
+    """Return the broker's real status when ``grpc.aio`` masked it with a failed-write ``INTERNAL``.
+
+    The result can carry ``StatusCode.OK`` (the stream ended cleanly while a
+    write was in flight); callers treat that as a normal end of stream.
+    """
+    masked = (exc.code(), exc.details() or "", exc.trailing_metadata())
+    code, details, trailing = _unmask_status(*masked, first)
+    if (code, details) == masked[:2]:
+        return exc
+    _, grpc_aio = require_grpc()
+    return grpc_aio.AioRpcError(
+        code,
+        exc.initial_metadata(),
+        trailing if trailing is not None else grpc_aio.Metadata(),
+        details=details,
+        debug_error_string=exc.debug_error_string(),
+    )
+
+
 __all__ = [
     "SandboxBuildError",
     "SandboxDisconnectedError",
     "SandboxStreamError",
     "SandboxUnreachableError",
+    "_FirstRpcStatus",
     "_from_rpc",
     "_from_rpc_parts",
+    "_unmask_rpc_error",
+    "_unmask_status",
+    "_watch_first_status",
 ]

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
-from ._http import _api_request, _generated_sandboxes_client, _to_dict
+from ._http import _UNAVAILABLE_404_PHRASES, _api_request, _generated_sandboxes_client, _to_dict
 from .errors import SandboxStreamError, SandboxUnreachableError
 
 if TYPE_CHECKING:
@@ -133,10 +133,7 @@ def _map_unimplemented(
     if status == 404:
         if allow_domain_not_found and exc.code == "not_found":
             msg_lower = exc.message.lower()
-            if not any(
-                tok in msg_lower
-                for tok in ("unhandled", "not enabled", "disabled", "are not available", "is not available")
-            ):
+            if not any(tok in msg_lower for tok in _UNAVAILABLE_404_PHRASES):
                 return exc
         return SandboxStreamError(
             "unimplemented",

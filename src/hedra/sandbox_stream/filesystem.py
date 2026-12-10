@@ -563,10 +563,11 @@ class AsyncSandboxFilesystem:
         """Rename/move ``old_path`` to ``new_path`` inside the sandbox via ``Exec`` (``sh`` + ``mv``) + ``FsStat``.
 
         Requires the ``sandboxes:exec`` scope and ``sh`` in the sandbox image.
-        Refuses to move onto an existing non-symlink directory (raising
-        ``SandboxStreamError("invalid_argument", ...)``) rather than nesting the
-        source inside it. Returns ``None`` if the move succeeded but the
-        follow-up ``stat`` fails.
+        ``new_path`` is the final path, as in ``rename(2)``: an existing file or
+        symlink there (a symlink to a directory included) is replaced, and an
+        existing directory is refused with ``SandboxStreamError("invalid_argument", ...)``
+        rather than nesting the source inside it. Returns ``None`` if the move
+        succeeded but the follow-up ``stat`` fails.
         """
         clean_old = _check_abs_path(old_path)
         clean_new = _check_abs_path(new_path)
@@ -579,13 +580,14 @@ class AsyncSandboxFilesystem:
                 "-c",
                 'if [ ! -e "$1" ] && [ ! -L "$1" ]; then echo "$1: No such file or directory" >&2; exit 44; fi; '
                 'if [ "$1" = "$2" ]; then exit 0; fi; '
-                'if [ -d "$2" ] && [ ! -L "$2" ]; then echo "$2: Is a directory" >&2; exit 45; fi; '
+                # A symlink to a directory is replaced, as rename(2) does. No mv (GNU or busybox,
+                # with or without -T) does that, so the link goes first.
+                'if [ -L "$2" ]; then if [ -d "$2" ]; then rm -f -- "$2" || exit 1; fi; '
+                'elif [ -d "$2" ]; then echo "$2: Is a directory" >&2; exit 45; fi; '
                 'mkdir -p -- "$(dirname "$2")" || exit 1; '
                 'err=$(mv -fT -- "$1" "$2" 2>&1) && exit 0; '
                 'case "$err" in '
                 '*"invalid option"*|*"unrecognized option"*|*"illegal option"*|*"Usage:"*|*"usage:"*) '
-                'if [ -L "$2" ] && [ -d "$2" ]; then rm -f -- "$2" || exit 1; fi; '
-                'if [ -d "$2" ] && [ ! -L "$2" ]; then echo "$2: Is a directory" >&2; exit 45; fi; '
                 'mv -f -- "$1" "$2" ;; '
                 '*) printf "%s\\n" "$err" >&2; exit 1 ;; '
                 "esac",

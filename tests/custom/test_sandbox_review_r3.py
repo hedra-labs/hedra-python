@@ -61,6 +61,15 @@ from hedra.sandbox_stream._proto import session_pb2, session_pb2_grpc, status_pb
 from hedra.sandbox_stream.image import _pack_build_context
 from hedra.sandbox_stream.stream import _extract_tar
 
+
+async def _wait_rpc_done(call: Any) -> None:
+    """Wait until the broker has ended ``call``, so the next client write fails for certain."""
+    deadline = time.monotonic() + 5.0
+    while not call.done():
+        assert time.monotonic() < deadline, "the RPC did not finish"
+        await asyncio.sleep(0.005)
+
+
 # ------------------------------------------------------------------ 1. R5: generated sandboxes isolation
 
 
@@ -104,16 +113,10 @@ async def test_r5_sync_and_async_sandboxes_ignore_generated_base_property() -> N
             return _FakeGeneratedAsyncSandboxes()
 
     class _SyncWithGeneratedBase(Hedra, _GeneratedBaseSync):
-        def _get_generated_sandboxes_client(self) -> Any:
-            if self._sandboxes_generated_override is not None:
-                return self._sandboxes_generated_override
-            return _FakeGeneratedSyncSandboxes()
+        pass
 
     class _AsyncWithGeneratedBase(AsyncHedra, _GeneratedBaseAsync):
-        def _get_generated_sandboxes_client(self) -> Any:
-            if self._sandboxes_generated_override is not None:
-                return self._sandboxes_generated_override
-            return _FakeGeneratedAsyncSandboxes()
+        pass
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "GET" and request.url.path == "/v3/sandboxes/environment-variables":
@@ -198,6 +201,57 @@ async def test_n2_429_quota_refusal_never_triggers_recovery_replay(monkeypatch: 
     assert post_calls == 1, f"429 must not trigger recovery replay; saw {post_calls} POSTs"
     assert stop_calls == 0
     assert elapsed < 1.0
+
+
+async def test_n2_429_enveloped_503_refusal_skips_recovery_but_bare_503_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """N2-429: a 503 in the API's error envelope released the key, so it starts no recovery replay.
+
+    A bare 503 (a load balancer's) says nothing about the POST and still does.
+    """
+    monkeypatch.setattr(sandbox_mod, "_POST_RECOVERY_BUDGET_SECONDS", 5.0)
+    enveloped = SandboxStreamError("unavailable", "no capacity", {"http_status": 503})
+    bare = SandboxStreamError("internal", "POST /sandboxes: HTTP 503", {"http_status": 503})
+    assert sandbox_mod._is_uncertain_post_error(enveloped) is False
+    assert sandbox_mod._is_uncertain_post_error(bare) is True
+    assert sandbox_mod._is_retryable_create_error(enveloped) is True
+
+    async def run(first: httpx.Response) -> tuple[SandboxStreamError, int, int]:
+        posts = 0
+        stops = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal posts, stops
+            if request.url.path == "/v3/sandboxes":
+                posts += 1
+                if posts == 1:
+                    return first
+                return httpx.Response(201, json={"id": "sb_replayed", "name": "x", "status": "active"})
+            if request.url.path.endswith("/stop"):
+                stops += 1
+                return httpx.Response(200, json={})
+            raise AssertionError(request.url)
+
+        client = AsyncHedra(
+            api_key="test-key",
+            max_retries=0,
+            httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        )
+        with pytest.raises(SandboxStreamError) as exc_info:
+            await AsyncSandbox.create(client, image="python:3.12-slim", wait=False)
+        await client.aclose_sandbox_streams()
+        return exc_info.value, posts, stops
+
+    err, posts, stops = await run(
+        httpx.Response(503, json={"error": {"code": "UNAVAILABLE", "message": "no capacity", "retryable": True}})
+    )
+    assert err.code == "unavailable"
+    assert (posts, stops) == (1, 0), "an enveloped 503 refusal must not be replayed"
+
+    err, posts, stops = await run(httpx.Response(503, text="upstream connect error"))
+    assert err.details.get("http_status") == 503
+    assert (posts, stops) == (2, 1), "a bare 503 may have reached the API: replay with the key and stop it"
 
 
 async def test_n2_ra_retry_after_zero_floor_and_transient_retry_after_honored_up_to_60s(
@@ -655,7 +709,8 @@ def test_n2_cache_bounded_lru_evicts_and_closes_idle_and_in_flight_clients(
 
     async def slow_op() -> str:
         started.set()
-        await asyncio.to_thread(release.wait, 5.0)
+        # Long enough that only release.set() below ends it, however slow the machine is.
+        await asyncio.to_thread(release.wait, 120.0)
         return "done-0"
 
     res_holder: list[str] = []
@@ -675,7 +730,7 @@ def test_n2_cache_bounded_lru_evicts_and_closes_idle_and_in_flight_clients(
     # r0 was evicted while in-flight -> NOT closed yet until slow_op returns!
     assert not r0._closed
     release.set()
-    worker.join(timeout=5.0)
+    worker.join(timeout=30.0)
     assert res_holder == ["done-0"]
     assert r0._closed, "evicted runner must close as soon as its in-flight call finishes"
 
@@ -1123,6 +1178,7 @@ async def test_nits_session_pid_reset_metrics_sandbox_body_enospc_hardlink_and_d
         "#col0.txt",
         "q1.dat",
         "q12.dat",
+        "q/.dat",
         "a/b",
         "a/m/n/b",
         "trail/deep/file.txt",
@@ -1158,6 +1214,7 @@ async def test_nits_session_pid_reset_metrics_sandbox_body_enospc_hardlink_and_d
     assert "starX.txt" in names  # backslash-escaped \* does NOT act as wildcard
     assert "x_norm.txt" not in names  # d1/../x_norm.txt normalized to x_norm.txt
     assert "q1.dat" not in names and "q12.dat" in names  # ? matches single char
+    assert "q/.dat" in names  # ? never matches "/"
     assert "a/b" not in names and "a/m/n/b" not in names  # a/**/b matches 0+ dirs
     assert "trail/deep/file.txt" not in names  # trailing /** matches descendants
     assert "neg_z.log" not in names and "neg_a.log" in names  # [^a] negates a
@@ -1357,7 +1414,7 @@ async def test_t1_mutation_survivors_post_loop_r30_r12_i8_secret_env(
     try:
         # TTY send_eof invalidates token
         async with s_r12.exec_tty(["sh"]) as tty_eof:
-            await asyncio.sleep(0.05)
+            await _wait_rpc_done(tty_eof._call)
             with pytest.raises(SandboxStreamError) as e_eof:
                 await tty_eof.send_eof()
             assert e_eof.value.code == "unauthenticated"
@@ -1365,7 +1422,7 @@ async def test_t1_mutation_survivors_post_loop_r30_r12_i8_secret_env(
 
         # TTY resize invalidates token
         async with s_r12.exec_tty(["sh"]) as tty_rsz:
-            await asyncio.sleep(0.05)
+            await _wait_rpc_done(tty_rsz._call)
             with pytest.raises(SandboxStreamError) as e_rsz:
                 await tty_rsz.resize(40, 120)
             assert e_rsz.value.code == "unauthenticated"
@@ -1373,7 +1430,7 @@ async def test_t1_mutation_survivors_post_loop_r30_r12_i8_secret_env(
 
         # AsyncProcess write_stdin invalidates token
         async with await s_r12.spawn(["sh"]) as p_wr:
-            await asyncio.sleep(0.05)
+            await _wait_rpc_done(p_wr._call)
             with pytest.raises(SandboxStreamError) as e_pwr:
                 await p_wr.write_stdin(b"hi")
             assert e_pwr.value.code == "unauthenticated"
@@ -1423,12 +1480,16 @@ def test_t1_close_drain_cancels_and_awaits_pending_task() -> None:
     """T1 mutation gap: close() cancels non-recovery pending tasks AND awaits their finally cleanup."""
     runner = sync_mod._SyncLoopRunner()
     started = threading.Event()
+    cancelled = threading.Event()
     cleanup_finished = threading.Event()
 
     async def task_with_async_finally() -> None:
         started.set()
         try:
             await asyncio.sleep(10.0)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
         finally:
             await asyncio.sleep(0.08)  # > 0.01s mutant drain timeout!
             cleanup_finished.set()
@@ -1442,7 +1503,10 @@ def test_t1_close_drain_cancels_and_awaits_pending_task() -> None:
     t = threading.Thread(target=run_bg)
     t.start()
     assert started.wait(timeout=3.0)
+    close_started = time.monotonic()
     runner.close()
+    assert time.monotonic() - close_started < 5.0, "close() must cancel the task, not wait out its 10 s sleep"
     t.join(timeout=3.0)
     assert not t.is_alive()
+    assert cancelled.is_set(), "close() must cancel non-recovery pending tasks"
     assert cleanup_finished.is_set(), "close() must cancel AND await non-recovery pending tasks past 0.08s"
