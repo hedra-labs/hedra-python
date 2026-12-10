@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import concurrent.futures
 import contextlib
 import inspect
+import logging
 import os
 import threading
 import warnings
@@ -24,7 +26,7 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
 from . import sandbox as _sandbox_mod
-from .errors import SandboxStreamError
+from .errors import SandboxStreamError, _add_note
 from .filesystem import AsyncSandboxFile, AsyncSandboxFilesystem, FileInfo, FileWatchEvent
 from .image import Image
 from .process import AsyncProcess, AsyncProcessStream
@@ -45,6 +47,7 @@ if TYPE_CHECKING:
     from ..client import AsyncHedra, Hedra
 
 _List = list
+_sync_logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 _STOP_SENTINEL = object()
@@ -98,21 +101,21 @@ def _attach_create_meta(
             if val is not None:
                 merged[attr] = val
         inner_notes = getattr(inner, "__notes__", None)
-        if inner_notes and hasattr(target_exc, "add_note"):
+        if inner_notes:
             for note in inner_notes:
-                target_exc.add_note(note)
+                _add_note(target_exc, note)
     for attr in ("idempotency_key", "sandbox_id", "cleanup_error"):
         if attr in merged and merged[attr] is not None:
             with contextlib.suppress(Exception):
                 setattr(target_exc, attr, merged[attr])
-    if not getattr(target_exc, "__notes__", None) and hasattr(target_exc, "add_note"):
+    if not getattr(target_exc, "__notes__", None):
         parts = [
             f"{attr}={merged[attr]}"
             for attr in ("idempotency_key", "sandbox_id", "cleanup_error")
             if merged.get(attr) is not None
         ]
         if parts:
-            target_exc.add_note(" ".join(parts))
+            _add_note(target_exc, " ".join(parts))
     return merged
 
 
@@ -133,8 +136,10 @@ class _SyncLoopRunner:
         self._on_close = on_close
         self._post_close = post_close
         self._in_flight: int = 0
+        self._handles: int = 0
         self._close_when_idle: bool = False
-        self._pending_futures: set[Any] = set()
+        # future -> (create metadata, inner exception holder) of the run() call waiting on it.
+        self._pending_futures: dict[Any, tuple[dict[str, Any], list[BaseException]]] = {}
 
         weak_self = weakref.ref(self)
 
@@ -185,15 +190,62 @@ class _SyncLoopRunner:
         self._ready.wait()
         return loop
 
+    # ------------------------------------------------------------ handle retention
+
+    def _retain(self, owner: object) -> None:
+        """Count ``owner`` (a client or sync handle) as a user of this runner until it is collected."""
+        with self._lock:
+            self._handles += 1
+        finalizer = weakref.finalize(owner, self._release_handle)
+        finalizer.atexit = False
+
+    def _release_handle(self) -> None:
+        with self._lock:
+            self._handles = max(0, self._handles - 1)
+            state = self._claim_idle_close_locked()
+        if state is not None:
+            # Finalizers run on whichever thread collected the handle, possibly the loop thread.
+            threading.Thread(
+                target=self._finish_close,
+                args=state,
+                name="hedra-sandbox-sync-reaper",
+                daemon=True,
+            ).start()
+
+    def _claim_idle_close_locked(self) -> tuple[Any, ...] | None:
+        """With ``self._lock`` held: start closing if eviction asked for it and nothing uses the runner."""
+        if self._close_when_idle and self._in_flight == 0 and self._handles == 0 and not self._closed:
+            return self._begin_close_locked()
+        return None
+
+    def _begin_close_locked(self) -> tuple[Any, ...]:
+        self._closed = True
+        state = (self._loop, self._thread, self._on_close, self._post_close)
+        self._loop = None
+        self._thread = None
+        self._on_close = None
+        self._post_close = None
+        return state
+
     def close_when_idle(self) -> None:
-        """Close this runner immediately if idle, or once all in-flight ``run()`` calls finish."""
-        should_close_now = False
+        """Close this runner once no ``run()`` call is in flight and no client or handle still uses it.
+
+        Used when the default-client cache evicts a client: handles created through
+        it (``SyncSandbox``, ``SyncProcess``, TTY sessions, port forwards, files)
+        keep working until the last one is garbage collected.
+        """
         with self._lock:
             self._close_when_idle = True
-            if self._in_flight == 0 and not self._closed:
-                should_close_now = True
-        if should_close_now:
-            self.close()
+            state = self._claim_idle_close_locked()
+        if state is None:
+            return
+        if state[1] is not None and threading.current_thread() is state[1]:
+            # Closing waits on the loop thread, so it cannot run on it.
+            threading.Thread(target=self._finish_close, args=state, daemon=True).start()
+        else:
+            self._finish_close(*state)
+
+    # ------------------------------------------------------------ calls
 
     def run(self, coro: Coroutine[Any, Any, _T]) -> _T:
         """Execute ``coro`` on the background event loop and return its result."""
@@ -227,9 +279,13 @@ class _SyncLoopRunner:
 
             future = asyncio.run_coroutine_threadsafe(_tracked(), loop)
             with self._lock:
-                self._pending_futures.add(future)
+                self._pending_futures[future] = (create_meta, inner_exc_holder)
             try:
                 return future.result()
+            except concurrent.futures.CancelledError:
+                # The task was cancelled on the loop (``close()`` cancels in-flight calls); report it
+                # with whatever the create recorded so a named or leaked sandbox can still be found.
+                raise _cancelled_run_error(self._closed, create_meta, inner_exc_holder) from None
             except KeyboardInterrupt as kb_exc:
                 future.cancel()
                 # Let the coroutine's own cleanup (e.g. create's shielded recovery/terminate)
@@ -243,28 +299,23 @@ class _SyncLoopRunner:
                     raise
                 merged = _attach_create_meta(kb_exc, create_meta, inner_exc_holder)
                 if not completed:
-                    warn_parts: list[str] = []
-                    if merged.get("idempotency_key"):
-                        warn_parts.append(f"idempotency_key={merged['idempotency_key']}")
-                    if merged.get("sandbox_id"):
-                        warn_parts.append(f"sandbox_id={merged['sandbox_id']}")
-                    suffix = f" ({', '.join(warn_parts)})" if warn_parts else ""
                     warnings.warn(
-                        f"sandbox cleanup did not finish within {wait_budget:.1f}s after KeyboardInterrupt{suffix}",
+                        f"sandbox cleanup did not finish within {wait_budget:.1f}s after KeyboardInterrupt"
+                        f"{_meta_suffix(merged)}",
                         RuntimeWarning,
                         stacklevel=_user_stacklevel(),
                     )
                 raise
         finally:
-            should_close_now = False
             with self._lock:
                 if future is not None:
-                    self._pending_futures.discard(future)
+                    self._pending_futures.pop(future, None)
                 self._in_flight = max(0, self._in_flight - 1)
-                if self._in_flight == 0 and self._close_when_idle and not self._closed:
-                    should_close_now = True
-            if should_close_now:
-                self.close()
+                state = self._claim_idle_close_locked()
+            if state is not None:
+                self._finish_close(*state)
+
+    # ------------------------------------------------------------ close
 
     def close(self) -> None:
         """Await tracked recoveries, cancel remaining tasks, run async cleanup, and stop the loop."""
@@ -282,65 +333,41 @@ class _SyncLoopRunner:
         with self._lock:
             if self._closed:
                 return
-            self._closed = True
-            loop = self._loop
-            thread = self._thread
-            on_close = self._on_close
-            post_close = self._post_close
-            self._loop = None
-            self._thread = None
-            self._on_close = None
-            self._post_close = None
+            state = self._begin_close_locked()
+        self._finish_close(*state)
 
-        if loop is None:
+    def _finish_close(
+        self,
+        loop: asyncio.AbstractEventLoop | None,
+        thread: threading.Thread | None,
+        on_close: Callable[[], Coroutine[Any, Any, None]] | None,
+        post_close: Callable[[], None] | None,
+    ) -> None:
+        if loop is None or self._pid != os.getpid():
             if post_close is not None:
                 with contextlib.suppress(Exception):
                     post_close()
             return
 
         if loop.is_running():
-            drain_timeout = _effective_close_drain_timeout_seconds()
-
-            async def _drain_and_close() -> None:
-                me = asyncio.current_task()
-                # Phase 1: await tracked create recoveries WITHOUT cancelling them so
-                # in-flight recovery /stop calls finish cleanly and callers receive the
-                # true sandbox_id without spurious cancellation errors.
-                recovery_tasks = [
-                    t
-                    for t in asyncio.all_tasks()
-                    if t is not me and not t.done() and getattr(t, "_hedra_create_recovery", False)
-                ]
-                if recovery_tasks:
-                    await asyncio.shield(asyncio.wait(recovery_tasks))
-                # Phase 2: cancel all remaining non-recovery tasks and await them.
-                other_pending = [
-                    t
-                    for t in asyncio.all_tasks()
-                    if t is not me and not t.done() and not getattr(t, "_hedra_create_recovery", False)
-                ]
-                for task in other_pending:
-                    task.cancel()
-                if other_pending:
-                    await asyncio.gather(*other_pending, return_exceptions=True)
-                # Phase 3: run async cleanup (which also awaits any recoveries spawned during Phase 2).
-                if on_close is not None:
-                    await on_close()
-
-            fut = asyncio.run_coroutine_threadsafe(_drain_and_close(), loop)
+            per_task_timeout = _effective_close_drain_timeout_seconds()
+            fut = asyncio.run_coroutine_threadsafe(_drain_loop(on_close, per_task_timeout), loop)
             with contextlib.suppress(Exception):
-                fut.result(timeout=drain_timeout)
+                # The drain bounds each task itself; this only guards against a stuck ``on_close``.
+                fut.result(timeout=3 * per_task_timeout + 30.0)
 
-        # Unblock any caller still waiting on future.result() (e.g. if drain timed out)
-        # before stopping the event loop so blocked threads never hang forever.
+        # Unblock any caller still waiting on future.result() (a task that outlived its drain
+        # deadline) before stopping the event loop, so blocked threads never hang forever.
         with self._lock:
-            lingering = list(self._pending_futures)
-        for pf in lingering:
-            done_fn = getattr(pf, "done", None)
-            set_exc_fn = getattr(pf, "set_exception", None)
-            if callable(set_exc_fn) and (not callable(done_fn) or not done_fn()):
-                with contextlib.suppress(Exception):
-                    set_exc_fn(RuntimeError("sandbox sync runner closed while operation was still running"))
+            lingering = list(self._pending_futures.items())
+        for pf, (meta, holder) in lingering:
+            if pf.done():
+                continue
+            merged = dict(meta)
+            err = RuntimeError(f"sandbox sync runner closed while operation was still running{_meta_suffix(merged)}")
+            _attach_create_meta(err, meta, holder)
+            with contextlib.suppress(Exception):
+                pf.set_exception(err)
 
         if loop.is_running():
             loop.call_soon_threadsafe(loop.stop)
@@ -351,6 +378,99 @@ class _SyncLoopRunner:
         if post_close is not None:
             with contextlib.suppress(Exception):
                 post_close()
+
+
+def _meta_suffix(meta: Mapping[str, Any]) -> str:
+    parts = [f"{attr}={meta[attr]}" for attr in ("idempotency_key", "sandbox_id") if meta.get(attr)]
+    return f" ({', '.join(parts)})" if parts else ""
+
+
+def _task_meta(task: asyncio.Task[Any]) -> dict[str, Any]:
+    meta = getattr(task, "_hedra_create_meta", None)
+    merged: dict[str, Any] = dict(meta) if isinstance(meta, Mapping) else {}
+    for attr in ("idempotency_key", "sandbox_id"):
+        val = getattr(task, f"_hedra_recovery_{attr}", None)
+        if val is not None:
+            merged.setdefault(attr, val)
+    return merged
+
+
+def _cancelled_run_error(
+    runner_closed: bool,
+    create_meta: Mapping[str, Any],
+    inner_exc_holder: Sequence[BaseException],
+) -> SandboxStreamError:
+    message = (
+        "the sandbox sync runner was closed while this operation was running"
+        if runner_closed
+        else "the operation was cancelled"
+    )
+    err = SandboxStreamError("cancelled", message)
+    merged = _attach_create_meta(err, create_meta, inner_exc_holder)
+    for attr in ("idempotency_key", "sandbox_id", "cleanup_error"):
+        val = merged.get(attr)
+        if val is not None:
+            err.details[attr] = val if attr != "cleanup_error" else str(val)
+    return err
+
+
+async def _drain_loop(
+    on_close: Callable[[], Coroutine[Any, Any, None]] | None,
+    per_task_timeout: float,
+) -> None:
+    """Wait for create recoveries, then cancel and await everything else, each task on its own deadline.
+
+    A recovery started while draining (a create cancelled here runs one) gets its own
+    deadline from when the drain first sees it. A task still running past its deadline
+    is left behind and its idempotency key / sandbox id logged before the loop stops.
+    """
+    loop = asyncio.get_running_loop()
+    me = asyncio.current_task()
+    first_seen: dict[asyncio.Task[Any], float] = {}
+    abandoned: set[asyncio.Task[Any]] = set()
+    cancelled_others = False
+    while True:
+        now = loop.time()
+        live = [t for t in asyncio.all_tasks() if t is not me and not t.done() and t not in abandoned]
+        if not live:
+            break
+        recoveries = [t for t in live if getattr(t, "_hedra_create_recovery", False)]
+        if not cancelled_others:
+            if recoveries:
+                candidates = recoveries
+            else:
+                # Tracked recoveries are never cancelled; the rest is cancelled once, after they finish.
+                for task in live:
+                    task.cancel()
+                    first_seen[task] = now
+                cancelled_others = True
+                continue
+        else:
+            candidates = live
+        waiting: list[asyncio.Task[Any]] = []
+        for task in candidates:
+            started = first_seen.setdefault(task, now)
+            if now - started >= per_task_timeout:
+                abandoned.add(task)
+                kind = "create recovery" if getattr(task, "_hedra_create_recovery", False) else "operation"
+                _sync_logger.warning(
+                    "sandbox sync runner closed with a %s still running after %.1fs%s",
+                    kind,
+                    per_task_timeout,
+                    _meta_suffix(_task_meta(task)),
+                )
+            else:
+                waiting.append(task)
+        if not waiting:
+            break
+        next_deadline = min(first_seen[t] + per_task_timeout for t in waiting)
+        await asyncio.wait(
+            waiting,
+            timeout=max(0.0, min(1.0, next_deadline - now)),
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+    if on_close is not None:
+        await asyncio.wait_for(on_close(), timeout=per_task_timeout)
 
 
 def _iter_next_or_sentinel(it: Any) -> Any:
@@ -374,6 +494,7 @@ class SyncPortForward:
 
     def __init__(self, runner: _SyncLoopRunner, inner: AsyncPortForward) -> None:
         self._runner = runner
+        runner._retain(self)
         self._inner = inner
 
     @property
@@ -418,6 +539,7 @@ class SyncSandboxFile:
 
     def __init__(self, runner: _SyncLoopRunner, inner: AsyncSandboxFile) -> None:
         self._runner = runner
+        runner._retain(self)
         self._inner = inner
 
     @property
@@ -461,6 +583,7 @@ class SyncSandboxFilesystem:
 
     def __init__(self, runner: _SyncLoopRunner, inner: AsyncSandboxFilesystem) -> None:
         self._runner = runner
+        runner._retain(self)
         self._inner = inner
 
     def stat(self, path: str) -> FileInfo:
@@ -586,6 +709,7 @@ class SyncProcessStream:
 
     def __init__(self, runner: _SyncLoopRunner, inner: AsyncProcessStream) -> None:
         self._runner = runner
+        runner._retain(self)
         self._inner = inner
 
     def __iter__(self) -> SyncProcessStream:
@@ -634,6 +758,7 @@ class SyncTTYSession:
 
     def __init__(self, runner: _SyncLoopRunner, ctx: Any) -> None:
         self._runner = runner
+        runner._retain(self)
         self._ctx = ctx
         self._inner: AsyncTTYSession | None = None
         self._output_agen: Any = None
@@ -728,6 +853,7 @@ class SyncProcess:
 
     def __init__(self, runner: _SyncLoopRunner, inner: AsyncProcess) -> None:
         self._runner = runner
+        runner._retain(self)
         self._inner = inner
         self._stdout = SyncProcessStream(runner, inner.stdout)
         self._stderr = SyncProcessStream(runner, inner.stderr)
@@ -793,6 +919,7 @@ class SyncSandbox:
     ) -> None:
         self._client = client
         self._runner = runner
+        runner._retain(self)
         self._inner = inner
         self._fs: SyncSandboxFilesystem | None = None
 
@@ -1787,7 +1914,7 @@ class SyncSandbox:
         """Run a command inside the sandbox synchronously and return a ``CommandResult``.
 
         ``workdir`` / ``cwd`` and ``secrets`` / ``secret_names`` need a sandbox
-        broker that includes hedra-compute#1485. A broker without it ignores them
+        broker recent enough to support them. An older broker ignores them
         and reports no error: the command runs in the image's default directory
         and without those secrets.
         """
@@ -1835,7 +1962,7 @@ class SyncSandbox:
         """Open a synchronous interactive PTY session (context manager).
 
         ``workdir`` / ``cwd`` and ``secrets`` / ``secret_names`` need a sandbox
-        broker that includes hedra-compute#1485. A broker without it ignores them
+        broker recent enough to support them. An older broker ignores them
         and reports no error: the command runs in the image's default directory
         and without those secrets.
         """
@@ -1868,7 +1995,7 @@ class SyncSandbox:
         """Spawn a detached live process inside the sandbox.
 
         ``workdir`` / ``cwd`` and ``secrets`` / ``secret_names`` need a sandbox
-        broker that includes hedra-compute#1485. A broker without it ignores them
+        broker recent enough to support them. An older broker ignores them
         and reports no error: the command runs in the image's default directory
         and without those secrets.
         """
@@ -2101,35 +2228,59 @@ _default_sync_client_lock = threading.Lock()
 
 
 def _close_evicted_default_sync_client(old_client: Hedra, *, same_pid: bool) -> None:
-    """Close an evicted default sync client once its runner has no calls in flight."""
-    setattr(old_client, "_is_shared_default_sync_client", False)
+    """Release an evicted default sync client.
+
+    In the same process, only the cache lets go of it: its runner closes once no
+    call is in flight and the client and every handle made through it
+    (``SyncSandbox``, ``SyncProcess``, TTY sessions, port forwards) have been
+    garbage collected, so a live handle never finds its runner closed. After
+    ``os.fork()`` the parent's runner is detached and closed at once.
+    """
+    sync_httpx = getattr(getattr(old_client._client_wrapper, "httpx_client", None), "httpx_client", None)
 
     def _close_sync_httpx() -> None:
-        with contextlib.suppress(Exception):
-            old_client._client_wrapper.httpx_client.httpx_client.close()
+        if sync_httpx is not None:
+            with contextlib.suppress(Exception):
+                sync_httpx.close()
+
+    if not same_pid:
+        setattr(old_client, "_is_shared_default_sync_client", False)
+        with old_client._sandbox_sync_lock:
+            runner = old_client._sandbox_sync_runner
+            old_client._sandbox_sync_runner = None
+            old_client._sandbox_async_client = None
+            old_client._sandbox_owns_async_client = False
+        if runner is not None:
+            runner._post_close = _close_sync_httpx
+            runner.close()
+        else:
+            _close_sync_httpx()
+        return
 
     with old_client._sandbox_sync_lock:
         runner = old_client._sandbox_sync_runner
-        old_client._sandbox_sync_runner = None
-        old_client._sandbox_async_client = None
-        old_client._sandbox_owns_async_client = False
-
     if runner is not None:
-        runner._post_close = _close_sync_httpx
-        if same_pid:
-            runner.close_when_idle()
-        else:
-            runner.close()
+        prior_post_close = runner._post_close
+
+        def _post_close() -> None:
+            if prior_post_close is not None:
+                with contextlib.suppress(Exception):
+                    prior_post_close()
+            _close_sync_httpx()
+
+        runner._post_close = _post_close
+        runner.close_when_idle()
     else:
-        _close_sync_httpx()
+        finalizer = weakref.finalize(old_client, _close_sync_httpx)
+        finalizer.atexit = False
 
 
 def _resolve_sync_client(client: Hedra | None) -> Hedra:
     """Reuse a bounded LRU of default ``Hedra()`` clients keyed by ``(pid, HEDRA_API_KEY)``.
 
     Evicts stale parent-PID entries after ``os.fork()`` and least-recently-used
-    entries beyond ``_DEFAULT_SYNC_CLIENT_CACHE_MAXSIZE``, closing each evicted
-    client once its runner has no operations in flight.
+    entries beyond ``_DEFAULT_SYNC_CLIENT_CACHE_MAXSIZE``. An evicted client's
+    runner closes once nothing is in flight and no client or handle uses it.
     """
     if client is not None:
         return client

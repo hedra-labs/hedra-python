@@ -15,6 +15,30 @@ _ERROR_DOMAIN = "sandbox.hedra.dev"
 _ERROR_INFO_TYPE_NAME = "google.rpc.ErrorInfo"
 # Details string grpc.aio puts on the INTERNAL status it invents when a write fails.
 _CORE_WRITE_FAILURE_DETAILS = "Internal error from Core"
+# Code for a call whose final status grpc.aio lost to a failed write (see ``_FirstRpcStatus``).
+EXIT_STATUS_LOST = "exit_status_lost"
+_EXIT_STATUS_LOST_MESSAGE = (
+    "the stream ended while input was still being sent, so the sandbox's final status was lost "
+    "(for a command: its exit code and any unread output); the command may already have run, "
+    "so retrying it is not safe unless it is idempotent"
+)
+
+
+def _add_note(exc: BaseException, note: str) -> None:
+    """``exc.add_note(note)``, also on Python 3.10, which has no ``add_note``, by setting ``__notes__``.
+
+    Python 3.10 tracebacks don't print ``__notes__``, but callers can still read them there.
+    """
+    add_note = getattr(exc, "add_note", None)
+    if callable(add_note):
+        add_note(note)
+        return
+    with contextlib.suppress(Exception):
+        notes = getattr(exc, "__notes__", None)
+        if isinstance(notes, list):
+            notes.append(note)
+        else:
+            exc.__notes__ = [note]  # type: ignore[attr-defined]
 
 
 def _restore_error(cls: type[BaseException], args: tuple[Any, ...], state: dict[str, Any]) -> Any:
@@ -29,6 +53,9 @@ class SandboxStreamError(Exception):
 
     ``code`` is the wire error reason (e.g., ``sandbox_disconnected``,
     ``not_found``, ``invalid_argument``, ``unauthenticated``, ``timeout``).
+    ``exit_status_lost`` means the stream ended while the client was still
+    sending input and the final status was lost: the command may have run, so
+    retry it only if it is idempotent.
     """
 
     def __init__(
@@ -159,6 +186,8 @@ def _from_rpc_parts(
         return SandboxStreamError("unimplemented", message or "unimplemented")
     if code == grpc.StatusCode.RESOURCE_EXHAUSTED:
         return SandboxStreamError("resource_exhausted", message or "resource exhausted")
+    if code == grpc.StatusCode.INTERNAL and message == _CORE_WRITE_FAILURE_DETAILS:
+        return SandboxStreamError(EXIT_STATUS_LOST, _EXIT_STATUS_LOST_MESSAGE)
     code_name = code.name if hasattr(code, "name") else str(code)
     return SandboxStreamError("internal", f"{code_name}: {message}" if message else code_name)
 
@@ -176,11 +205,18 @@ class _FirstRpcStatus:
     """The first terminal status ``grpc.aio`` reported for one call.
 
     When a client write is still in flight as the server's trailers arrive,
-    ``grpc.aio`` replaces the call's status with ``INTERNAL`` "Internal error
-    from Core". That hides the broker's real answer (``UNAUTHENTICATED``,
-    ``UNIMPLEMENTED`` with an ``unsupported`` ``ErrorInfo``, or ``OK`` after an
-    exit frame). Done callbacks run when the first status lands, before that
-    replacement, so ``_watch_first_status`` records it there.
+    ``grpc.aio`` can replace the call's status with ``INTERNAL`` "Internal
+    error from Core", hiding the broker's real answer (``UNAUTHENTICATED`` or
+    ``UNIMPLEMENTED`` with an ``unsupported`` ``ErrorInfo``). Done callbacks
+    run when the first status lands, before that replacement, so
+    ``_watch_first_status`` records it there.
+
+    This only helps when the broker's status reached the client first. When
+    server messages the client has not read yet hold the trailers back (a
+    command that exits without reading a large stdin), the failed write is the
+    first status ``grpc.aio`` reports, the broker's status and exit frame never
+    arrive, and nothing can be recovered on the client: that case maps to
+    ``exit_status_lost``.
     """
 
     __slots__ = ("code", "details", "trailing")
@@ -257,11 +293,13 @@ def _unmask_rpc_error(exc: grpc.aio.AioRpcError, first: _FirstRpcStatus | None) 
 
 
 __all__ = [
+    "EXIT_STATUS_LOST",
     "SandboxBuildError",
     "SandboxDisconnectedError",
     "SandboxStreamError",
     "SandboxUnreachableError",
     "_FirstRpcStatus",
+    "_add_note",
     "_from_rpc",
     "_from_rpc_parts",
     "_unmask_rpc_error",

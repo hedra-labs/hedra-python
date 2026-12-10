@@ -189,8 +189,9 @@ def _parse_ignore_patterns(patterns: Sequence[str]) -> list[tuple[bool, str]]:
         pattern = line[1:].strip() if negated else line
         if not pattern:
             continue
-        normed = posixpath.normpath(pattern.lstrip("/"))
-        if normed in ("", ".") or normed.startswith(".."):
+        # BuildKit cleans the pattern before it strips the leading "/", so "/../x" means "x".
+        normed = posixpath.normpath(pattern).lstrip("/")
+        if normed in ("", ".", "..") or normed.startswith("../"):
             continue
         rules.append((negated, normed))
     return rules
@@ -261,10 +262,11 @@ def _glob_segment_to_regex(seg: str) -> str:
                 i += 1
             else:
                 body = "".join(parts)
+                # BuildKit passes classes to its regexp unchanged, so like there a class can match "/".
                 if negated:
-                    out.append(f"[^{body}/]")
+                    out.append(f"[^{body}]")
                 else:
-                    out.append(f"(?!/)([{body}])")
+                    out.append(f"[{body}]")
                 i = j
         else:
             out.append(re.escape(ch))

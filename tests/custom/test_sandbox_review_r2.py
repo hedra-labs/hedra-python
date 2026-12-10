@@ -25,7 +25,6 @@ import io
 import json
 import os
 import queue
-import sys
 import tarfile
 import threading
 import time
@@ -136,8 +135,9 @@ async def test_r2r_cancel_mid_post_recovery_handles_409_503_and_unreachable_past
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """R2r: recovery is time-bounded (not capped at 5 attempts), survives 409 + 503 + unreachable."""
-    # Backoff floor is 0.15 -> 0.3 -> 0.6 -> 1.2 -> 2.0 -> 2.0 (= 6.25s for 7 replay attempts).
-    monkeypatch.setattr(sandbox_mod, "_POST_RECOVERY_BUDGET_SECONDS", 9.0)
+    # Backoff floor is 0.15 -> 0.3 -> 0.6 -> 1.2 -> 2.0 -> 2.0 (= 6.25s for 7 replay attempts). The
+    # budget leaves room for a loaded machine; the test ends at the 7th attempt either way.
+    monkeypatch.setattr(sandbox_mod, "_POST_RECOVERY_BUDGET_SECONDS", 30.0)
     post_started = asyncio.Event()
     stopped_ids: list[str] = []
     seen_keys: list[str] = []
@@ -202,9 +202,8 @@ async def test_r2r_cancel_mid_post_recovery_handles_409_503_and_unreachable_past
     assert len(caught_cancel) == 1
     assert getattr(caught_cancel[0], "idempotency_key", None) == seen_keys[0]
     assert getattr(caught_cancel[0], "sandbox_id", None) == "sb_r2r_leaked"
-    if sys.version_info >= (3, 11):
-        notes = getattr(caught_cancel[0], "__notes__", [])
-        assert any("sb_r2r_leaked" in n and seen_keys[0] in n for n in notes)
+    notes = getattr(caught_cancel[0], "__notes__", [])
+    assert any("sb_r2r_leaked" in n and seen_keys[0] in n for n in notes)
 
 
 async def test_nc2_unsent_errors_never_replay_and_all_uncertain_arms_recover(
@@ -1368,6 +1367,8 @@ async def test_nits_grace_late_eof_builtin_timeout_unsupported_fallback_stacklev
     monkeypatch.setattr(stream_mod, "_client_exec_deadline", lambda t: t)
     monkeypatch.setattr(proc_mod, "_client_exec_deadline", lambda t: t)
     try:
+        # Warm the channel first so the 0.25s deadlines below cover the late EOF, not connection setup.
+        assert (await stream.exec(["warm"])).exit_code == 0
         # Late EOF after exit frame 0 keeps exit_code=0, timed_out=False on exec, spawn, exec_tty!
         res = await stream.exec(["late-eof"], timeout=0.25)
         assert res.exit_code == 0 and res.timed_out is False

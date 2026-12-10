@@ -215,12 +215,16 @@ class AsyncSandboxSessionManager:
         self._key_locks.clear()
         self._unsupported_exec_timeout.clear()
         if channels:
-            await asyncio.gather(*(ch.close() for ch in channels), return_exceptions=True)
-            with _GRPC_PID_LOCK:
-                if _GRPC_OWNER_PID == os.getpid():
-                    _ACTIVE_GRPC_CHANNELS = max(0, _ACTIVE_GRPC_CHANNELS - len(channels))
-                    if _ACTIVE_GRPC_CHANNELS == 0:
-                        _GRPC_OWNER_PID = None
+            try:
+                await asyncio.gather(*(ch.close() for ch in channels), return_exceptions=True)
+            finally:
+                # Also when the close is cancelled: the channels are gone from this manager either
+                # way, and a stale owner pid would make a later fork refuse to use gRPC.
+                with _GRPC_PID_LOCK:
+                    if _GRPC_OWNER_PID == os.getpid():
+                        _ACTIVE_GRPC_CHANNELS = max(0, _ACTIVE_GRPC_CHANNELS - len(channels))
+                        if _ACTIVE_GRPC_CHANNELS == 0:
+                            _GRPC_OWNER_PID = None
 
     async def __aenter__(self) -> AsyncSandboxSessionManager:
         return self

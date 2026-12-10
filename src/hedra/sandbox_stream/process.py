@@ -33,6 +33,28 @@ def _client_exec_deadline(timeout_s: float) -> float:
     return timeout_s + grace
 
 
+# ExecStart fields an older supervisor can refuse with `unsupported`, besides `timeout_seconds`.
+_OTHER_NEWER_START_FIELDS = ("workdir", "secret_names")
+
+
+def _timeout_refusal_is_certain(start_kwargs: Mapping[str, Any] | None) -> bool:
+    """Whether an ``unsupported`` refusal of this start can only be about ``timeout_seconds``.
+
+    When ``workdir`` or ``secret_names`` is also set, the refusal may be about
+    them instead, so ``timeout_seconds`` is cached as unsupported only after a
+    retry without it is accepted.
+    """
+    if start_kwargs is None or "timeout_seconds" not in start_kwargs:
+        return False
+    return not any(field in start_kwargs for field in _OTHER_NEWER_START_FIELDS)
+
+
+def _mark_exec_timeout_unsupported(manager: Any, sandbox: str, replica: int) -> None:
+    mark_fn = getattr(manager, "mark_exec_timeout_unsupported", None)
+    if callable(mark_fn):
+        mark_fn(sandbox, replica)
+
+
 class AsyncProcessStream:
     """Async chunk iterator and reader for a spawned process's ``stdout`` or ``stderr``."""
 
@@ -137,8 +159,12 @@ class AsyncProcess:
         start_kwargs: dict[str, Any] | None = None,
         fallback_client_timeout: float | None = None,
         first_status: _FirstRpcStatus | None = None,
+        confirm_timeout_unsupported: bool = False,
     ) -> None:
         self._call = call
+        # Set when a start without `timeout_seconds` is a retry after an `unsupported` refusal that
+        # may have been about another field: the first frame confirms the refusal was the timeout.
+        self._confirm_timeout_unsupported = confirm_timeout_unsupported
         self._first_status = first_status if first_status is not None else _watch_first_status(call)
         self._manager = manager
         self._sandbox = sandbox
@@ -228,6 +254,7 @@ class AsyncProcess:
         stale_token: str | None = None
         auth_retried = False
         dropped_server_timeout = timeout_unsupported
+        confirm_timeout_unsupported = False
         while True:
             channel, creds = await manager.get_session(
                 sandbox,
@@ -257,6 +284,7 @@ class AsyncProcess:
                         if effective_timeout_float is not None and effective_timeout_float > 0
                         else None
                     ),
+                    confirm_timeout_unsupported=confirm_timeout_unsupported,
                 )
             except grpc_aio.AioRpcError as exc:
                 exc = _unmask_rpc_error(exc, first_status)
@@ -271,9 +299,10 @@ class AsyncProcess:
                     raise _from_rpc(exc) from None
                 mapped = _from_rpc(exc)
                 if mapped.code == "unsupported" and not dropped_server_timeout and "timeout_seconds" in start_kwargs:
-                    mark_fn = getattr(manager, "mark_exec_timeout_unsupported", None)
-                    if callable(mark_fn):
-                        mark_fn(sandbox, replica)
+                    if _timeout_refusal_is_certain(start_kwargs):
+                        _mark_exec_timeout_unsupported(manager, sandbox, replica)
+                    else:
+                        confirm_timeout_unsupported = True
                     dropped_server_timeout = True
                     start_kwargs.pop("timeout_seconds", None)
                     start_frame = session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**start_kwargs))
@@ -319,6 +348,9 @@ class AsyncProcess:
                         if frame == grpc_aio.EOF:
                             return
                         self._received_any_frame = True
+                        if self._confirm_timeout_unsupported:
+                            self._confirm_timeout_unsupported = False
+                            _mark_exec_timeout_unsupported(self._manager, self._sandbox, self._replica)
                         which = frame.WhichOneof("frame")
                         if which == "data":
                             chunk = bytes(frame.data.chunk)
@@ -353,11 +385,12 @@ class AsyncProcess:
                         and "timeout_seconds" in self._start_kwargs
                         and self._manager is not None
                     ):
-                        mark_fn = getattr(self._manager, "mark_exec_timeout_unsupported", None)
-                        if callable(mark_fn):
-                            mark_fn(self._sandbox, self._replica)
+                        certain = _timeout_refusal_is_certain(self._start_kwargs)
+                        if certain:
+                            _mark_exec_timeout_unsupported(self._manager, self._sandbox, self._replica)
                         if not self._stdin_written and not self._killed:
                             dropped_server_timeout = True
+                            self._confirm_timeout_unsupported = not certain
                             retry_kwargs = dict(self._start_kwargs)
                             retry_kwargs.pop("timeout_seconds", None)
                             self._start_kwargs = retry_kwargs
@@ -367,26 +400,15 @@ class AsyncProcess:
                                 if (fallback_timeout is not None and fallback_timeout > 0)
                                 else None
                             )
-                            channel, creds = await self._manager.get_session(self._sandbox, self._replica)
-                            stub = session_pb2_grpc.SessionServiceStub(channel)
-                            call_kwargs: dict[str, Any] = {"metadata": (("authorization", f"Bearer {creds.token}"),)}
-                            if fallback_timeout is not None and fallback_timeout > 0:
-                                call_kwargs["timeout"] = fallback_timeout
-                            new_call = stub.Exec(**call_kwargs)
-                            new_first_status = _watch_first_status(new_call)
-                            async with self._write_lock:
-                                with contextlib.suppress(Exception):
-                                    self._call.cancel()
-                                self._call = new_call
-                                self._first_status = new_first_status
-                                self._token = creds.token
-                                await new_call.write(
-                                    session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**retry_kwargs))
-                                )
-                                if self._stdin_closed:
-                                    with contextlib.suppress(grpc_aio.AioRpcError, asyncio.InvalidStateError):
-                                        await new_call.write(session_pb2.ExecClientFrame(stdin_eof=True))
-                                        await new_call.done_writing()
+                            reconnect_error = await self._reconnect_without_timeout(
+                                retry_kwargs, fallback_timeout, session_pb2, session_pb2_grpc
+                            )
+                            if reconnect_error is not None:
+                                if not self._killed:
+                                    self._error = reconnect_error
+                                return
+                            if self._killed:
+                                return
                             continue
                     if not self._killed:
                         self._error = mapped
@@ -399,6 +421,49 @@ class AsyncProcess:
             await self._stdout_q.put(None)
             await self._stderr_q.put(None)
             self._done.set()
+
+    async def _reconnect_without_timeout(
+        self,
+        retry_kwargs: dict[str, Any],
+        fallback_timeout: float | None,
+        session_pb2: Any,
+        session_pb2_grpc: Any,
+    ) -> SandboxStreamError | None:
+        """Open a new Exec stream for the `unsupported` fallback; return its failure instead of raising."""
+        _, grpc_aio = require_grpc()
+        assert self._manager is not None
+        new_call: Any = None
+        new_first_status: _FirstRpcStatus | None = None
+        try:
+            channel, creds = await self._manager.get_session(self._sandbox, self._replica)
+            if self._killed:
+                return None
+            stub = session_pb2_grpc.SessionServiceStub(channel)
+            call_kwargs: dict[str, Any] = {"metadata": (("authorization", f"Bearer {creds.token}"),)}
+            if fallback_timeout is not None and fallback_timeout > 0:
+                call_kwargs["timeout"] = fallback_timeout
+            new_call = stub.Exec(**call_kwargs)
+            new_first_status = _watch_first_status(new_call)
+            async with self._write_lock:
+                with contextlib.suppress(Exception):
+                    self._call.cancel()
+                self._call = new_call
+                self._first_status = new_first_status
+                self._token = creds.token
+                if self._killed:
+                    with contextlib.suppress(Exception):
+                        new_call.cancel()
+                    return None
+                await new_call.write(session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**retry_kwargs)))
+                if self._stdin_closed:
+                    with contextlib.suppress(grpc_aio.AioRpcError, asyncio.InvalidStateError):
+                        await new_call.write(session_pb2.ExecClientFrame(stdin_eof=True))
+                        await new_call.done_writing()
+        except SandboxStreamError as exc:
+            return exc
+        except grpc_aio.AioRpcError as exc:
+            return _from_rpc(_unmask_rpc_error(exc, new_first_status))
+        return None
 
     @property
     def stdout(self) -> AsyncProcessStream:
@@ -420,18 +485,29 @@ class AsyncProcess:
         """Return the process exit code if finished, else ``None``."""
         return self._returncode
 
+    def _note_start_refusal(self, err: SandboxStreamError) -> SandboxStreamError:
+        """Cache an `unsupported` refusal of `timeout_seconds` that surfaced on a write."""
+        if (
+            err.code == "unsupported"
+            and not self._received_any_frame
+            and self._manager is not None
+            and _timeout_refusal_is_certain(self._start_kwargs)
+        ):
+            _mark_exec_timeout_unsupported(self._manager, self._sandbox, self._replica)
+        return err
+
     async def _handle_write_error(self, exc: BaseException) -> NoReturn:
         grpc, grpc_aio = require_grpc()
         if isinstance(exc, grpc_aio.AioRpcError):
             rpc_exc = _unmask_rpc_error(exc, self._first_status)
             if rpc_exc.code() == grpc.StatusCode.OK:
-                raise SandboxStreamError("cancelled", "process stream is already closed") from None
+                raise SandboxStreamError("failed_precondition", "the process has already exited") from None
             if not self._received_any_frame and _is_auth_error(rpc_exc) and self._manager is not None:
                 self._manager.invalidate(self._sandbox, self._replica, token=self._token)
             if self._client_deadline is not None and rpc_exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
                 self._timed_out = True
                 self._returncode = 124
-            raise _from_rpc(rpc_exc) from None
+            raise self._note_start_refusal(_from_rpc(rpc_exc)) from None
         if isinstance(exc, asyncio.InvalidStateError):
             done_fn = getattr(self._call, "done", None)
             if callable(done_fn):
@@ -462,13 +538,13 @@ class AsyncProcess:
                     self._returncode = 124
                 if self._timed_out and code in (grpc.StatusCode.CANCELLED, grpc.StatusCode.DEADLINE_EXCEEDED):
                     raise SandboxStreamError("timeout", "the sandbox did not answer within the deadline") from None
-                raise _from_rpc_parts(code, details, trailing) from None
+                raise self._note_start_refusal(_from_rpc_parts(code, details, trailing)) from None
             if self._timed_out or (self._client_deadline is not None and time.monotonic() >= self._client_deadline):
                 self._timed_out = True
                 if self._returncode is None:
                     self._returncode = 124
                 raise SandboxStreamError("timeout", "the sandbox did not answer within the deadline") from None
-            raise SandboxStreamError("cancelled", str(exc) or "process stream is already closed") from None
+            raise SandboxStreamError("failed_precondition", "the process has already exited") from None
         raise exc
 
     async def write_stdin(self, data: bytes) -> None:

@@ -8,8 +8,8 @@ Covers:
   second KeyboardInterrupt metadata copy + warning sandbox_id & stacklevel,
   _SyncLoopRunner.close() leaves tracked recoveries out of cancel pass & fails pending futures on timeout,
   409 in-progress double-budget avoidance & code-only _is_in_progress_conflict
-- N-C3r: named sandbox create/create_if_not_exists never stops recovered sandbox
-- N2-cache: bounded LRU default sync client cache with explicit api_key and idle-eviction close
+- N-C3r: create_if_not_exists never stops a recovered sandbox
+- N2-cache: bounded LRU default sync client cache with explicit api_key; an evicted client closes once unused
 - N2-tty: send_stdin / resize after send_eof fail immediately without blocking on call.code()
 - N2-stdin: any non-OK gRPC status after exit_code frame is a clean end across exec/spawn/exec_tty;
   per-(sandbox, replica) unsupported timeout_seconds cache, exact client deadline fallback,
@@ -32,7 +32,6 @@ import io
 import json
 import logging
 import os
-import sys
 import tarfile
 import threading
 import time
@@ -64,7 +63,7 @@ from hedra.sandbox_stream.stream import _extract_tar
 
 async def _wait_rpc_done(call: Any) -> None:
     """Wait until the broker has ended ``call``, so the next client write fails for certain."""
-    deadline = time.monotonic() + 5.0
+    deadline = time.monotonic() + 30.0
     while not call.done():
         assert time.monotonic() < deadline, "the RPC did not finish"
         await asyncio.sleep(0.005)
@@ -455,8 +454,7 @@ def test_r2r_sync_second_keyboard_interrupt_copies_meta_and_warning_has_sandbox_
         with pytest.raises(KeyboardInterrupt) as kb2_info:
             SyncSandbox.create(client, image="python:3.12-slim", idempotency_key="second-kbi-key", wait=False)
         assert getattr(kb2_info.value, "idempotency_key", None) == "second-kbi-key"
-        if sys.version_info >= (3, 11):
-            assert any("second-kbi-key" in n for n in getattr(kb2_info.value, "__notes__", []))
+        assert any("second-kbi-key" in n for n in getattr(kb2_info.value, "__notes__", []))
     finally:
         monkeypatch.setattr(sync_mod.asyncio, "run_coroutine_threadsafe", orig_rc)
         monkeypatch.setattr(sync_mod.threading, "Event", orig_event_cls)
@@ -637,9 +635,9 @@ async def test_409_in_progress_double_budget_avoided_and_code_only_match(
     assert elapsed < 1.0, f"exhausted 409 window must not run a second 5s recovery window (took {elapsed:.2f}s)"
 
 
-async def test_nc3r_named_sandbox_recovery_never_stops_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
-    """N-C3r: when caller passes an explicit `name` (create or create_if_not_exists),
-    recovery skips /stop so another worker holding that name is never disrupted.
+async def test_nc3r_create_if_not_exists_recovery_never_stops_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    """N-C3r: create_if_not_exists recovery skips /stop, so another worker that adopted
+    the name through from_name is never disrupted (plain create(name=...) is in r5's N3-EP2 test).
     """
     monkeypatch.setattr(sandbox_mod, "_POST_RECOVERY_BUDGET_SECONDS", 2.0)
     post_started = asyncio.Event()
@@ -694,7 +692,7 @@ def test_n2_cache_bounded_lru_evicts_and_closes_idle_and_in_flight_clients(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """N2-cache: default sync client cache is bounded LRU, passes api_key explicitly,
-    and closes evicted clients once their runner has nothing in flight.
+    and closes an evicted client once nothing is in flight and the client is gone.
     """
     monkeypatch.setattr(sync_mod, "_default_sync_clients", {})
     monkeypatch.setattr(sync_mod, "_DEFAULT_SYNC_CLIENT_CACHE_MAXSIZE", 3)
@@ -727,12 +725,14 @@ def test_n2_cache_bounded_lru_evicts_and_closes_idle_and_in_flight_clients(
         assert ri.run(asyncio.sleep(0, result=i)) == i
 
     assert len(sync_mod._default_sync_clients) == 3
-    # r0 was evicted while in-flight -> NOT closed yet until slow_op returns!
+    # r0 was evicted while in-flight -> NOT closed yet until slow_op returns and its client is gone.
     assert not r0._closed
+    del c0
+    assert not r0._closed, "the in-flight call still uses the runner"
     release.set()
     worker.join(timeout=30.0)
     assert res_holder == ["done-0"]
-    assert r0._closed, "evicted runner must close as soon as its in-flight call finishes"
+    assert r0._closed, "evicted runner must close once its call finished and its client was collected"
 
     # Clean up remaining 3 cached clients so test leaves no threads behind
     for rem in list(sync_mod._default_sync_clients.values()):

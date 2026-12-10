@@ -439,7 +439,7 @@ asyncio.run(main())
 
 Idle sandboxes (created without `command=`) default `stop_after_inactive_seconds` to `3600` (1 hour); pass `idle_timeout=None` to opt out. Note that `port_forward` traffic, the main container `command`, and detached background processes do not count as activity for idle-stop.
 
-`exec` / `spawn` / `exec_tty` options `workdir` (`cwd`) and `secrets` (`secret_names`) need a sandbox broker that includes hedra-compute#1485. A broker without it ignores them and reports no error: the command runs in the image's default directory and without those secrets.
+`exec` / `spawn` / `exec_tty` options `workdir` (`cwd`) and `secrets` (`secret_names`) need a sandbox broker recent enough to support them. An older broker ignores them and reports no error: the command runs in the image's default directory and without those secrets.
 
 ## Contributing
 

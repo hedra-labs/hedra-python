@@ -38,7 +38,13 @@ from .errors import (
     _watch_first_status,
 )
 from .filesystem import AsyncSandboxFilesystem
-from .process import AsyncProcess, _AsyncProcessSpawnContext, _client_exec_deadline
+from .process import (
+    AsyncProcess,
+    _AsyncProcessSpawnContext,
+    _client_exec_deadline,
+    _mark_exec_timeout_unsupported,
+    _timeout_refusal_is_certain,
+)
 from .secret import Secret, _merge_exec_env_and_secrets
 from .session import AsyncSandboxSessionManager, _is_auth_error
 
@@ -260,9 +266,12 @@ class AsyncTTYSession:
         start_kwargs: dict[str, Any] | None = None,
         fallback_client_timeout: float | None = None,
         first_status: _FirstRpcStatus | None = None,
+        confirm_timeout_unsupported: bool = False,
     ) -> None:
         self._call = call
         self._first_status = first_status if first_status is not None else _watch_first_status(call)
+        # See AsyncProcess: the first frame after a fallback retry confirms the `timeout_seconds` refusal.
+        self._confirm_timeout_unsupported = confirm_timeout_unsupported
         self._manager = manager
         self._sandbox = sandbox
         self._replica = replica
@@ -290,18 +299,29 @@ class AsyncTTYSession:
         """Whether the supervisor or client-side deadline terminated the command due to timeout."""
         return self._timed_out
 
+    def _note_start_refusal(self, err: SandboxStreamError) -> SandboxStreamError:
+        """Cache an `unsupported` refusal of `timeout_seconds` that surfaced on a write."""
+        if (
+            err.code == "unsupported"
+            and not self._received_any_frame
+            and self._manager is not None
+            and _timeout_refusal_is_certain(self._start_kwargs)
+        ):
+            _mark_exec_timeout_unsupported(self._manager, self._sandbox, self._replica)
+        return err
+
     async def _handle_write_error(self, exc: BaseException) -> NoReturn:
         grpc, grpc_aio = require_grpc()
         if isinstance(exc, grpc_aio.AioRpcError):
             rpc_exc = _unmask_rpc_error(exc, self._first_status)
             if rpc_exc.code() == grpc.StatusCode.OK:
-                raise SandboxStreamError("cancelled", "PTY stream is already closed") from None
+                raise SandboxStreamError("failed_precondition", "the PTY process has already exited") from None
             if not self._received_any_frame and _is_auth_error(rpc_exc) and self._manager is not None:
                 self._manager.invalidate(self._sandbox, self._replica, token=self._token)
             if self._client_deadline is not None and rpc_exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
                 self._timed_out = True
                 self._exit_code = 124
-            raise _from_rpc(rpc_exc) from None
+            raise self._note_start_refusal(_from_rpc(rpc_exc)) from None
         if isinstance(exc, asyncio.InvalidStateError):
             done_fn = getattr(self._call, "done", None)
             if callable(done_fn):
@@ -332,13 +352,13 @@ class AsyncTTYSession:
                     self._exit_code = 124
                 if self._timed_out and code in (grpc.StatusCode.CANCELLED, grpc.StatusCode.DEADLINE_EXCEEDED):
                     raise SandboxStreamError("timeout", "the sandbox did not answer within the deadline") from None
-                raise _from_rpc_parts(code, details, trailing) from None
+                raise self._note_start_refusal(_from_rpc_parts(code, details, trailing)) from None
             if self._timed_out or (self._client_deadline is not None and time.monotonic() >= self._client_deadline):
                 self._timed_out = True
                 if self._exit_code is None:
                     self._exit_code = 124
                 raise SandboxStreamError("timeout", "the sandbox did not answer within the deadline") from None
-            raise SandboxStreamError("cancelled", str(exc) or "PTY stream is already closed") from None
+            raise SandboxStreamError("failed_precondition", "the PTY process has already exited") from None
         raise exc
 
     async def send_stdin(self, data: bytes) -> None:
@@ -420,6 +440,9 @@ class AsyncTTYSession:
                     if frame == grpc_aio.EOF:
                         return
                     self._received_any_frame = True
+                    if self._confirm_timeout_unsupported:
+                        self._confirm_timeout_unsupported = False
+                        _mark_exec_timeout_unsupported(self._manager, self._sandbox, self._replica)
                     which = frame.WhichOneof("frame")
                     if which == "data":
                         chunk = bytes(frame.data.chunk)
@@ -450,11 +473,12 @@ class AsyncTTYSession:
                     and "timeout_seconds" in self._start_kwargs
                     and self._manager is not None
                 ):
-                    mark_fn = getattr(self._manager, "mark_exec_timeout_unsupported", None)
-                    if callable(mark_fn):
-                        mark_fn(self._sandbox, self._replica)
+                    certain = _timeout_refusal_is_certain(self._start_kwargs)
+                    if certain:
+                        _mark_exec_timeout_unsupported(self._manager, self._sandbox, self._replica)
                     if not self._any_input_sent and not self._closed:
                         dropped_server_timeout = True
+                        self._confirm_timeout_unsupported = not certain
                         retry_kwargs = dict(self._start_kwargs)
                         retry_kwargs.pop("timeout_seconds", None)
                         self._start_kwargs = retry_kwargs
@@ -464,24 +488,53 @@ class AsyncTTYSession:
                             if (fallback_timeout is not None and fallback_timeout > 0)
                             else None
                         )
-                        channel, creds = await self._manager.get_session(self._sandbox, self._replica)
-                        stub = session_pb2_grpc.SessionServiceStub(channel)
-                        call_kwargs: dict[str, Any] = {"metadata": (("authorization", f"Bearer {creds.token}"),)}
-                        if fallback_timeout is not None and fallback_timeout > 0:
-                            call_kwargs["timeout"] = fallback_timeout
-                        new_call = stub.Exec(**call_kwargs)
-                        new_first_status = _watch_first_status(new_call)
-                        async with self._write_lock:
-                            with contextlib.suppress(Exception):
-                                self._call.cancel()
-                            self._call = new_call
-                            self._first_status = new_first_status
-                            self._token = creds.token
-                            await new_call.write(
-                                session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**retry_kwargs))
-                            )
+                        if not await self._reconnect_without_timeout(
+                            retry_kwargs, fallback_timeout, session_pb2, session_pb2_grpc
+                        ):
+                            return
                         continue
                 raise mapped from None
+
+    async def _reconnect_without_timeout(
+        self,
+        retry_kwargs: dict[str, Any],
+        fallback_timeout: float | None,
+        session_pb2: Any,
+        session_pb2_grpc: Any,
+    ) -> bool:
+        """Open a new Exec stream for the `unsupported` fallback.
+
+        Returns False if the session was closed meanwhile, and raises a
+        ``SandboxStreamError`` (never a raw ``grpc.aio.AioRpcError``) if the
+        reconnect fails.
+        """
+        _, grpc_aio = require_grpc()
+        assert self._manager is not None
+        new_first_status: _FirstRpcStatus | None = None
+        try:
+            channel, creds = await self._manager.get_session(self._sandbox, self._replica)
+            if self._closed:
+                return False
+            stub = session_pb2_grpc.SessionServiceStub(channel)
+            call_kwargs: dict[str, Any] = {"metadata": (("authorization", f"Bearer {creds.token}"),)}
+            if fallback_timeout is not None and fallback_timeout > 0:
+                call_kwargs["timeout"] = fallback_timeout
+            new_call = stub.Exec(**call_kwargs)
+            new_first_status = _watch_first_status(new_call)
+            async with self._write_lock:
+                with contextlib.suppress(Exception):
+                    self._call.cancel()
+                self._call = new_call
+                self._first_status = new_first_status
+                self._token = creds.token
+                if self._closed:
+                    with contextlib.suppress(Exception):
+                        new_call.cancel()
+                    return False
+                await new_call.write(session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**retry_kwargs)))
+        except grpc_aio.AioRpcError as exc:
+            raise _from_rpc(_unmask_rpc_error(exc, new_first_status)) from None
+        return True
 
     async def aclose(self) -> None:
         """Close and cancel the underlying gRPC stream."""
@@ -1171,7 +1224,9 @@ def _extract_tar(
 ) -> None:
     dest_root = os.path.abspath(dest_dir)
     pending_dirs: list[tuple[str, int, float]] = []
-    pending_links: list[tuple[str, str]] = []
+    # Symlinks are created after every other member so none can redirect a later write
+    # (target path -> link text; a later member at the same path replaces it).
+    pending_links: dict[str, str] = {}
     open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
 
     try:
@@ -1186,6 +1241,7 @@ def _extract_tar(
                 if on_member is not None:
                     on_member(local)
                 target = _safe_join(dest_root, local)
+                pending_links.pop(target, None)
                 mode = (member.mode & 0o777) & ~umask
                 mtime = float(member.mtime)
 
@@ -1208,7 +1264,7 @@ def _extract_tar(
                         raise
                     os.utime(target, (mtime, mtime))
                 elif member.issym():
-                    pending_links.append((target, member.linkname))
+                    pending_links[target] = member.linkname
                 elif member.islnk():
                     link_local = _local_name(member.linkname, base, name)
                     if name != "." and link_local == name:
@@ -1218,6 +1274,11 @@ def _extract_tar(
                         )
                     link_src = _safe_join(dest_root, link_local)
                     _replace_non_dir(target)
+                    if link_src in pending_links:
+                        # A hard link to a symlink member is another symlink with the same text;
+                        # the symlink itself is not on disk yet.
+                        pending_links[target] = pending_links[link_src]
+                        continue
                     try:
                         os.link(link_src, target, follow_symlinks=False)
                     except FileNotFoundError as exc:
@@ -1225,10 +1286,17 @@ def _extract_tar(
                             "invalid_argument",
                             f"refused {member.name!r}: hard link target {member.linkname!r} does not exist",
                         ) from exc
+                    except OSError as exc:
+                        kind = "a directory" if os.path.isdir(link_src) else "not linkable"
+                        raise SandboxStreamError(
+                            "invalid_argument",
+                            f"refused {member.name!r}: hard link target {member.linkname!r} is {kind}"
+                            f" ({exc.strerror or exc})",
+                        ) from exc
     except tarfile.TarError as exc:
         raise SandboxStreamError("internal", f"corrupt tar stream: {exc}") from exc
 
-    for link_target, linkname in pending_links:
+    for link_target, linkname in pending_links.items():
         _replace_non_dir(link_target)
         os.symlink(linkname, link_target)
 
@@ -1290,7 +1358,7 @@ class AsyncSandboxStream:
         UTF-8 ``str``, ``bytes``, or an ``AsyncIterable[bytes]``.
 
         ``workdir`` / ``cwd`` and ``secrets`` / ``secret_names`` need a sandbox
-        broker that includes hedra-compute#1485. A broker without it ignores them
+        broker recent enough to support them. An older broker ignores them
         and reports no error: the command runs in the image's default directory
         and without those secrets.
         """
@@ -1340,6 +1408,9 @@ class AsyncSandboxStream:
         stale_token: str | None = None
         auth_retried = False
         dropped_server_timeout = timeout_unsupported
+        # Set when this attempt retries without `timeout_seconds` after a refusal that may have been
+        # about `workdir` / `secret_names`: the retry's first frame confirms it was the timeout.
+        confirm_timeout_unsupported = False
         while True:
             channel, creds = await self._manager.get_session(
                 self._sandbox,
@@ -1428,6 +1499,9 @@ class AsyncSandboxStream:
                     if frame == grpc_aio.EOF:
                         break
                     received_any_frame = True
+                    if confirm_timeout_unsupported:
+                        confirm_timeout_unsupported = False
+                        _mark_exec_timeout_unsupported(self._manager, self._sandbox, self._replica)
                     which = frame.WhichOneof("frame")
                     if which == "data":
                         chunk = bytes(frame.data.chunk)
@@ -1485,10 +1559,11 @@ class AsyncSandboxStream:
                             and not received_any_frame
                             and "timeout_seconds" in start_kwargs
                         ):
-                            mark_fn = getattr(self._manager, "mark_exec_timeout_unsupported", None)
-                            if callable(mark_fn):
-                                mark_fn(self._sandbox, self._replica)
+                            certain = _timeout_refusal_is_certain(start_kwargs)
+                            if certain:
+                                _mark_exec_timeout_unsupported(self._manager, self._sandbox, self._replica)
                             if stdin_stream is None:
+                                confirm_timeout_unsupported = not certain
                                 dropped_server_timeout = True
                                 start_kwargs.pop("timeout_seconds", None)
                                 start_frame = session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**start_kwargs))
@@ -1540,7 +1615,7 @@ class AsyncSandboxStream:
         """Open an interactive PTY session as an async context manager.
 
         ``workdir`` / ``cwd`` and ``secrets`` / ``secret_names`` need a sandbox
-        broker that includes hedra-compute#1485. A broker without it ignores them
+        broker recent enough to support them. An older broker ignores them
         and reports no error: the command runs in the image's default directory
         and without those secrets.
         """
@@ -1582,6 +1657,7 @@ class AsyncSandboxStream:
         stale_token: str | None = None
         auth_retried = False
         dropped_server_timeout = timeout_unsupported
+        confirm_timeout_unsupported = False
         session: AsyncTTYSession | None = None
         while True:
             channel, creds = await self._manager.get_session(
@@ -1612,6 +1688,7 @@ class AsyncSandboxStream:
                         if effective_timeout_float is not None and effective_timeout_float > 0
                         else None
                     ),
+                    confirm_timeout_unsupported=confirm_timeout_unsupported,
                 )
                 break
             except grpc_aio.AioRpcError as exc:
@@ -1627,9 +1704,10 @@ class AsyncSandboxStream:
                     raise _from_rpc(exc) from None
                 mapped = _from_rpc(exc)
                 if mapped.code == "unsupported" and not dropped_server_timeout and "timeout_seconds" in start_kwargs:
-                    mark_fn = getattr(self._manager, "mark_exec_timeout_unsupported", None)
-                    if callable(mark_fn):
-                        mark_fn(self._sandbox, self._replica)
+                    if _timeout_refusal_is_certain(start_kwargs):
+                        _mark_exec_timeout_unsupported(self._manager, self._sandbox, self._replica)
+                    else:
+                        confirm_timeout_unsupported = True
                     dropped_server_timeout = True
                     start_kwargs.pop("timeout_seconds", None)
                     start_frame = session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**start_kwargs))
@@ -2016,7 +2094,7 @@ class AsyncSandboxStream:
         """Spawn a detached live process over ``SessionService.Exec``.
 
         ``workdir`` / ``cwd`` and ``secrets`` / ``secret_names`` need a sandbox
-        broker that includes hedra-compute#1485. A broker without it ignores them
+        broker recent enough to support them. An older broker ignores them
         and reports no error: the command runs in the image's default directory
         and without those secrets.
         """

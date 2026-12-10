@@ -323,6 +323,7 @@ class Hedra(BaseHedra):
             from .sandbox_stream.sync import _SyncLoopRunner
 
             runner = _SyncLoopRunner(on_close=_cleanup)
+            runner._retain(self)
             self._sandbox_sync_runner = runner
             self._sandbox_async_client = async_client
             self._sandbox_owns_async_client = owns_async

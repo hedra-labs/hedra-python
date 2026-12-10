@@ -563,52 +563,25 @@ class AsyncSandboxFilesystem:
         """Rename/move ``old_path`` to ``new_path`` inside the sandbox via ``Exec`` (``sh`` + ``mv``) + ``FsStat``.
 
         Requires the ``sandboxes:exec`` scope and ``sh`` in the sandbox image.
-        ``new_path`` is the final path, as in ``rename(2)``: an existing file or
-        symlink there (a symlink to a directory included) is replaced, and an
-        existing directory is refused with ``SandboxStreamError("invalid_argument", ...)``
-        rather than nesting the source inside it. Returns ``None`` if the move
-        succeeded but the follow-up ``stat`` fails.
+        ``new_path`` is the final path, never a directory to move into: an
+        existing file or symlink there is replaced (a symlink to a directory
+        included, which plain ``mv`` would follow), and an existing directory is
+        refused with ``SandboxStreamError("invalid_argument", ...)`` rather than
+        nesting the source inside it. A directory source cannot replace a file,
+        a symlink to a file or a dangling symlink (also ``invalid_argument``),
+        and moving a directory into itself is refused the same way. As with
+        ``rename(2)``, a failed rename leaves both paths as they were. Returns
+        ``None`` if the move succeeded but the follow-up ``stat`` fails.
         """
         clean_old = _check_abs_path(old_path)
         clean_new = _check_abs_path(new_path)
         from .stream import AsyncSandboxStream
 
         stream = AsyncSandboxStream(self._manager, self._sandbox, replica=self._replica)
-        res = await stream.exec(
-            [
-                "sh",
-                "-c",
-                'if [ ! -e "$1" ] && [ ! -L "$1" ]; then echo "$1: No such file or directory" >&2; exit 44; fi; '
-                'if [ "$1" = "$2" ]; then exit 0; fi; '
-                # A symlink to a directory is replaced, as rename(2) does. No mv (GNU or busybox,
-                # with or without -T) does that, so the link goes first.
-                'if [ -L "$2" ]; then if [ -d "$2" ]; then rm -f -- "$2" || exit 1; fi; '
-                'elif [ -d "$2" ]; then echo "$2: Is a directory" >&2; exit 45; fi; '
-                'mkdir -p -- "$(dirname "$2")" || exit 1; '
-                'err=$(mv -fT -- "$1" "$2" 2>&1) && exit 0; '
-                'case "$err" in '
-                '*"invalid option"*|*"unrecognized option"*|*"illegal option"*|*"Usage:"*|*"usage:"*) '
-                'mv -f -- "$1" "$2" ;; '
-                '*) printf "%s\\n" "$err" >&2; exit 1 ;; '
-                "esac",
-                "hedra-rename",
-                clean_old,
-                clean_new,
-            ]
-        )
+        res = await stream.exec(["sh", "-c", _RENAME_SCRIPT, "hedra-rename", clean_old, clean_new])
         if res.exit_code != 0:
             err_msg = res.stderr.decode("utf-8", errors="replace").strip() or f"mv exited with code {res.exit_code}"
-            if res.exit_code == 44:
-                code = "not_found"
-            elif res.exit_code == 45:
-                code = "invalid_argument"
-            elif "Is a directory" in err_msg or "cannot overwrite directory" in err_msg:
-                code = "invalid_argument"
-            elif "No such file" in err_msg:
-                code = "not_found"
-            else:
-                code = "internal"
-            raise SandboxStreamError(code, err_msg)
+            raise SandboxStreamError(_rename_error_code(res.exit_code, err_msg), err_msg)
         try:
             return await self.stat(clean_new)
         except SandboxStreamError:
@@ -706,6 +679,55 @@ class AsyncSandboxFilesystem:
             )
 
         return _AsyncFileOpenContext(_open())
+
+
+# `sh -c` body of `fs.rename`; $1 is the source and $2 the final path (both absolute).
+_RENAME_SCRIPT = (
+    'if [ ! -e "$1" ] && [ ! -L "$1" ]; then echo "$1: No such file or directory" >&2; exit 44; fi; '
+    'if [ "$1" = "$2" ]; then exit 0; fi; '
+    'mkdir -p -- "$(dirname "$2")" || exit 1; '
+    # A symlink to a directory is replaced, as rename(2) does, which no mv (GNU or busybox, with or
+    # without -T) does. The source is first moved to a staging name next to the link, so the link
+    # is removed only once the move can no longer fail, and it is put back if the last step fails.
+    'if [ -L "$2" ] && [ -d "$2" ]; then '
+    'link=$(readlink "$2") || exit 1; '
+    'tmp="$(dirname "$2")/.hedra-rename-$$"; '
+    'if [ -e "$tmp" ] || [ -L "$tmp" ]; then echo "$tmp: File exists" >&2; exit 1; fi; '
+    'err=$(mv -f -- "$1" "$tmp" 2>&1) || { printf "%s\\n" "$err" >&2; exit 1; }; '
+    'if ! rm -f -- "$2"; then mv -f -- "$tmp" "$1"; exit 1; fi; '
+    'err=$(mv -f -- "$tmp" "$2" 2>&1) && exit 0; '
+    'ln -s -- "$link" "$2"; mv -f -- "$tmp" "$1"; printf "%s\\n" "$err" >&2; exit 1; '
+    "fi; "
+    'if [ -d "$2" ] && [ ! -L "$2" ]; then echo "$2: Is a directory" >&2; exit 45; fi; '
+    'err=$(mv -fT -- "$1" "$2" 2>&1) && exit 0; '
+    'case "$err" in '
+    '*"invalid option"*|*"unrecognized option"*|*"illegal option"*|*"Usage:"*|*"usage:"*) '
+    'mv -f -- "$1" "$2" ;; '
+    '*) printf "%s\\n" "$err" >&2; exit 1 ;; '
+    "esac"
+)
+
+# mv / rename(2) messages for a move the caller asked for that cannot happen.
+_RENAME_INVALID_PHRASES = (
+    "Is a directory",
+    "cannot overwrite directory",
+    "cannot overwrite non-directory",
+    "Not a directory",
+    "subdirectory of itself",
+    "Invalid argument",
+)
+
+
+def _rename_error_code(exit_code: int, message: str) -> str:
+    if exit_code == 44:
+        return "not_found"
+    if exit_code == 45 or any(phrase in message for phrase in _RENAME_INVALID_PHRASES):
+        return "invalid_argument"
+    if "No such file" in message:
+        return "not_found"
+    if "Permission denied" in message or "Operation not permitted" in message or "Read-only file system" in message:
+        return "permission_denied"
+    return "internal"
 
 
 __all__ = [

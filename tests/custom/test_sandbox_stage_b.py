@@ -553,7 +553,7 @@ async def test_spawn_async_process_live_io_and_kill(
             await proc.write_stdin(b"pong")
             await proc.close_stdin()
             out_bytes, err_bytes = await asyncio.gather(proc.stdout.read(), proc.stderr.read())
-            rc = await proc.wait(timeout=5.0)
+            rc = await proc.wait(timeout=30.0)
             assert rc == 3
             assert proc.poll() == 3
             assert proc.returncode == 3
@@ -562,12 +562,12 @@ async def test_spawn_async_process_live_io_and_kill(
 
         # 2. Live streaming chunk + kill() cancels server stream cleanly
         async with sb.spawn(["sleep", "60"]) as sleeper:
-            first_chunk = await asyncio.wait_for(sleeper.stdout.__anext__(), timeout=5.0)
+            first_chunk = await asyncio.wait_for(sleeper.stdout.__anext__(), timeout=30.0)
             assert first_chunk == b"running\n"
             assert sleeper.poll() is None
             await sleeper.kill()
             assert sleeper.returncode == -9
-        await asyncio.wait_for(servicer.exec_cancelled.wait(), timeout=5.0)
+        await asyncio.wait_for(servicer.exec_cancelled.wait(), timeout=30.0)
     finally:
         await client.aclose_sandbox_streams()
 

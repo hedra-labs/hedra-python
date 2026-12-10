@@ -35,6 +35,7 @@ from .errors import (
     SandboxDisconnectedError,
     SandboxStreamError,
     SandboxUnreachableError,
+    _add_note,
 )
 from .filesystem import AsyncSandboxFilesystem, _AsyncFileOpenContext
 from .image import Image
@@ -463,9 +464,18 @@ class AsyncSandbox:
         is cancelled or times out while ``POST /sandboxes`` is in flight, it
         replays the request with the same ``Idempotency-Key`` for up to ~95 s
         to discover and stop any sandbox that may have been created on the
-        server (skipping automatic stop when the caller supplied an explicit
-        ``idempotency_key`` or ``name``, in which case the discovered
-        ``sandbox_id`` is attached to the raised exception).
+        server. The stop is skipped when the caller supplied an explicit
+        ``idempotency_key`` (and for ``create_if_not_exists``, where another
+        worker may already use that name); the discovered ``sandbox_id`` is
+        then attached to the raised exception (``details`` on a
+        ``SandboxStreamError``, an attribute and a note otherwise) and named
+        in a WARNING log together with the sandbox ``name`` and ``labels``.
+        The ~95 s is the recovery replay alone. Before it, a failing POST is
+        retried (the client's ``max_retries``, each wait honouring
+        ``Retry-After`` up to 60 s, each attempt bounded by the client
+        timeout) and a ``409`` in-progress answer for up to 95 s, so with the
+        default client a create whose POSTs keep failing can take up to about
+        7.5 minutes to raise.
         ``gpu`` may be a single shape (``"H100"`` / ``"h100:1"``) or an ordered
         fallback list (``["H100", "A100:2"]``, mapped to ``gpu`` + ``gpu_fallbacks``).
         ``ports`` configures the routed HTTP endpoint in ``POST /sandboxes``;
@@ -554,6 +564,7 @@ class AsyncSandbox:
         probe_exec: bool = True,
         force_build: bool = False,
         idempotency_key: str | None = None,
+        _adopt_existing_name: bool = False,
     ) -> AsyncSandbox:
         if dind and gpu is not None:
             raise ValueError("dind=True is only supported on CPU MicroVM sandboxes (omit gpu)")
@@ -690,16 +701,17 @@ class AsyncSandbox:
                 in_progress_deadline = attempt_state.get("in_progress_deadline")
                 recovery_budget: float | None = None
                 should_run_recovery = True
-                if isinstance(in_progress_deadline, (int, float)):
+                if attempt_state.get("in_progress_exhausted"):
+                    should_run_recovery = False
+                    _logger.warning(
+                        "sandbox create failed after exhausting in-progress window without confirming stop "
+                        "(idempotency_key=%s%s)",
+                        effective_idempotency_key,
+                        _describe_create_payload(payload),
+                    )
+                elif isinstance(in_progress_deadline, (int, float)):
                     remaining_window = float(in_progress_deadline) - time.monotonic()
-                    if remaining_window <= 0:
-                        should_run_recovery = False
-                        _logger.warning(
-                            "sandbox create failed after exhausting in-progress window without confirming stop "
-                            "(idempotency_key=%s)",
-                            effective_idempotency_key,
-                        )
-                    else:
+                    if remaining_window > 0:
                         recovery_budget = min(_POST_RECOVERY_BUDGET_SECONDS, remaining_window)
 
                 if should_run_recovery:
@@ -708,11 +720,14 @@ class AsyncSandbox:
                             resolved_client,
                             payload,
                             effective_idempotency_key,
-                            stop_recovered=(not caller_supplied_key) and (name is None),
+                            # A plain create(name=...) under an SDK-generated key can only replay its
+                            # own sandbox, so it is stopped like an unnamed one. create_if_not_exists
+                            # skips the stop: another worker may already have adopted that name.
+                            stop_recovered=(not caller_supplied_key) and not _adopt_existing_name,
                             budget_seconds=recovery_budget,
                         )
                     )
-                    _track_recovery_task(resolved_client, recovery_task)
+                    _track_recovery_task(resolved_client, recovery_task, idempotency_key=effective_idempotency_key)
                     try:
                         leaked_id, cleanup_err = await asyncio.shield(recovery_task)
                     except BaseException as rec_exc:
@@ -737,15 +752,14 @@ class AsyncSandbox:
                             setattr(exc, "sandbox_id", leaked_id)
                         if cleanup_err is not None:
                             setattr(exc, "cleanup_error", cleanup_err)
-                    if hasattr(exc, "add_note"):
-                        note_parts = [f"idempotency_key={effective_idempotency_key}"]
-                        if name is not None:
-                            note_parts.append(f"sandbox_name={name}")
-                        if leaked_id is not None:
-                            note_parts.append(f"sandbox_id={leaked_id}")
-                        if cleanup_err is not None:
-                            note_parts.append(f"cleanup_error={cleanup_err}")
-                        exc.add_note(" ".join(note_parts))
+                    note_parts = [f"idempotency_key={effective_idempotency_key}"]
+                    if name is not None:
+                        note_parts.append(f"sandbox_name={name}")
+                    if leaked_id is not None:
+                        note_parts.append(f"sandbox_id={leaked_id}")
+                    if cleanup_err is not None:
+                        note_parts.append(f"cleanup_error={cleanup_err}")
+                    _add_note(exc, " ".join(note_parts))
             raise
 
         create_config: dict[str, Any] = {}
@@ -801,7 +815,12 @@ class AsyncSandbox:
             except BaseException as exc:
                 wait_cleanup_err: BaseException | None = None
                 term_task: asyncio.Task[None] = asyncio.create_task(sandbox.terminate())
-                _track_recovery_task(resolved_client, term_task)
+                _track_recovery_task(
+                    resolved_client,
+                    term_task,
+                    idempotency_key=effective_idempotency_key,
+                    sandbox_id=sandbox.id,
+                )
                 try:
                     await asyncio.shield(term_task)
                 except BaseException as term_exc:
@@ -816,8 +835,7 @@ class AsyncSandbox:
                         with contextlib.suppress(Exception):
                             setattr(exc, "sandbox_id", sandbox.id)
                             setattr(exc, "cleanup_error", wait_cleanup_err)
-                        if hasattr(exc, "add_note"):
-                            exc.add_note(f"sandbox_id={sandbox.id} cleanup_error={wait_cleanup_err}")
+                        _add_note(exc, f"sandbox_id={sandbox.id} cleanup_error={wait_cleanup_err}")
                 raise
 
         return sandbox
@@ -1135,6 +1153,7 @@ class AsyncSandbox:
                 probe_exec=probe_exec,
                 force_build=force_build,
                 idempotency_key=idempotency_key,
+                _adopt_existing_name=True,
             )
         except SandboxStreamError as exc:
             is_conflict = exc.code in ("conflict", "already_exists") or exc.details.get("http_status") == 409
@@ -1985,6 +2004,10 @@ class AsyncSandbox:
         if not patch:
             raise ValueError("update requires at least one field to update")
         self._data = await _update_sandbox_request(self._client, self.id, patch)
+        # Keep the create-time config that pause/resume replays in step with the live value
+        # (labels need nothing here: pause takes them from the sandbox itself).
+        if stop_after_inactive_seconds is not _UNSET:
+            self._create_config["stop_after_inactive_seconds"] = stop_after_inactive_seconds
         return self
 
     async def set_timeout(
@@ -2434,7 +2457,7 @@ class AsyncSandbox:
         sequence of strings executes it directly as ``argv``.
 
         ``workdir`` / ``cwd`` and ``secrets`` / ``secret_names`` need a sandbox
-        broker that includes hedra-compute#1485. A broker without it ignores them
+        broker recent enough to support them. An older broker ignores them
         and reports no error: the command runs in the image's default directory
         and without those secrets.
         """
@@ -2470,7 +2493,7 @@ class AsyncSandbox:
         """Open an interactive PTY session as an async context manager.
 
         ``workdir`` / ``cwd`` and ``secrets`` / ``secret_names`` need a sandbox
-        broker that includes hedra-compute#1485. A broker without it ignores them
+        broker recent enough to support them. An older broker ignores them
         and reports no error: the command runs in the image's default directory
         and without those secrets.
         """
@@ -2502,7 +2525,7 @@ class AsyncSandbox:
         """Spawn a detached live process inside the sandbox.
 
         ``workdir`` / ``cwd`` and ``secrets`` / ``secret_names`` need a sandbox
-        broker that includes hedra-compute#1485. A broker without it ignores them
+        broker recent enough to support them. An older broker ignores them
         and reports no error: the command runs in the image's default directory
         and without those secrets.
         """
@@ -2761,18 +2784,24 @@ class AsyncSandbox:
         target_basename = posixpath.basename(clean_remote)
 
         cancel_pack = threading.Event()
-        try:
-            packed = await asyncio.to_thread(
+        # Shielded so a cancel that lands after the pack thread returns still sees its temp file,
+        # which the done-callback then closes.
+        pack_task = asyncio.ensure_future(
+            asyncio.to_thread(
                 _pack_deterministic_tar_gz_to_tempfile,
                 src,
                 top_name,
                 _MAX_BLOB_TRANSFER_BYTES,
                 cancel_pack,
             )
+        )
+        try:
+            packed = await asyncio.shield(pack_task)
         except OSError:
             return False
         except BaseException:
             cancel_pack.set()
+            pack_task.add_done_callback(_close_abandoned_pack)
             raise
         if packed is None:
             return False
@@ -3001,9 +3030,18 @@ class AsyncSandbox:
 # ------------------------------------------------------------------ REST wrappers
 
 
-def _track_recovery_task(client: Any, task: asyncio.Task[Any]) -> None:
+def _track_recovery_task(
+    client: Any,
+    task: asyncio.Task[Any],
+    *,
+    idempotency_key: str | None = None,
+    sandbox_id: str | None = None,
+) -> None:
     """Register a background create-recovery/cleanup task so client close awaits it."""
     setattr(task, "_hedra_create_recovery", True)
+    # Named in the sync runner's close() log if the task outlives its drain deadline.
+    setattr(task, "_hedra_recovery_idempotency_key", idempotency_key)
+    setattr(task, "_hedra_recovery_sandbox_id", sandbox_id)
     pending = getattr(client, "_pending_create_recoveries", None)
     if isinstance(pending, set):
         pending.add(task)
@@ -3022,6 +3060,8 @@ def _is_in_progress_conflict(exc: SandboxStreamError) -> bool:
 
 
 _UNSENT_HTTPX_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+# The API's enveloped 503 for a create whose start it could not confirm; the create may exist.
+_UNDECIDED_CREATE_503_PHRASE = "could not tell whether the sandbox started"
 
 
 def _is_definitely_unsent_error(exc: BaseException) -> bool:
@@ -3088,9 +3128,12 @@ def _is_uncertain_post_error(exc: BaseException) -> bool:
         # The server answers 429 before any row exists (quota, rate limit): nothing to recover.
         if status == 429:
             return False
-        # A 503 in the API's own error envelope is a refusal that released the key, so a replay
-        # would be a new create. A bare 503 (a load balancer's) says nothing about the POST.
-        if status == 503 and exc.code not in ("internal", "unimplemented"):
+        # A 503 in the API's own error envelope (code UNAVAILABLE) is a refusal that released the
+        # key, so a replay would be a new create. Two 503s say nothing about the POST: a bare one
+        # (a load balancer's, or another JSON shape such as a proxy's numeric code) and the API's
+        # answer when it could not tell whether the sandbox started, which leaves the create
+        # pending under the key ("could not tell whether the sandbox started").
+        if status == 503 and exc.code == "unavailable" and _UNDECIDED_CREATE_503_PHRASE not in exc.message.lower():
             return False
         return True
     return False
@@ -3200,6 +3243,9 @@ async def _create_sandbox_request(
                 remaining = in_progress_deadline - now
                 if remaining <= 0:
                     exc.details["idempotency_key"] = effective_key
+                    # Only this raise means the in-progress window itself ran out; a later,
+                    # unrelated failure past the deadline still gets its own recovery.
+                    state["in_progress_exhausted"] = True
                     raise
                 sleep_for = _retry_delay(exc, in_progress_backoff, remaining)
                 if sleep_for > 0:
@@ -3234,6 +3280,18 @@ async def _create_sandbox_request(
             raise
 
 
+def _describe_create_payload(payload: Mapping[str, Any]) -> str:
+    """Return ``", name=..., labels=..."`` for recovery logs, so a caller can find the sandbox."""
+    parts: list[str] = []
+    name = payload.get("name")
+    if isinstance(name, str) and name:
+        parts.append(f"name={name}")
+    labels = payload.get("labels")
+    if isinstance(labels, Mapping) and labels:
+        parts.append("labels=" + ",".join(f"{k}={v}" for k, v in sorted(labels.items())))
+    return "".join(f", {part}" for part in parts)
+
+
 async def _recover_and_stop_post_leak(
     client: Any,
     payload: dict[str, Any],
@@ -3244,11 +3302,12 @@ async def _recover_and_stop_post_leak(
 ) -> tuple[str | None, BaseException | None]:
     """Replay ``POST /sandboxes`` under ``idempotency_key`` across the server create window.
 
-    Stops the recovered sandbox only when ``stop_recovered=True`` (SDK-generated key
-    with no explicit sandbox ``name``). When ``stop_recovered=False``, returns
+    Stops the recovered sandbox only when ``stop_recovered=True`` (SDK-generated key,
+    not ``create_if_not_exists``). When ``stop_recovered=False``, returns
     ``(leaked_id, None)`` without calling ``/stop`` so the caller can decide.
     """
     budget = _POST_RECOVERY_BUDGET_SECONDS if budget_seconds is None else budget_seconds
+    described = _describe_create_payload(payload)
     deadline = time.monotonic() + budget
     backoff = 0.15
     last_err: BaseException | None = None
@@ -3266,8 +3325,9 @@ async def _recover_and_stop_post_leak(
             )
         except asyncio.CancelledError:
             _logger.warning(
-                "sandbox create recovery cancelled before confirming stop (idempotency_key=%s)",
+                "sandbox create recovery cancelled before confirming stop (idempotency_key=%s%s)",
                 idempotency_key,
+                described,
             )
             raise
         except SandboxStreamError as exc:
@@ -3275,17 +3335,19 @@ async def _recover_and_stop_post_leak(
             if _is_permanent_create_4xx(exc):
                 _logger.warning(
                     "sandbox create recovery aborted on non-retryable error without confirming stop "
-                    "(idempotency_key=%s): %s",
+                    "(idempotency_key=%s%s): %s",
                     idempotency_key,
+                    described,
                     exc,
                 )
                 return None, exc
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 _logger.warning(
-                    "sandbox create recovery exhausted %.1fs budget without confirming stop (idempotency_key=%s): %s",
+                    "sandbox create recovery exhausted %.1fs budget without confirming stop (idempotency_key=%s%s): %s",
                     budget,
                     idempotency_key,
+                    described,
                     last_err,
                 )
                 return None, last_err
@@ -3295,16 +3357,18 @@ async def _recover_and_stop_post_leak(
                     await asyncio.sleep(sleep_for)
                 except asyncio.CancelledError:
                     _logger.warning(
-                        "sandbox create recovery cancelled while waiting to retry (idempotency_key=%s)",
+                        "sandbox create recovery cancelled while waiting to retry (idempotency_key=%s%s)",
                         idempotency_key,
+                        described,
                     )
                     raise
             backoff = min(backoff * 2.0, 2.0)
             continue
         except BaseException as exc:
             _logger.warning(
-                "sandbox create recovery failed without confirming stop (idempotency_key=%s): %s",
+                "sandbox create recovery failed without confirming stop (idempotency_key=%s%s): %s",
                 idempotency_key,
+                described,
                 exc,
             )
             return None, exc
@@ -3313,18 +3377,20 @@ async def _recover_and_stop_post_leak(
         if isinstance(leaked_id, str) and leaked_id:
             if not stop_recovered:
                 _logger.warning(
-                    "sandbox create recovery found sandbox %s (idempotency_key=%s); automatic stop skipped",
+                    "sandbox create recovery found sandbox %s (idempotency_key=%s%s); automatic stop skipped",
                     leaked_id,
                     idempotency_key,
+                    described,
                 )
                 return leaked_id, None
             try:
                 await _stop_sandbox_request(client, leaked_id)
             except asyncio.CancelledError:
                 _logger.warning(
-                    "sandbox create recovery cancelled while stopping sandbox %s (idempotency_key=%s)",
+                    "sandbox create recovery cancelled while stopping sandbox %s (idempotency_key=%s%s)",
                     leaked_id,
                     idempotency_key,
+                    described,
                 )
                 raise
             except SandboxStreamError as stop_exc:
@@ -3333,24 +3399,27 @@ async def _recover_and_stop_post_leak(
                 ):
                     return leaked_id, None
                 _logger.warning(
-                    "sandbox create recovery failed to stop sandbox %s (idempotency_key=%s): %s",
+                    "sandbox create recovery failed to stop sandbox %s (idempotency_key=%s%s): %s",
                     leaked_id,
                     idempotency_key,
+                    described,
                     stop_exc,
                 )
                 return leaked_id, stop_exc
             except BaseException as stop_exc:
                 _logger.warning(
-                    "sandbox create recovery failed to stop sandbox %s (idempotency_key=%s): %s",
+                    "sandbox create recovery failed to stop sandbox %s (idempotency_key=%s%s): %s",
                     leaked_id,
                     idempotency_key,
+                    described,
                     stop_exc,
                 )
                 return leaked_id, stop_exc
             return leaked_id, None
         _logger.warning(
-            "sandbox create recovery received response without sandbox id (idempotency_key=%s)",
+            "sandbox create recovery received response without sandbox id (idempotency_key=%s%s)",
             idempotency_key,
+            described,
         )
         return None, None
 
@@ -3958,6 +4027,16 @@ class _CappedHashFile:
     @property
     def sha256_hex(self) -> str:
         return self._hasher.hexdigest()
+
+
+def _close_abandoned_pack(task: asyncio.Future[Any]) -> None:
+    """Close the temp file of a pack whose caller was cancelled before it could use it."""
+    if task.cancelled() or task.exception() is not None:
+        return
+    packed = task.result()
+    if packed is not None:
+        with contextlib.suppress(Exception):
+            packed[0].close()
 
 
 def _pack_deterministic_tar_gz_to_tempfile(
