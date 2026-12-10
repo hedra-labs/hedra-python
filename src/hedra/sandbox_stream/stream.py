@@ -253,6 +253,8 @@ class AsyncTTYSession:
         replica: int = 0,
         token: str | None = None,
         client_timeout: float | None = None,
+        start_kwargs: dict[str, Any] | None = None,
+        fallback_client_timeout: float | None = None,
     ) -> None:
         self._call = call
         self._manager = manager
@@ -262,9 +264,13 @@ class AsyncTTYSession:
         self._client_deadline: float | None = (
             (time.monotonic() + client_timeout) if client_timeout is not None else None
         )
+        self._start_kwargs: dict[str, Any] | None = dict(start_kwargs) if start_kwargs is not None else None
+        self._fallback_client_timeout: float | None = fallback_client_timeout
         self._exit_code: int | None = None
         self._timed_out: bool = False
         self._received_any_frame: bool = False
+        self._stdin_closed: bool = False
+        self._any_input_sent: bool = False
         self._closed: bool = False
         self._write_lock = asyncio.Lock()
 
@@ -288,6 +294,13 @@ class AsyncTTYSession:
                 self._exit_code = 124
             raise _from_rpc(exc) from None
         if isinstance(exc, asyncio.InvalidStateError):
+            done_fn = getattr(self._call, "done", None)
+            if callable(done_fn):
+                call_done = False
+                with contextlib.suppress(Exception):
+                    call_done = bool(done_fn())
+                if not call_done:
+                    raise SandboxStreamError("failed_precondition", "stdin already closed") from None
             code = None
             details = ""
             trailing = None
@@ -328,6 +341,9 @@ class AsyncTTYSession:
         _, grpc_aio = require_grpc()
         session_pb2, _ = require_proto()
         async with self._write_lock:
+            if self._stdin_closed:
+                raise SandboxStreamError("failed_precondition", "stdin already closed")
+            self._any_input_sent = True
             try:
                 for offset in range(0, len(raw), _STDIN_CHUNK):
                     await self._call.write(session_pb2.ExecClientFrame(stdin=raw[offset : offset + _STDIN_CHUNK]))
@@ -339,6 +355,10 @@ class AsyncTTYSession:
         _, grpc_aio = require_grpc()
         session_pb2, _ = require_proto()
         async with self._write_lock:
+            if self._stdin_closed:
+                return
+            self._stdin_closed = True
+            self._any_input_sent = True
             try:
                 await self._call.write(session_pb2.ExecClientFrame(stdin_eof=True))
                 await self._call.done_writing()
@@ -352,6 +372,9 @@ class AsyncTTYSession:
         _, grpc_aio = require_grpc()
         session_pb2, _ = require_proto()
         async with self._write_lock:
+            if self._stdin_closed:
+                raise SandboxStreamError("failed_precondition", "stdin already closed")
+            self._any_input_sent = True
             try:
                 await self._call.write(session_pb2.ExecClientFrame(resize=session_pb2.ExecResize(rows=rows, cols=cols)))
             except (grpc_aio.AioRpcError, asyncio.InvalidStateError) as exc:
@@ -360,51 +383,92 @@ class AsyncTTYSession:
     async def read_output(self) -> AsyncIterator[bytes]:
         """Yield live output chunks from the PTY until the process exits."""
         grpc, grpc_aio = require_grpc()
+        session_pb2, session_pb2_grpc = require_proto()
         received_exit_code = False
-        try:
-            while True:
-                if self._client_deadline is not None:
-                    remaining = self._client_deadline - time.monotonic()
-                    if remaining <= 0:
-                        self._timed_out = True
-                        self._exit_code = 124
-                        with contextlib.suppress(Exception):
-                            self._call.cancel()
-                        break
-                    try:
-                        frame = await asyncio.wait_for(self._call.read(), timeout=remaining)
-                    except asyncio.TimeoutError:
-                        self._timed_out = True
-                        self._exit_code = 124
-                        with contextlib.suppress(Exception):
-                            self._call.cancel()
-                        break
-                else:
-                    frame = await self._call.read()
-                if frame == grpc_aio.EOF:
-                    break
-                self._received_any_frame = True
-                which = frame.WhichOneof("frame")
-                if which == "data":
-                    chunk = bytes(frame.data.chunk)
-                    if chunk:
-                        yield chunk
-                elif which == "exit_code":
-                    self._exit_code = int(frame.exit_code)
-                    self._timed_out = bool(frame.exit_timed_out)
-                    received_exit_code = True
-                    # Exit frame arrived; drop client deadline so a late EOF never overwrites exit code.
-                    self._client_deadline = None
-        except grpc_aio.AioRpcError as exc:
-            if not self._received_any_frame and _is_auth_error(exc) and self._manager is not None:
-                self._manager.invalidate(self._sandbox, self._replica, token=self._token)
-            if received_exit_code and exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
-                return
-            if self._client_deadline is not None and exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
-                self._timed_out = True
-                self._exit_code = 124
-                return
-            raise _from_rpc(exc) from None
+        dropped_server_timeout = False
+        while True:
+            try:
+                while True:
+                    if self._client_deadline is not None:
+                        remaining = self._client_deadline - time.monotonic()
+                        if remaining <= 0:
+                            self._timed_out = True
+                            self._exit_code = 124
+                            with contextlib.suppress(Exception):
+                                self._call.cancel()
+                            return
+                        try:
+                            frame = await asyncio.wait_for(self._call.read(), timeout=remaining)
+                        except asyncio.TimeoutError:
+                            self._timed_out = True
+                            self._exit_code = 124
+                            with contextlib.suppress(Exception):
+                                self._call.cancel()
+                            return
+                    else:
+                        frame = await self._call.read()
+                    if frame == grpc_aio.EOF:
+                        return
+                    self._received_any_frame = True
+                    which = frame.WhichOneof("frame")
+                    if which == "data":
+                        chunk = bytes(frame.data.chunk)
+                        if chunk:
+                            yield chunk
+                    elif which == "exit_code":
+                        self._exit_code = int(frame.exit_code)
+                        self._timed_out = bool(frame.exit_timed_out)
+                        received_exit_code = True
+                        # Exit frame arrived; drop client deadline so a late EOF never overwrites exit code.
+                        self._client_deadline = None
+            except grpc_aio.AioRpcError as exc:
+                if not self._received_any_frame and _is_auth_error(exc) and self._manager is not None:
+                    self._manager.invalidate(self._sandbox, self._replica, token=self._token)
+                if received_exit_code:
+                    return
+                if self._client_deadline is not None and exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
+                    self._timed_out = True
+                    self._exit_code = 124
+                    return
+                mapped = _from_rpc(exc)
+                if (
+                    mapped.code == "unsupported"
+                    and not dropped_server_timeout
+                    and not self._received_any_frame
+                    and self._start_kwargs is not None
+                    and "timeout_seconds" in self._start_kwargs
+                    and self._manager is not None
+                ):
+                    mark_fn = getattr(self._manager, "mark_exec_timeout_unsupported", None)
+                    if callable(mark_fn):
+                        mark_fn(self._sandbox, self._replica)
+                    if not self._any_input_sent and not self._closed:
+                        dropped_server_timeout = True
+                        retry_kwargs = dict(self._start_kwargs)
+                        retry_kwargs.pop("timeout_seconds", None)
+                        self._start_kwargs = retry_kwargs
+                        fallback_timeout = self._fallback_client_timeout
+                        self._client_deadline = (
+                            (time.monotonic() + fallback_timeout)
+                            if (fallback_timeout is not None and fallback_timeout > 0)
+                            else None
+                        )
+                        channel, creds = await self._manager.get_session(self._sandbox, self._replica)
+                        stub = session_pb2_grpc.SessionServiceStub(channel)
+                        call_kwargs: dict[str, Any] = {"metadata": (("authorization", f"Bearer {creds.token}"),)}
+                        if fallback_timeout is not None and fallback_timeout > 0:
+                            call_kwargs["timeout"] = fallback_timeout
+                        new_call = stub.Exec(**call_kwargs)
+                        async with self._write_lock:
+                            with contextlib.suppress(Exception):
+                                self._call.cancel()
+                            self._call = new_call
+                            self._token = creds.token
+                            await new_call.write(
+                                session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**retry_kwargs))
+                            )
+                        continue
+                raise mapped from None
 
     async def aclose(self) -> None:
         """Close and cancel the underlying gRPC stream."""
@@ -1141,7 +1205,13 @@ def _extract_tar(
                         )
                     link_src = _safe_join(dest_root, link_local)
                     _replace_non_dir(target)
-                    os.link(link_src, target, follow_symlinks=False)
+                    try:
+                        os.link(link_src, target, follow_symlinks=False)
+                    except FileNotFoundError as exc:
+                        raise SandboxStreamError(
+                            "invalid_argument",
+                            f"refused {member.name!r}: hard link target {member.linkname!r} does not exist",
+                        ) from exc
     except tarfile.TarError as exc:
         raise SandboxStreamError("internal", f"corrupt tar stream: {exc}") from exc
 
@@ -1224,6 +1294,10 @@ class AsyncSandboxStream:
 
         grpc, grpc_aio = require_grpc()
         session_pb2, session_pb2_grpc = require_proto()
+        is_unsupported_fn = getattr(self._manager, "is_exec_timeout_unsupported", None)
+        timeout_unsupported = (
+            bool(is_unsupported_fn(self._sandbox, self._replica)) if callable(is_unsupported_fn) else False
+        )
         start_kwargs: dict[str, Any] = {
             "argv": list(argv),
             "tty": False,
@@ -1231,20 +1305,23 @@ class AsyncSandboxStream:
         }
         if effective_workdir:
             start_kwargs["workdir"] = effective_workdir
-        if effective_timeout is not None and effective_timeout > 0:
+        if effective_timeout is not None and effective_timeout > 0 and not timeout_unsupported:
             start_kwargs["timeout_seconds"] = effective_timeout
         if merged_secret_names:
             start_kwargs["secret_names"] = merged_secret_names
         start_frame = session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**start_kwargs))
-        client_timeout = (
-            _client_exec_deadline(effective_timeout_float)
-            if effective_timeout_float is not None and effective_timeout_float > 0
-            else None
-        )
+        if effective_timeout_float is not None and effective_timeout_float > 0:
+            client_timeout: float | None = (
+                _client_exec_deadline(effective_timeout_float)
+                if "timeout_seconds" in start_kwargs
+                else effective_timeout_float
+            )
+        else:
+            client_timeout = None
 
         stale_token: str | None = None
         auth_retried = False
-        dropped_server_timeout = False
+        dropped_server_timeout = timeout_unsupported
         while True:
             channel, creds = await self._manager.get_session(
                 self._sandbox,
@@ -1363,7 +1440,7 @@ class AsyncSandboxStream:
             except grpc_aio.AioRpcError as exc:
                 if stdin_error is not None:
                     raise stdin_error
-                if received_exit_code and exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
+                if received_exit_code:
                     pass
                 elif client_deadline is not None and exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
                     timed_out = True
@@ -1380,18 +1457,29 @@ class AsyncSandboxStream:
                     else:
                         mapped = _from_rpc(exc)
                         # On older supervisors that reject ExecStart.timeout_seconds with
-                        # `unsupported`, fall back cleanly to the client-side deadline alone.
+                        # `unsupported`, cache the capability refusal and fall back cleanly
+                        # to the exact client-side deadline.
                         if (
                             mapped.code == "unsupported"
                             and not dropped_server_timeout
                             and not received_any_frame
-                            and stdin_stream is None
                             and "timeout_seconds" in start_kwargs
                         ):
-                            dropped_server_timeout = True
-                            start_kwargs.pop("timeout_seconds", None)
-                            start_frame = session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**start_kwargs))
-                            should_retry = True
+                            mark_fn = getattr(self._manager, "mark_exec_timeout_unsupported", None)
+                            if callable(mark_fn):
+                                mark_fn(self._sandbox, self._replica)
+                            if stdin_stream is None:
+                                dropped_server_timeout = True
+                                start_kwargs.pop("timeout_seconds", None)
+                                start_frame = session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**start_kwargs))
+                                client_timeout = (
+                                    effective_timeout_float
+                                    if effective_timeout_float is not None and effective_timeout_float > 0
+                                    else None
+                                )
+                                should_retry = True
+                            else:
+                                raise mapped from None
                         else:
                             raise mapped from None
             except BaseException:
@@ -1438,6 +1526,10 @@ class AsyncSandboxStream:
 
         _, grpc_aio = require_grpc()
         session_pb2, session_pb2_grpc = require_proto()
+        is_unsupported_fn = getattr(self._manager, "is_exec_timeout_unsupported", None)
+        timeout_unsupported = (
+            bool(is_unsupported_fn(self._sandbox, self._replica)) if callable(is_unsupported_fn) else False
+        )
         start_kwargs: dict[str, Any] = {
             "argv": list(argv),
             "tty": True,
@@ -1447,24 +1539,29 @@ class AsyncSandboxStream:
         }
         if effective_workdir:
             start_kwargs["workdir"] = effective_workdir
-        if effective_timeout is not None and effective_timeout > 0:
+        if effective_timeout is not None and effective_timeout > 0 and not timeout_unsupported:
             start_kwargs["timeout_seconds"] = effective_timeout
         if merged_secret_names:
             start_kwargs["secret_names"] = merged_secret_names
         start_frame = session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**start_kwargs))
-        client_timeout = (
-            _client_exec_deadline(effective_timeout_float)
-            if effective_timeout_float is not None and effective_timeout_float > 0
-            else None
-        )
+        if effective_timeout_float is not None and effective_timeout_float > 0:
+            client_timeout: float | None = (
+                _client_exec_deadline(effective_timeout_float)
+                if "timeout_seconds" in start_kwargs
+                else effective_timeout_float
+            )
+        else:
+            client_timeout = None
 
         stale_token: str | None = None
+        auth_retried = False
+        dropped_server_timeout = timeout_unsupported
         session: AsyncTTYSession | None = None
-        for attempt in range(2):
+        while True:
             channel, creds = await self._manager.get_session(
                 self._sandbox,
                 self._replica,
-                force_refresh=(attempt > 0),
+                force_refresh=auth_retried,
                 stale_token=stale_token,
             )
             stub = session_pb2_grpc.SessionServiceStub(channel)
@@ -1481,6 +1578,12 @@ class AsyncSandboxStream:
                     replica=self._replica,
                     token=creds.token,
                     client_timeout=client_timeout,
+                    start_kwargs=start_kwargs,
+                    fallback_client_timeout=(
+                        effective_timeout_float
+                        if effective_timeout_float is not None and effective_timeout_float > 0
+                        else None
+                    ),
                 )
                 break
             except grpc_aio.AioRpcError as exc:
@@ -1488,10 +1591,26 @@ class AsyncSandboxStream:
                     call.cancel()
                 if _is_auth_error(exc):
                     self._manager.invalidate(self._sandbox, self._replica, token=creds.token)
-                    if attempt == 0:
+                    if not auth_retried:
                         stale_token = creds.token
+                        auth_retried = True
                         continue
-                raise _from_rpc(exc) from None
+                    raise _from_rpc(exc) from None
+                mapped = _from_rpc(exc)
+                if mapped.code == "unsupported" and not dropped_server_timeout and "timeout_seconds" in start_kwargs:
+                    mark_fn = getattr(self._manager, "mark_exec_timeout_unsupported", None)
+                    if callable(mark_fn):
+                        mark_fn(self._sandbox, self._replica)
+                    dropped_server_timeout = True
+                    start_kwargs.pop("timeout_seconds", None)
+                    start_frame = session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**start_kwargs))
+                    client_timeout = (
+                        effective_timeout_float
+                        if effective_timeout_float is not None and effective_timeout_float > 0
+                        else None
+                    )
+                    continue
+                raise mapped from None
             except BaseException:
                 with contextlib.suppress(Exception):
                     call.cancel()

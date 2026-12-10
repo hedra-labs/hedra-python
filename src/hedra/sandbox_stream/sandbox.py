@@ -9,6 +9,7 @@ import gzip
 import hashlib
 import io
 import json
+import logging
 import math
 import os
 import posixpath
@@ -60,6 +61,8 @@ if TYPE_CHECKING:
     from ..client import AsyncHedra
 
 _List = list
+_logger = logging.getLogger(__name__)
+_MAX_RETRY_AFTER_SECONDS: float = 60.0
 
 _DEFAULT_SANDBOX_IMAGE = "python:3.12-slim"
 _DEFAULT_IDLE_TIMEOUT_SECONDS = 3600
@@ -456,7 +459,13 @@ class AsyncSandbox:
         Note that port-forward traffic, the main container ``command``, and
         detached background processes do not count as activity for idle-stop.
         Automatically generates a UUID ``Idempotency-Key`` when omitted and
-        reuses it across retries and cancel/timeout recovery.
+        reuses it across retries and cancel/timeout recovery. If ``create()``
+        is cancelled or times out while ``POST /sandboxes`` is in flight, it
+        replays the request with the same ``Idempotency-Key`` for up to ~95 s
+        to discover and stop any sandbox that may have been created on the
+        server (skipping automatic stop when the caller supplied an explicit
+        ``idempotency_key`` or ``name``, in which case the discovered
+        ``sandbox_id`` is attached to the raised exception).
         ``gpu`` may be a single shape (``"H100"`` / ``"h100:1"``) or an ordered
         fallback list (``["H100", "A100:2"]``, mapped to ``gpu`` + ``gpu_fallbacks``).
         ``ports`` configures the routed HTTP endpoint in ``POST /sandboxes``;
@@ -609,6 +618,7 @@ class AsyncSandbox:
             payload["ttl_seconds"] = timeout
         if idle_timeout is not _UNSET and stop_after_inactive_seconds is not _UNSET:
             raise ValueError("specify either 'stop_after_inactive_seconds' or 'idle_timeout', not both")
+        explicit_idle_timeout = (stop_after_inactive_seconds is not _UNSET) or (idle_timeout is not _UNSET)
         if stop_after_inactive_seconds is not _UNSET:
             effective_idle_timeout: int | None = stop_after_inactive_seconds
         elif idle_timeout is not _UNSET:
@@ -677,19 +687,36 @@ class AsyncSandbox:
             if attempt_state.get("ever_uncertain"):
                 leaked_id: str | None = None
                 cleanup_err: BaseException | None = None
-                recovery_task: asyncio.Task[tuple[str | None, BaseException | None]] = asyncio.create_task(
-                    _recover_and_stop_post_leak(
-                        resolved_client,
-                        payload,
-                        effective_idempotency_key,
-                        stop_recovered=not caller_supplied_key,
+                in_progress_deadline = attempt_state.get("in_progress_deadline")
+                recovery_budget: float | None = None
+                should_run_recovery = True
+                if isinstance(in_progress_deadline, (int, float)):
+                    remaining_window = float(in_progress_deadline) - time.monotonic()
+                    if remaining_window <= 0:
+                        should_run_recovery = False
+                        _logger.warning(
+                            "sandbox create failed after exhausting in-progress window without confirming stop "
+                            "(idempotency_key=%s)",
+                            effective_idempotency_key,
+                        )
+                    else:
+                        recovery_budget = min(_POST_RECOVERY_BUDGET_SECONDS, remaining_window)
+
+                if should_run_recovery:
+                    recovery_task: asyncio.Task[tuple[str | None, BaseException | None]] = asyncio.create_task(
+                        _recover_and_stop_post_leak(
+                            resolved_client,
+                            payload,
+                            effective_idempotency_key,
+                            stop_recovered=(not caller_supplied_key) and (name is None),
+                            budget_seconds=recovery_budget,
+                        )
                     )
-                )
-                _track_recovery_task(resolved_client, recovery_task)
-                try:
-                    leaked_id, cleanup_err = await asyncio.shield(recovery_task)
-                except BaseException as rec_exc:
-                    cleanup_err = rec_exc
+                    _track_recovery_task(resolved_client, recovery_task)
+                    try:
+                        leaked_id, cleanup_err = await asyncio.shield(recovery_task)
+                    except BaseException as rec_exc:
+                        cleanup_err = rec_exc
                 if isinstance(create_meta, dict):
                     if leaked_id is not None:
                         create_meta["sandbox_id"] = leaked_id
@@ -739,7 +766,8 @@ class AsyncSandbox:
         if normalized_volumes:
             create_config["volumes"] = [dict(v) for v in normalized_volumes]
         create_config["idle"] = effective_idle
-        create_config["stop_after_inactive_seconds"] = effective_idle_timeout
+        if explicit_idle_timeout:
+            create_config["stop_after_inactive_seconds"] = effective_idle_timeout
         if command is not None:
             create_config["command"] = list(command)
         if egress_payload is not None:
@@ -2197,6 +2225,7 @@ class AsyncSandbox:
             "dind",
             "volumes",
             "idle",
+            "stop_after_inactive_seconds",
             "command",
             "egress",
             "ports",
@@ -2702,12 +2731,20 @@ class AsyncSandbox:
         top_name = "." if merge_contents else os.path.basename(abs_local)
         target_basename = posixpath.basename(clean_remote)
 
-        packed = await asyncio.to_thread(
-            _pack_deterministic_tar_gz_to_tempfile,
-            src,
-            top_name,
-            _MAX_BLOB_TRANSFER_BYTES,
-        )
+        cancel_pack = threading.Event()
+        try:
+            packed = await asyncio.to_thread(
+                _pack_deterministic_tar_gz_to_tempfile,
+                src,
+                top_name,
+                _MAX_BLOB_TRANSFER_BYTES,
+                cancel_pack,
+            )
+        except OSError:
+            return False
+        except BaseException:
+            cancel_pack.set()
+            raise
         if packed is None:
             return False
         tmp_file, size_bytes, sha256_hex = packed
@@ -2937,20 +2974,22 @@ class AsyncSandbox:
 
 def _track_recovery_task(client: Any, task: asyncio.Task[Any]) -> None:
     """Register a background create-recovery/cleanup task so client close awaits it."""
+    setattr(task, "_hedra_create_recovery", True)
     pending = getattr(client, "_pending_create_recoveries", None)
     if isinstance(pending, set):
         pending.add(task)
-        task.add_done_callback(pending.discard)
+
+        def _on_done(done_task: asyncio.Task[Any]) -> None:
+            pending.discard(done_task)
+            if not done_task.cancelled():
+                with contextlib.suppress(BaseException):
+                    done_task.exception()
+
+        task.add_done_callback(_on_done)
 
 
 def _is_in_progress_conflict(exc: SandboxStreamError) -> bool:
-    if exc.code == "already_in_progress":
-        return True
-    if exc.details.get("http_status") == 409:
-        msg = exc.message.lower()
-        if "already_in_progress" in msg or "in progress" in msg:
-            return True
-    return False
+    return exc.code == "already_in_progress"
 
 
 _UNSENT_HTTPX_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
@@ -3016,17 +3055,19 @@ def _is_uncertain_post_error(exc: BaseException) -> bool:
     if isinstance(exc, SandboxUnreachableError):
         return True
     if isinstance(exc, SandboxStreamError):
-        return True
+        # The server answers 429 before any row exists (quota, rate limit): nothing to recover.
+        return exc.details.get("http_status") != 429
     return False
 
 
 def _retry_delay(exc: BaseException | None, default_backoff: float, remaining: float) -> float:
-    """Compute sleep duration honoring server Retry-After when present."""
+    """Compute the sleep: the backoff is a floor, and Retry-After can only lengthen it."""
+    delay = default_backoff
     if isinstance(exc, SandboxStreamError):
         ra = exc.details.get("retry_after")
         if isinstance(ra, (int, float)) and math.isfinite(ra) and ra >= 0:
-            return min(float(ra), remaining)
-    return min(default_backoff, remaining)
+            delay = max(float(ra), default_backoff)
+    return max(0.0, min(delay, remaining))
 
 
 def _client_max_retries(client: Any) -> int:
@@ -3119,6 +3160,7 @@ async def _create_sandbox_request(
                 if in_progress_deadline is None:
                     # Start the in-progress budget on the first 409 in-progress, not before POST #1.
                     in_progress_deadline = now + effective_in_progress_timeout
+                    state["in_progress_deadline"] = in_progress_deadline
                 remaining = in_progress_deadline - now
                 if remaining <= 0:
                     exc.details["idempotency_key"] = effective_key
@@ -3140,7 +3182,7 @@ async def _create_sandbox_request(
                         continue
                 if transient_attempts < max_transient_retries:
                     transient_attempts += 1
-                    sleep_for = _retry_delay(exc, transient_backoff, transient_backoff)
+                    sleep_for = _retry_delay(exc, transient_backoff, _MAX_RETRY_AFTER_SECONDS)
                     if sleep_for > 0:
                         await asyncio.sleep(sleep_for)
                     transient_backoff = min(transient_backoff * 2.0, 2.0)
@@ -3166,9 +3208,9 @@ async def _recover_and_stop_post_leak(
 ) -> tuple[str | None, BaseException | None]:
     """Replay ``POST /sandboxes`` under ``idempotency_key`` across the server create window.
 
-    Stops the recovered sandbox only when ``stop_recovered=True`` (SDK-generated key).
-    When ``stop_recovered=False`` (caller-supplied key), returns ``(leaked_id, None)``
-    without calling ``/stop`` so the caller can decide.
+    Stops the recovered sandbox only when ``stop_recovered=True`` (SDK-generated key
+    with no explicit sandbox ``name``). When ``stop_recovered=False``, returns
+    ``(leaked_id, None)`` without calling ``/stop`` so the caller can decide.
     """
     budget = _POST_RECOVERY_BUDGET_SECONDS if budget_seconds is None else budget_seconds
     deadline = time.monotonic() + budget
@@ -3186,36 +3228,94 @@ async def _recover_and_stop_post_leak(
                 max_retries=0,
                 timeout=req_timeout,
             )
+        except asyncio.CancelledError:
+            _logger.warning(
+                "sandbox create recovery cancelled before confirming stop (idempotency_key=%s)",
+                idempotency_key,
+            )
+            raise
         except SandboxStreamError as exc:
             last_err = exc
             if _is_permanent_create_4xx(exc):
+                _logger.warning(
+                    "sandbox create recovery aborted on non-retryable error without confirming stop "
+                    "(idempotency_key=%s): %s",
+                    idempotency_key,
+                    exc,
+                )
                 return None, exc
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                _logger.warning(
+                    "sandbox create recovery exhausted %.1fs budget without confirming stop (idempotency_key=%s): %s",
+                    budget,
+                    idempotency_key,
+                    last_err,
+                )
                 return None, last_err
             sleep_for = _retry_delay(exc, backoff, remaining)
             if sleep_for > 0:
-                await asyncio.sleep(sleep_for)
+                try:
+                    await asyncio.sleep(sleep_for)
+                except asyncio.CancelledError:
+                    _logger.warning(
+                        "sandbox create recovery cancelled while waiting to retry (idempotency_key=%s)",
+                        idempotency_key,
+                    )
+                    raise
             backoff = min(backoff * 2.0, 2.0)
             continue
         except BaseException as exc:
+            _logger.warning(
+                "sandbox create recovery failed without confirming stop (idempotency_key=%s): %s",
+                idempotency_key,
+                exc,
+            )
             return None, exc
 
         leaked_id = data.get("id")
         if isinstance(leaked_id, str) and leaked_id:
             if not stop_recovered:
+                _logger.warning(
+                    "sandbox create recovery found sandbox %s (idempotency_key=%s); automatic stop skipped",
+                    leaked_id,
+                    idempotency_key,
+                )
                 return leaked_id, None
             try:
                 await _stop_sandbox_request(client, leaked_id)
+            except asyncio.CancelledError:
+                _logger.warning(
+                    "sandbox create recovery cancelled while stopping sandbox %s (idempotency_key=%s)",
+                    leaked_id,
+                    idempotency_key,
+                )
+                raise
             except SandboxStreamError as stop_exc:
                 if stop_exc.code == "not_found" or (
                     stop_exc.details.get("http_status") == 404 and stop_exc.code != "unimplemented"
                 ):
                     return leaked_id, None
+                _logger.warning(
+                    "sandbox create recovery failed to stop sandbox %s (idempotency_key=%s): %s",
+                    leaked_id,
+                    idempotency_key,
+                    stop_exc,
+                )
                 return leaked_id, stop_exc
             except BaseException as stop_exc:
+                _logger.warning(
+                    "sandbox create recovery failed to stop sandbox %s (idempotency_key=%s): %s",
+                    leaked_id,
+                    idempotency_key,
+                    stop_exc,
+                )
                 return leaked_id, stop_exc
             return leaked_id, None
+        _logger.warning(
+            "sandbox create recovery received response without sandbox id (idempotency_key=%s)",
+            idempotency_key,
+        )
         return None, None
 
 
@@ -3757,15 +3857,25 @@ def _deterministic_cp_tar_filter(info: tarfile.TarInfo) -> tarfile.TarInfo | Non
     return info
 
 
-def _add_sorted_to_tar(archive: tarfile.TarFile, path: str, arcname: str) -> None:
+def _add_sorted_to_tar(
+    archive: tarfile.TarFile,
+    path: str,
+    arcname: str,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise _TransferCancelled()
     st = os.lstat(path)
     if stat.S_ISDIR(st.st_mode):
         if arcname != ".":
             archive.add(path, arcname=arcname, recursive=False, filter=_deterministic_cp_tar_filter)
         for entry in sorted(os.listdir(path)):
+            if cancel_event is not None and cancel_event.is_set():
+                raise _TransferCancelled()
             child_path = os.path.join(path, entry)
             child_arc = entry if arcname == "." else posixpath.join(arcname, entry)
-            _add_sorted_to_tar(archive, child_path, child_arc)
+            _add_sorted_to_tar(archive, child_path, child_arc, cancel_event=cancel_event)
     else:
         archive.add(path, arcname=arcname, recursive=False, filter=_deterministic_cp_tar_filter)
 
@@ -3774,16 +3884,29 @@ class _TransferSizeExceeded(Exception):
     pass
 
 
+class _TransferCancelled(Exception):
+    pass
+
+
 class _CappedHashFile:
     """File-like sink that hashes bytes into a TemporaryFile and aborts once ``limit`` is exceeded."""
 
-    def __init__(self, tmp: IO[bytes], limit: int) -> None:
+    def __init__(
+        self,
+        tmp: IO[bytes],
+        limit: int,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         self._tmp = tmp
         self._limit = limit
+        self._cancel_event = cancel_event
         self._hasher = hashlib.sha256()
         self.size = 0
 
     def write(self, data: bytes | bytearray | memoryview) -> int:
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            raise _TransferCancelled()
         mv = memoryview(data)
         n = mv.nbytes
         if self.size + n > self._limit:
@@ -3805,17 +3928,18 @@ def _pack_deterministic_tar_gz_to_tempfile(
     src: str,
     arcname: str,
     max_bytes: int,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[IO[bytes], int, str] | None:
     tmp: IO[bytes] = tempfile.TemporaryFile(mode="w+b")
-    sink = _CappedHashFile(tmp, max_bytes)
+    sink = _CappedHashFile(tmp, max_bytes, cancel_event=cancel_event)
     try:
         with (
             gzip.GzipFile(fileobj=sink, mode="wb", compresslevel=1, mtime=0) as gz,
             tarfile.open(fileobj=gz, mode="w", dereference=False) as archive,
         ):
-            _add_sorted_to_tar(archive, src, arcname)
+            _add_sorted_to_tar(archive, src, arcname, cancel_event=cancel_event)
         sink.flush()
-    except _TransferSizeExceeded:
+    except (_TransferSizeExceeded, _TransferCancelled):
         tmp.close()
         return None
     except BaseException:

@@ -300,9 +300,13 @@ async def test_volume_out_of_band_io_async_and_sync(
             "models/retry.txt",
             "models/big.bin",
         }
-        # Non-recursive under /models returns direct children; under / returns none (all are under models/)
+        # Non-recursive under /models returns direct children; under / returns synthesized 'models' dir entry
         assert len(await vol.alist_files("/models")) == 4
-        assert await vol.alist_files("/") == []
+        root_non_rec = await vol.alist_files("/")
+        assert len(root_non_rec) == 1
+        assert root_non_rec[0].path == "models"
+        assert root_non_rec[0].name == "models"
+        assert root_non_rec[0].is_dir is True
         with pytest.raises(ValueError, match="generation"):
             await vol.alist_files("/", generation=1)
 

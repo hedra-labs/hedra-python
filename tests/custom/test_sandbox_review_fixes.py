@@ -732,6 +732,7 @@ def test_r6_and_r6b_top_level_exports() -> None:
 
     assert hedra.Sandbox is SyncSandbox
     assert hedra.client.Sandbox is SyncSandbox
+    assert len(hedra.__all__) == len(set(hedra.__all__)), "hedra.__all__ must not contain duplicates"
     generated_types = set(hedra.types.__all__)
     for colliding in ("SandboxEvent", "SandboxConnectToken", "SandboxSnapshot", "SandboxTunnel"):
         # Hand-owned exports never claim these 4 DTO names (safe both before and after generated types include them).

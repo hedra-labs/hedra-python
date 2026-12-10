@@ -280,7 +280,7 @@ class Hedra(BaseHedra):
         if self._sandboxes_client is None:
             from .sandbox_stream.namespace import SyncSandboxesClient
 
-            self._sandboxes_client = SyncSandboxesClient(self, generated=self._get_generated_sandboxes_client())
+            self._sandboxes_client = SyncSandboxesClient(self, generated=self._sandboxes_generated_override)
         return self._sandboxes_client
 
     @sandboxes.setter
@@ -488,7 +488,7 @@ class AsyncHedra(AsyncBaseHedra):
         if self._sandboxes_client is None:
             from .sandbox_stream.namespace import AsyncSandboxesClient
 
-            self._sandboxes_client = AsyncSandboxesClient(self, generated=self._get_generated_sandboxes_client())
+            self._sandboxes_client = AsyncSandboxesClient(self, generated=self._sandboxes_generated_override)
         return self._sandboxes_client
 
     @sandboxes.setter
@@ -670,7 +670,11 @@ class AsyncHedra(AsyncBaseHedra):
         """Await any pending create-recovery tasks and close all open sandbox broker gRPC channels."""
         pending = list(self._pending_create_recoveries)
         if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+            done, _ = await asyncio.shield(asyncio.wait(pending))
+            for task in done:
+                if not task.cancelled():
+                    with contextlib.suppress(BaseException):
+                        task.exception()
         manager = self._sandbox_session_manager
         self._sandbox_session_manager = None
         if manager is not None:

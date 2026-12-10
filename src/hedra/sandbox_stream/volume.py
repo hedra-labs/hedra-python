@@ -559,7 +559,12 @@ class Volume:
         generation: int | None = None,
         client: AsyncHedra | None = None,
     ) -> _List[VolumeFileEntry]:
-        """List files stored in this volume via ``GET /sandboxes/volumes/{name}/files``."""
+        """List entries under directory prefix ``path`` via ``GET /sandboxes/volumes/{name}/files``.
+
+        ``path`` is treated as a directory prefix (passing a file path returns ``[]``).
+        When ``recursive=False`` (default), returns direct child files plus
+        synthesized directory entries (``is_dir=True``) for nested prefixes.
+        """
         if not path or not path.startswith("/"):
             raise ValueError(f"path must start with '/': {path!r}")
         if generation is not None:
@@ -572,15 +577,44 @@ class Volume:
         stripped = path.strip("/")
         prefix = f"{stripped}/" if stripped else ""
 
-        def _keep_entry(entry: VolumeFileEntry) -> bool:
-            if recursive:
-                return True
-            rel = entry.path.lstrip("/")
-            if prefix and rel.startswith(prefix):
-                rel = rel[len(prefix) :]
-            return "/" not in rel
-
         results: list[VolumeFileEntry] = []
+        seen_dirs: set[str] = set()
+
+        def _collect_entries(entries: _List[VolumeFileEntry]) -> None:
+            for entry in entries:
+                if recursive:
+                    results.append(entry)
+                    continue
+                raw_path = entry.path
+                leading_slash = raw_path.startswith("/")
+                rel = raw_path.lstrip("/")
+                if prefix and rel.startswith(prefix):
+                    rel = rel[len(prefix) :]
+                if "/" not in rel:
+                    if entry.is_dir:
+                        dir_key = raw_path.strip("/")
+                        if dir_key in seen_dirs:
+                            continue
+                        seen_dirs.add(dir_key)
+                    results.append(entry)
+                else:
+                    child_dir = rel.split("/", 1)[0]
+                    if not child_dir:
+                        continue
+                    dir_key = f"{prefix}{child_dir}"
+                    if dir_key in seen_dirs:
+                        continue
+                    seen_dirs.add(dir_key)
+                    dir_path = f"/{dir_key}" if leading_slash else dir_key
+                    results.append(
+                        VolumeFileEntry(
+                            path=dir_path,
+                            name=child_dir,
+                            size=0,
+                            is_dir=True,
+                        )
+                    )
+
         seen_cursors: set[str] = set()
         cursor: str | None = None
 
@@ -593,7 +627,8 @@ class Volume:
                     resp = await fn(self._name, **params)
                     if isinstance(resp, list):
                         entries = [_entry_from_dict(_to_dict(item)) for item in resp]
-                        return [e for e in entries if _keep_entry(e)]
+                        _collect_entries(entries)
+                        return results
                     dumped = _to_dict(resp)
                 else:
                     _, data = await _api_request(
@@ -604,7 +639,8 @@ class Volume:
                     )
                     if isinstance(data, list):
                         entries = [_entry_from_dict(_to_dict(item)) for item in data]
-                        return [e for e in entries if _keep_entry(e)]
+                        _collect_entries(entries)
+                        return results
                     dumped = _to_dict(data)
             except SandboxStreamError as exc:
                 raise _map_unimplemented(
@@ -622,7 +658,7 @@ class Volume:
                     f"sandbox volumes API (GET /sandboxes/volumes/{self._name}/files) is not enabled on this server",
                 )
             entries = [_entry_from_dict(_to_dict(item)) for item in items]
-            results.extend(e for e in entries if _keep_entry(e))
+            _collect_entries(entries)
 
             next_cursor = dumped.get("next") or dumped.get("next_cursor")
             if not next_cursor or not isinstance(next_cursor, str) or next_cursor in seen_cursors:

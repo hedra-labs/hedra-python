@@ -176,18 +176,23 @@ def _check_local_path(local_path: str | os.PathLike[str], what: str) -> str:
 
 def _parse_ignore_patterns(patterns: Sequence[str]) -> list[tuple[bool, str]]:
     rules: list[tuple[bool, str]] = []
-    for raw_line in patterns:
+    for idx, raw_line in enumerate(patterns):
+        if idx == 0:
+            raw_line = raw_line.lstrip("\ufeff")
+        # BuildKit treats only lines starting with '#' at column 0 as comments.
+        if raw_line.startswith("#"):
+            continue
         line = raw_line.strip()
-        if not line or line.startswith("#"):
+        if not line:
             continue
         negated = line.startswith("!")
         pattern = line[1:].strip() if negated else line
-        while pattern.startswith("./"):
-            pattern = pattern[2:]
-        pattern = pattern.lstrip("/").rstrip("/")
         if not pattern:
             continue
-        rules.append((negated, pattern))
+        normed = posixpath.normpath(pattern.lstrip("/"))
+        if normed in ("", ".") or normed.startswith(".."):
+            continue
+        rules.append((negated, normed))
     return rules
 
 
@@ -207,7 +212,14 @@ def _glob_segment_to_regex(seg: str) -> str:
     n = len(seg)
     while i < n:
         ch = seg[i]
-        if ch == "*":
+        if ch == "\\":
+            if i + 1 < n:
+                out.append(re.escape(seg[i + 1]))
+                i += 2
+            else:
+                out.append(re.escape(ch))
+                i += 1
+        elif ch == "*":
             out.append("[^/]*")
             i += 1
         elif ch == "?":
@@ -215,24 +227,45 @@ def _glob_segment_to_regex(seg: str) -> str:
             i += 1
         elif ch == "[":
             j = i + 1
-            if j < n and seg[j] in ("!", "^"):
+            negated = False
+            if j < n and seg[j] == "^":
+                negated = True
                 j += 1
-            if j < n and seg[j] == "]":
+            parts: list[str] = []
+            closed = False
+            while j < n:
+                c = seg[j]
+                if c == "]" and parts:
+                    closed = True
+                    j += 1
+                    break
+                if c == "\\" and j + 1 < n:
+                    lit = seg[j + 1]
+                    j += 2
+                    if lit in ("\\", "]", "-", "^"):
+                        parts.append("\\" + lit)
+                    else:
+                        parts.append(lit)
+                    continue
+                if c == "\\":
+                    parts.append("\\\\")
+                elif c == "]":
+                    parts.append("\\]")
+                elif c == "^" and not parts:
+                    parts.append("\\^")
+                else:
+                    parts.append(c)
                 j += 1
-            while j < n and seg[j] != "]":
-                j += 1
-            if j >= n:
+            if not closed or not parts:
                 out.append(re.escape(ch))
                 i += 1
             else:
-                inner = seg[i + 1 : j]
-                if inner.startswith("!"):
-                    inner = "^" + inner[1:]
-                if inner.startswith("^"):
-                    out.append(f"[{inner}/]")
+                body = "".join(parts)
+                if negated:
+                    out.append(f"[^{body}/]")
                 else:
-                    out.append(f"(?!/)([{inner}])")
-                i = j + 1
+                    out.append(f"(?!/)([{body}])")
+                i = j
         else:
             out.append(re.escape(ch))
             i += 1

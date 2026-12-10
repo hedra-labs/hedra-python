@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextlib
+import inspect
 import os
 import threading
 import warnings
@@ -48,7 +49,8 @@ _List = list
 _T = TypeVar("_T")
 _STOP_SENTINEL = object()
 _SYNC_INTERRUPT_CLEANUP_WAIT_SECONDS: float | None = None
-_SYNC_CLOSE_DRAIN_TIMEOUT_SECONDS: float = 30.0
+_SYNC_CLOSE_DRAIN_TIMEOUT_SECONDS: float | None = None
+_DEFAULT_SYNC_CLIENT_CACHE_MAXSIZE: int = 8
 
 
 def _effective_interrupt_cleanup_wait_seconds() -> float:
@@ -57,10 +59,71 @@ def _effective_interrupt_cleanup_wait_seconds() -> float:
     return float(_sandbox_mod._POST_RECOVERY_BUDGET_SECONDS) + 15.0
 
 
+def _effective_close_drain_timeout_seconds() -> float:
+    if _SYNC_CLOSE_DRAIN_TIMEOUT_SECONDS is not None:
+        return _SYNC_CLOSE_DRAIN_TIMEOUT_SECONDS
+    return max(30.0, float(_sandbox_mod._POST_RECOVERY_BUDGET_SECONDS) + 15.0)
+
+
+def _user_stacklevel() -> int:
+    """Find the stacklevel of the first caller frame outside the ``hedra`` package."""
+    pkg_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    frame = inspect.currentframe()
+    level = 1
+    try:
+        while frame is not None:
+            filename = os.path.abspath(frame.f_code.co_filename)
+            if not filename.startswith(pkg_root + os.sep):
+                return max(1, level - 1)
+            frame = frame.f_back
+            level += 1
+        return 2
+    finally:
+        del frame
+
+
+def _attach_create_meta(
+    target_exc: BaseException,
+    create_meta: Mapping[str, Any],
+    inner_exc_holder: Sequence[BaseException],
+) -> dict[str, Any]:
+    """Copy create metadata and notes from the cancelled coroutine onto ``target_exc``."""
+    merged: dict[str, Any] = dict(create_meta)
+    if inner_exc_holder:
+        inner = inner_exc_holder[0]
+        for attr in ("idempotency_key", "sandbox_id", "cleanup_error"):
+            val = getattr(inner, attr, None)
+            if val is None and isinstance(inner, SandboxStreamError):
+                val = inner.details.get(attr)
+            if val is not None:
+                merged[attr] = val
+        inner_notes = getattr(inner, "__notes__", None)
+        if inner_notes and hasattr(target_exc, "add_note"):
+            for note in inner_notes:
+                target_exc.add_note(note)
+    for attr in ("idempotency_key", "sandbox_id", "cleanup_error"):
+        if attr in merged and merged[attr] is not None:
+            with contextlib.suppress(Exception):
+                setattr(target_exc, attr, merged[attr])
+    if not getattr(target_exc, "__notes__", None) and hasattr(target_exc, "add_note"):
+        parts = [
+            f"{attr}={merged[attr]}"
+            for attr in ("idempotency_key", "sandbox_id", "cleanup_error")
+            if merged.get(attr) is not None
+        ]
+        if parts:
+            target_exc.add_note(" ".join(parts))
+    return merged
+
+
 class _SyncLoopRunner:
     """Dedicated daemon event-loop thread bridging synchronous calls to ``AsyncSandbox``."""
 
-    def __init__(self, on_close: Callable[[], Coroutine[Any, Any, None]] | None = None) -> None:
+    def __init__(
+        self,
+        on_close: Callable[[], Coroutine[Any, Any, None]] | None = None,
+        post_close: Callable[[], None] | None = None,
+    ) -> None:
         self._lock = threading.Lock()
         self._pid: int = os.getpid()
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -68,6 +131,10 @@ class _SyncLoopRunner:
         self._ready = threading.Event()
         self._closed = False
         self._on_close = on_close
+        self._post_close = post_close
+        self._in_flight: int = 0
+        self._close_when_idle: bool = False
+        self._pending_futures: set[Any] = set()
 
         weak_self = weakref.ref(self)
 
@@ -79,7 +146,7 @@ class _SyncLoopRunner:
 
         atexit.register(_atexit_close)
 
-    def _ensure_started(self) -> asyncio.AbstractEventLoop:
+    def _ensure_started(self, *, acquire_in_flight: bool = False) -> asyncio.AbstractEventLoop:
         current_pid = os.getpid()
         with self._lock:
             if self._pid != current_pid:
@@ -91,12 +158,16 @@ class _SyncLoopRunner:
             if self._closed:
                 raise RuntimeError("sandbox sync runner has been closed")
             if self._loop is not None:
+                if acquire_in_flight:
+                    self._in_flight += 1
                 return self._loop
 
             self._pid = current_pid
             loop = asyncio.new_event_loop()
             self._loop = loop
             self._ready.clear()
+            if acquire_in_flight:
+                self._in_flight += 1
 
             def _thread_main() -> None:
                 asyncio.set_event_loop(loop)
@@ -114,84 +185,99 @@ class _SyncLoopRunner:
         self._ready.wait()
         return loop
 
+    def close_when_idle(self) -> None:
+        """Close this runner immediately if idle, or once all in-flight ``run()`` calls finish."""
+        should_close_now = False
+        with self._lock:
+            self._close_when_idle = True
+            if self._in_flight == 0 and not self._closed:
+                should_close_now = True
+        if should_close_now:
+            self.close()
+
     def run(self, coro: Coroutine[Any, Any, _T]) -> _T:
         """Execute ``coro`` on the background event loop and return its result."""
         try:
-            loop = self._ensure_started()
+            loop = self._ensure_started(acquire_in_flight=True)
         except BaseException:
             coro.close()
             raise
-        if self._thread is not None and threading.current_thread() is self._thread:
-            coro.close()
-            raise RuntimeError("cannot call synchronous sandbox method from inside its own event loop")
 
-        finished = threading.Event()
-        create_meta: dict[str, Any] = {}
-        inner_exc_holder: list[BaseException] = []
-
-        async def _tracked() -> _T:
-            task = asyncio.current_task()
-            if task is not None:
-                setattr(task, "_hedra_create_meta", create_meta)
-            try:
-                return await coro
-            except BaseException as inner_exc:
-                inner_exc_holder.append(inner_exc)
-                raise
-            finally:
-                finished.set()
-
-        future = asyncio.run_coroutine_threadsafe(_tracked(), loop)
+        future: Any = None
         try:
-            return future.result()
-        except KeyboardInterrupt as kb_exc:
-            future.cancel()
-            # Let the coroutine's own cleanup (e.g. create's shielded recovery/terminate)
-            # finish while the httpx client is still open; a second Ctrl-C ends the wait.
-            wait_budget = _effective_interrupt_cleanup_wait_seconds()
-            completed = finished.wait(timeout=wait_budget)
-            merged: dict[str, Any] = dict(create_meta)
-            if inner_exc_holder:
-                inner = inner_exc_holder[0]
-                for attr in ("idempotency_key", "sandbox_id", "cleanup_error"):
-                    val = getattr(inner, attr, None)
-                    if val is None and isinstance(inner, SandboxStreamError):
-                        val = inner.details.get(attr)
-                    if val is not None:
-                        merged[attr] = val
-                inner_notes = getattr(inner, "__notes__", None)
-                if inner_notes and hasattr(kb_exc, "add_note"):
-                    for note in inner_notes:
-                        kb_exc.add_note(note)
-            for attr in ("idempotency_key", "sandbox_id", "cleanup_error"):
-                if attr in merged and merged[attr] is not None:
-                    with contextlib.suppress(Exception):
-                        setattr(kb_exc, attr, merged[attr])
-            if not getattr(kb_exc, "__notes__", None) and hasattr(kb_exc, "add_note"):
-                parts = [
-                    f"{attr}={merged[attr]}"
-                    for attr in ("idempotency_key", "sandbox_id", "cleanup_error")
-                    if merged.get(attr) is not None
-                ]
-                if parts:
-                    kb_exc.add_note(" ".join(parts))
-            if not completed:
-                key_info = merged.get("idempotency_key")
-                warnings.warn(
-                    f"sandbox cleanup did not finish within {wait_budget:.1f}s after KeyboardInterrupt"
-                    + (f" (idempotency_key={key_info})" if key_info else ""),
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-            raise
+            if self._thread is not None and threading.current_thread() is self._thread:
+                coro.close()
+                raise RuntimeError("cannot call synchronous sandbox method from inside its own event loop")
+
+            finished = threading.Event()
+            create_meta: dict[str, Any] = {}
+            inner_exc_holder: list[BaseException] = []
+
+            async def _tracked() -> _T:
+                task = asyncio.current_task()
+                if task is not None:
+                    setattr(task, "_hedra_create_meta", create_meta)
+                try:
+                    return await coro
+                except BaseException as inner_exc:
+                    inner_exc_holder.append(inner_exc)
+                    raise
+                finally:
+                    finished.set()
+
+            future = asyncio.run_coroutine_threadsafe(_tracked(), loop)
+            with self._lock:
+                self._pending_futures.add(future)
+            try:
+                return future.result()
+            except KeyboardInterrupt as kb_exc:
+                future.cancel()
+                # Let the coroutine's own cleanup (e.g. create's shielded recovery/terminate)
+                # finish while the httpx client is still open; a second Ctrl-C ends the wait
+                # while still copying create metadata onto the interrupting exception.
+                wait_budget = _effective_interrupt_cleanup_wait_seconds()
+                try:
+                    completed = finished.wait(timeout=wait_budget)
+                except KeyboardInterrupt as kb2:
+                    _attach_create_meta(kb2, create_meta, inner_exc_holder)
+                    raise
+                merged = _attach_create_meta(kb_exc, create_meta, inner_exc_holder)
+                if not completed:
+                    warn_parts: list[str] = []
+                    if merged.get("idempotency_key"):
+                        warn_parts.append(f"idempotency_key={merged['idempotency_key']}")
+                    if merged.get("sandbox_id"):
+                        warn_parts.append(f"sandbox_id={merged['sandbox_id']}")
+                    suffix = f" ({', '.join(warn_parts)})" if warn_parts else ""
+                    warnings.warn(
+                        f"sandbox cleanup did not finish within {wait_budget:.1f}s after KeyboardInterrupt{suffix}",
+                        RuntimeWarning,
+                        stacklevel=_user_stacklevel(),
+                    )
+                raise
+        finally:
+            should_close_now = False
+            with self._lock:
+                if future is not None:
+                    self._pending_futures.discard(future)
+                self._in_flight = max(0, self._in_flight - 1)
+                if self._in_flight == 0 and self._close_when_idle and not self._closed:
+                    should_close_now = True
+            if should_close_now:
+                self.close()
 
     def close(self) -> None:
-        """Cancel pending tasks, run async cleanup, stop the background event loop, and join its thread."""
+        """Await tracked recoveries, cancel remaining tasks, run async cleanup, and stop the loop."""
         if self._pid != os.getpid():
+            post_close = self._post_close
             self._closed = True
             self._loop = None
             self._thread = None
             self._on_close = None
+            self._post_close = None
+            if post_close is not None:
+                with contextlib.suppress(Exception):
+                    post_close()
             return
         with self._lock:
             if self._closed:
@@ -200,28 +286,61 @@ class _SyncLoopRunner:
             loop = self._loop
             thread = self._thread
             on_close = self._on_close
+            post_close = self._post_close
             self._loop = None
             self._thread = None
             self._on_close = None
+            self._post_close = None
 
         if loop is None:
+            if post_close is not None:
+                with contextlib.suppress(Exception):
+                    post_close()
             return
 
         if loop.is_running():
+            drain_timeout = _effective_close_drain_timeout_seconds()
 
             async def _drain_and_close() -> None:
                 me = asyncio.current_task()
-                pending = [t for t in asyncio.all_tasks() if t is not me and not t.done()]
-                for task in pending:
+                # Phase 1: await tracked create recoveries WITHOUT cancelling them so
+                # in-flight recovery /stop calls finish cleanly and callers receive the
+                # true sandbox_id without spurious cancellation errors.
+                recovery_tasks = [
+                    t
+                    for t in asyncio.all_tasks()
+                    if t is not me and not t.done() and getattr(t, "_hedra_create_recovery", False)
+                ]
+                if recovery_tasks:
+                    await asyncio.shield(asyncio.wait(recovery_tasks))
+                # Phase 2: cancel all remaining non-recovery tasks and await them.
+                other_pending = [
+                    t
+                    for t in asyncio.all_tasks()
+                    if t is not me and not t.done() and not getattr(t, "_hedra_create_recovery", False)
+                ]
+                for task in other_pending:
                     task.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
+                if other_pending:
+                    await asyncio.gather(*other_pending, return_exceptions=True)
+                # Phase 3: run async cleanup (which also awaits any recoveries spawned during Phase 2).
                 if on_close is not None:
                     await on_close()
 
             fut = asyncio.run_coroutine_threadsafe(_drain_and_close(), loop)
             with contextlib.suppress(Exception):
-                fut.result(timeout=_SYNC_CLOSE_DRAIN_TIMEOUT_SECONDS)
+                fut.result(timeout=drain_timeout)
+
+        # Unblock any caller still waiting on future.result() (e.g. if drain timed out)
+        # before stopping the event loop so blocked threads never hang forever.
+        with self._lock:
+            lingering = list(self._pending_futures)
+        for pf in lingering:
+            done_fn = getattr(pf, "done", None)
+            set_exc_fn = getattr(pf, "set_exception", None)
+            if callable(set_exc_fn) and (not callable(done_fn) or not done_fn()):
+                with contextlib.suppress(Exception):
+                    set_exc_fn(RuntimeError("sandbox sync runner closed while operation was still running"))
 
         if loop.is_running():
             loop.call_soon_threadsafe(loop.stop)
@@ -229,6 +348,9 @@ class _SyncLoopRunner:
             thread.join(timeout=5.0)
         with contextlib.suppress(Exception):
             loop.close()
+        if post_close is not None:
+            with contextlib.suppress(Exception):
+                post_close()
 
 
 def _iter_next_or_sentinel(it: Any) -> Any:
@@ -717,7 +839,13 @@ class SyncSandbox:
         force_build: bool = False,
         idempotency_key: str | None = None,
     ) -> SyncSandbox:
-        """Create a sandbox (building ``Image`` first if needed) and optionally wait until active."""
+        """Create a sandbox (building ``Image`` first if needed) and optionally wait until active.
+
+        If interrupted (e.g. ``KeyboardInterrupt``) while ``POST /sandboxes`` is in
+        flight, waits up to ~95 s for idempotent recovery to discover and stop any
+        created sandbox (a second ``KeyboardInterrupt`` exits the wait immediately
+        with ``idempotency_key`` attached).
+        """
         resolved_client = _resolve_sync_client(client)
         runner, async_client = _get_sync_bridge(resolved_client)
         inner = runner.run(
@@ -1943,35 +2071,72 @@ class SyncSandbox:
         return f"<SyncSandbox id={self.id!r} name={self.name!r} status={self.status!r}>"
 
 
-_default_sync_clients: dict[tuple[int, str | None, str | None], Hedra] = {}
+_default_sync_clients: dict[tuple[int, str | None], Hedra] = {}
 _default_sync_client_lock = threading.Lock()
 
 
-def _resolve_sync_client(client: Hedra | None) -> Hedra:
-    """Reuse a process-wide default ``Hedra()`` keyed by ``(pid, HEDRA_API_KEY, HEDRA_BASE_URL)``.
+def _close_evicted_default_sync_client(old_client: Hedra, *, same_pid: bool) -> None:
+    """Close an evicted default sync client once its runner has no calls in flight."""
+    setattr(old_client, "_is_shared_default_sync_client", False)
 
-    Rebuilds when the PID, ``HEDRA_API_KEY``, or ``HEDRA_BASE_URL`` changes without
-    closing previously created default clients under threads that may still use them.
+    def _close_sync_httpx() -> None:
+        with contextlib.suppress(Exception):
+            old_client._client_wrapper.httpx_client.httpx_client.close()
+
+    with old_client._sandbox_sync_lock:
+        runner = old_client._sandbox_sync_runner
+        old_client._sandbox_sync_runner = None
+        old_client._sandbox_async_client = None
+        old_client._sandbox_owns_async_client = False
+
+    if runner is not None:
+        runner._post_close = _close_sync_httpx
+        if same_pid:
+            runner.close_when_idle()
+        else:
+            runner.close()
+    else:
+        _close_sync_httpx()
+
+
+def _resolve_sync_client(client: Hedra | None) -> Hedra:
+    """Reuse a bounded LRU of default ``Hedra()`` clients keyed by ``(pid, HEDRA_API_KEY)``.
+
+    Evicts stale parent-PID entries after ``os.fork()`` and least-recently-used
+    entries beyond ``_DEFAULT_SYNC_CLIENT_CACHE_MAXSIZE``, closing each evicted
+    client once its runner has no operations in flight.
     """
     if client is not None:
         return client
     current_pid = os.getpid()
     api_key = os.environ.get("HEDRA_API_KEY")
-    base_url = os.environ.get("HEDRA_BASE_URL")
-    key = (current_pid, api_key, base_url)
+    key = (current_pid, api_key)
+    evicted: list[tuple[Hedra, bool]] = []
     with _default_sync_client_lock:
-        existing = _default_sync_clients.get(key)
+        existing = _default_sync_clients.pop(key, None)
         if existing is not None:
+            _default_sync_clients[key] = existing
             return existing
-        # Drop stale parent-PID entries after os.fork() without touching parent state.
+        # Drop stale parent-PID entries after os.fork().
         for old_key in [k for k in _default_sync_clients if k[0] != current_pid]:
-            _default_sync_clients.pop(old_key, None)
+            old_client = _default_sync_clients.pop(old_key, None)
+            if old_client is not None:
+                evicted.append((old_client, False))
         from ..client import Hedra
 
-        created = Hedra(base_url=base_url or None)
+        created = Hedra(api_key=api_key)
         setattr(created, "_is_shared_default_sync_client", True)
         _default_sync_clients[key] = created
-        return created
+        maxsize = max(1, _DEFAULT_SYNC_CLIENT_CACHE_MAXSIZE)
+        while len(_default_sync_clients) > maxsize:
+            oldest_key = next(iter(_default_sync_clients))
+            if oldest_key == key:
+                break
+            old_client = _default_sync_clients.pop(oldest_key)
+            evicted.append((old_client, oldest_key[0] == current_pid))
+    for old_client, same_pid in evicted:
+        _close_evicted_default_sync_client(old_client, same_pid=same_pid)
+    return created
 
 
 def _resolve_sync_client_and_id(

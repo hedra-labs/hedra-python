@@ -24,6 +24,7 @@ _GRPC_OPTIONS: tuple[tuple[str, Any], ...] = (
 )
 _DEFAULT_REFRESH_MARGIN = timedelta(seconds=60)
 _GRPC_OWNER_PID: int | None = None
+_ACTIVE_GRPC_CHANNELS: int = 0
 _GRPC_PID_LOCK = threading.Lock()
 
 SessionMinter = Callable[[str, int], Awaitable["SessionCredentials"]]
@@ -99,6 +100,15 @@ class AsyncSandboxSessionManager:
         self._channels: dict[str, grpc.aio.Channel] = {}
         self._credentials: dict[tuple[str, int], SessionCredentials] = {}
         self._key_locks: dict[tuple[str, int], asyncio.Lock] = {}
+        self._unsupported_exec_timeout: set[tuple[str, int]] = set()
+
+    def is_exec_timeout_unsupported(self, sandbox: str, replica: int = 0) -> bool:
+        """Return True if ``(sandbox, replica)`` previously rejected ``ExecStart.timeout_seconds``."""
+        return (sandbox, replica) in self._unsupported_exec_timeout
+
+    def mark_exec_timeout_unsupported(self, sandbox: str, replica: int = 0) -> None:
+        """Remember that ``(sandbox, replica)`` rejects ``ExecStart.timeout_seconds``."""
+        self._unsupported_exec_timeout.add((sandbox, replica))
 
     def _now(self) -> datetime:
         return _ensure_utc(self._clock())
@@ -114,7 +124,7 @@ class AsyncSandboxSessionManager:
         return lock
 
     def _get_or_create_channel(self, broker_url: str) -> grpc.aio.Channel:
-        global _GRPC_OWNER_PID
+        global _GRPC_OWNER_PID, _ACTIVE_GRPC_CHANNELS
         current_pid = os.getpid()
         with _GRPC_PID_LOCK:
             if _GRPC_OWNER_PID is not None and _GRPC_OWNER_PID != current_pid:
@@ -132,18 +142,21 @@ class AsyncSandboxSessionManager:
             raise SandboxStreamError("internal", "the api named no broker for this session")
 
         grpc, grpc_aio = require_grpc()
-        with _GRPC_PID_LOCK:
-            if _GRPC_OWNER_PID is None:
-                _GRPC_OWNER_PID = current_pid
-            elif _GRPC_OWNER_PID != current_pid:
-                raise RuntimeError(
-                    "gRPC was used before os.fork(); use multiprocessing 'spawn' or 'forkserver' start method"
-                )
         if use_insecure:
             channel = grpc_aio.insecure_channel(target, options=self._grpc_options)
         else:
             creds = grpc.ssl_channel_credentials(root_certificates=self._root_certificates)
             channel = grpc_aio.secure_channel(target, creds, options=self._grpc_options)
+        with _GRPC_PID_LOCK:
+            if _GRPC_OWNER_PID is None:
+                _GRPC_OWNER_PID = current_pid
+                _ACTIVE_GRPC_CHANNELS = 1
+            elif _GRPC_OWNER_PID != current_pid:
+                raise RuntimeError(
+                    "gRPC was used before os.fork(); use multiprocessing 'spawn' or 'forkserver' start method"
+                )
+            else:
+                _ACTIVE_GRPC_CHANNELS += 1
         self._channels[broker_url] = channel
         return channel
 
@@ -195,12 +208,19 @@ class AsyncSandboxSessionManager:
 
     async def aclose(self) -> None:
         """Close all shared gRPC channels and clear cached credentials."""
+        global _GRPC_OWNER_PID, _ACTIVE_GRPC_CHANNELS
         channels = list(self._channels.values())
         self._channels.clear()
         self._credentials.clear()
         self._key_locks.clear()
+        self._unsupported_exec_timeout.clear()
         if channels:
             await asyncio.gather(*(ch.close() for ch in channels), return_exceptions=True)
+            with _GRPC_PID_LOCK:
+                if _GRPC_OWNER_PID == os.getpid():
+                    _ACTIVE_GRPC_CHANNELS = max(0, _ACTIVE_GRPC_CHANNELS - len(channels))
+                    if _ACTIVE_GRPC_CHANNELS == 0:
+                        _GRPC_OWNER_PID = None
 
     async def __aenter__(self) -> AsyncSandboxSessionManager:
         return self

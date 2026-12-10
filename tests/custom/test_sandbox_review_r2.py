@@ -25,6 +25,7 @@ import io
 import json
 import os
 import queue
+import sys
 import tarfile
 import threading
 import warnings
@@ -65,7 +66,8 @@ async def test_r1r_in_progress_budget_starts_at_first_409_and_honors_retry_after
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """R1r: budget starts on first 409 in-progress (not before POST #1) and honors Retry-After."""
-    monkeypatch.setattr(sandbox_mod, "_IN_PROGRESS_RETRY_WINDOW_SECONDS", 0.35)
+    # Backoff floor is 0.25 -> 0.5 -> 1.0 (= 1.75s total across 3 in-progress retries).
+    monkeypatch.setattr(sandbox_mod, "_IN_PROGRESS_RETRY_WINDOW_SECONDS", 2.5)
     attempts = 0
     seen_keys: list[str] = []
 
@@ -74,8 +76,8 @@ async def test_r1r_in_progress_budget_starts_at_first_409_and_honors_retry_after
         attempts += 1
         seen_keys.append(request.headers["Idempotency-Key"])
         if attempts == 1:
-            # First POST takes LONGER than the 0.35s in-progress budget (simulating 30s up_window -> 503).
-            await asyncio.sleep(0.45)
+            # First POST takes LONGER than a short window (simulating 30s up_window -> 503).
+            await asyncio.sleep(0.15)
             return httpx.Response(
                 503,
                 headers={"Retry-After": "0.02"},
@@ -124,7 +126,8 @@ async def test_r2r_cancel_mid_post_recovery_handles_409_503_and_unreachable_past
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """R2r: recovery is time-bounded (not capped at 5 attempts), survives 409 + 503 + unreachable."""
-    monkeypatch.setattr(sandbox_mod, "_POST_RECOVERY_BUDGET_SECONDS", 3.0)
+    # Backoff floor is 0.15 -> 0.3 -> 0.6 -> 1.2 -> 2.0 -> 2.0 (= 6.25s for 7 replay attempts).
+    monkeypatch.setattr(sandbox_mod, "_POST_RECOVERY_BUDGET_SECONDS", 9.0)
     post_started = asyncio.Event()
     stopped_ids: list[str] = []
     seen_keys: list[str] = []
@@ -189,8 +192,9 @@ async def test_r2r_cancel_mid_post_recovery_handles_409_503_and_unreachable_past
     assert len(caught_cancel) == 1
     assert getattr(caught_cancel[0], "idempotency_key", None) == seen_keys[0]
     assert getattr(caught_cancel[0], "sandbox_id", None) == "sb_r2r_leaked"
-    if hasattr(caught_cancel[0], "__notes__"):
-        assert any("sb_r2r_leaked" in n and seen_keys[0] in n for n in caught_cancel[0].__notes__)
+    if sys.version_info >= (3, 11):
+        notes = getattr(caught_cancel[0], "__notes__", [])
+        assert any("sb_r2r_leaked" in n and seen_keys[0] in n for n in notes)
 
 
 async def test_nc2_unsent_errors_never_replay_and_all_uncertain_arms_recover(
@@ -560,27 +564,20 @@ def test_nf2_close_unblocks_other_threads_and_stops_sandbox_and_default_close_is
 
 
 def test_nc4_default_sync_client_rebuilds_when_env_changes(monkeypatch: pytest.MonkeyPatch) -> None:
-    """N-C4: default sync client is keyed on (pid, HEDRA_API_KEY, HEDRA_BASE_URL)."""
+    """N-C4: default sync client is keyed on (pid, HEDRA_API_KEY)."""
     monkeypatch.setattr(sync_mod, "_default_sync_clients", {})
     monkeypatch.setenv("HEDRA_API_KEY", "tenant-key-1")
-    monkeypatch.delenv("HEDRA_BASE_URL", raising=False)
 
     c1 = sync_mod._resolve_sync_client(None)
     c1_again = sync_mod._resolve_sync_client(None)
     assert c1 is c1_again
     assert c1._client_wrapper._get_api_key() == "tenant-key-1"
 
-    # Switch HEDRA_API_KEY -> gets a new client with the new key without closing c1
+    # Switch HEDRA_API_KEY -> gets a new client with the new key without closing c1 while within LRU
     monkeypatch.setenv("HEDRA_API_KEY", "tenant-key-2")
     c2 = sync_mod._resolve_sync_client(None)
     assert c2 is not c1
     assert c2._client_wrapper._get_api_key() == "tenant-key-2"
-
-    # Switch HEDRA_BASE_URL -> gets a new client with the new base URL
-    monkeypatch.setenv("HEDRA_BASE_URL", "https://staging.hedra.test/v3")
-    c3 = sync_mod._resolve_sync_client(None)
-    assert c3 is not c2
-    assert c3._client_wrapper.get_base_url() == "https://staging.hedra.test/v3"
 
 
 async def test_r25r_grpc_channel_rejects_forked_pid_even_with_brand_new_client(
@@ -631,37 +628,51 @@ async def test_na3_idle_default_skips_command_jobs_and_persists_through_resume()
         httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     )
 
-    # 1. Idle sandbox -> gets 3600 default
+    # 1. Idle sandbox -> gets 3600 default (not persisted as an explicit caller choice)
     sb_idle = await AsyncSandbox.create(client, image="python:3.12-slim", wait=False)
     assert bodies[0]["stop_after_inactive_seconds"] == 3600
-    assert sb_idle._create_config["stop_after_inactive_seconds"] == 3600
+    assert "stop_after_inactive_seconds" not in sb_idle._create_config
 
     # 2. command= job -> NO 3600 default!
     sb_cmd = await AsyncSandbox.create(client, image="python:3.12-slim", command=["python", "train.py"], wait=False)
     assert "stop_after_inactive_seconds" not in bodies[1]
-    assert sb_cmd._create_config["stop_after_inactive_seconds"] is None
+    assert "stop_after_inactive_seconds" not in sb_cmd._create_config
 
-    # 3. Explicit idle_timeout on command= job IS honored
-    await AsyncSandbox.create(
+    # 3. Explicit idle_timeout on command= job IS honored and persisted
+    sb_explicit = await AsyncSandbox.create(
         client, image="python:3.12-slim", command=["python", "train.py"], idle_timeout=900, wait=False
     )
     assert bodies[2]["stop_after_inactive_seconds"] == 900
+    assert sb_explicit._create_config["stop_after_inactive_seconds"] == 900
 
-    # 4. Explicit stop_after_inactive_seconds=None on idle sandbox is recorded and preserved by resume()!
+    # 4. Explicit stop_after_inactive_seconds=None on idle sandbox is recorded and preserved by _extract_source_config + resume()!
     sb_optout = await AsyncSandbox.create(
         client, image="python:3.12-slim", stop_after_inactive_seconds=None, wait=False
     )
     assert "stop_after_inactive_seconds" not in bodies[3]
     assert sb_optout._create_config["stop_after_inactive_seconds"] is None
+    extracted_optout = sb_optout._extract_source_config()
+    assert "stop_after_inactive_seconds" in extracted_optout
+    assert extracted_optout["stop_after_inactive_seconds"] is None
 
     snap = SandboxSnapshot(
         id="snap_1",
         status="ready",
         image="reg/snap@sha256:1",
-        source_config=dict(sb_optout._create_config),
+        source_config=extracted_optout,
     )
     await AsyncSandbox.resume(client, snap, wait=False)
     assert "stop_after_inactive_seconds" not in bodies[4], "resume() must inherit None, not re-apply 3600"
+
+    # 5. Resuming an idle-defaulted sandbox with command=[...] must NOT inherit 3600!
+    snap_idle = SandboxSnapshot(
+        id="snap_idle",
+        status="ready",
+        image="reg/snap@sha256:2",
+        source_config=sb_idle._extract_source_config(),
+    )
+    await AsyncSandbox.resume(client, snap_idle, command=["python", "batch.py"], wait=False)
+    assert "stop_after_inactive_seconds" not in bodies[5]
 
 
 async def test_idle_timeout_and_stop_after_inactive_seconds_forwarded_on_all_7_entry_points() -> None:
@@ -854,9 +865,13 @@ async def test_r24_volume_list_files_uses_prefix_and_after_and_filters_non_recur
     )
     vol = Volume("v", client=client)
 
-    # Root non-recursive -> only a.txt, b.txt (no duplicates!)
+    # Root non-recursive -> a.txt, b.txt, plus synthesized 'sub' directory (no duplicates!)
     root_entries = await vol.alist_files("/")
-    assert [e.path for e in root_entries] == ["a.txt", "b.txt"]
+    assert [(e.path, e.is_dir) for e in root_entries] == [
+        ("a.txt", False),
+        ("b.txt", False),
+        ("sub", True),
+    ]
     assert seen_params[0] == {"prefix": ""}
     assert seen_params[1] == {"prefix": "", "after": "p2"}
 
@@ -864,9 +879,13 @@ async def test_r24_volume_list_files_uses_prefix_and_after_and_filters_non_recur
     all_entries = await vol.alist_files("/", recursive=True)
     assert [e.path for e in all_entries] == ["a.txt", "b.txt", "sub/c.txt", "sub/d.txt", "sub/deep/e.txt"]
 
-    # Subdir non-recursive -> sub/c.txt, sub/d.txt (excludes sub/deep/e.txt)
+    # Subdir non-recursive -> sub/c.txt, sub/d.txt, plus synthesized 'sub/deep' directory
     sub_entries = await vol.alist_files("/sub")
-    assert [e.path for e in sub_entries] == ["sub/c.txt", "sub/d.txt"]
+    assert [(e.path, e.is_dir) for e in sub_entries] == [
+        ("sub/c.txt", False),
+        ("sub/d.txt", False),
+        ("sub/deep", True),
+    ]
     assert seen_params[-1]["prefix"] == "sub/"
 
     # generation= is refused cleanly
@@ -1301,7 +1320,7 @@ async def test_nits_grace_late_eof_builtin_timeout_unsupported_fallback_stacklev
             seen_timeouts.append(int(first.start.timeout_seconds))
             if argv == ["late-eof"]:
                 yield session_pb2.ExecServerFrame(exit_code=0)
-                await asyncio.sleep(0.2)  # EOF arrives AFTER the 0.08s deadline!
+                await asyncio.sleep(0.5)  # EOF arrives AFTER the 0.25s deadline!
                 return
             if argv == ["slow-wait"]:
                 await asyncio.sleep(5.0)
@@ -1338,14 +1357,14 @@ async def test_nits_grace_late_eof_builtin_timeout_unsupported_fallback_stacklev
     monkeypatch.setattr(proc_mod, "_client_exec_deadline", lambda t: t)
     try:
         # Late EOF after exit frame 0 keeps exit_code=0, timed_out=False on exec, spawn, exec_tty!
-        res = await stream.exec(["late-eof"], timeout=0.08)
+        res = await stream.exec(["late-eof"], timeout=0.25)
         assert res.exit_code == 0 and res.timed_out is False
 
-        async with await stream.spawn(["late-eof"], timeout=0.08) as p:
+        async with await stream.spawn(["late-eof"], timeout=0.25) as p:
             assert await p.wait() == 0
             assert p.timed_out is False
 
-        async with stream.exec_tty(["late-eof"], timeout=0.08) as t:
+        async with stream.exec_tty(["late-eof"], timeout=0.25) as t:
             _ = [c async for c in t.read_output()]
             assert t.exit_code == 0 and t.timed_out is False
 

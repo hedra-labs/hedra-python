@@ -182,6 +182,7 @@ async def test_sandboxes_namespace_workspace_methods_async_and_sync() -> None:
         return httpx.Response(404, json={"error": {"code": "not_found", "message": path}})
 
     httpx_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    sync_httpx_client = httpx.Client(transport=httpx.MockTransport(handler))
     async_client = AsyncHedra(
         base_url="https://api.hedra.test/v3",
         api_key="test-key",
@@ -190,6 +191,7 @@ async def test_sandboxes_namespace_workspace_methods_async_and_sync() -> None:
     sync_client = Hedra(
         base_url="https://api.hedra.test/v3",
         api_key="test-key",
+        httpx_client=sync_httpx_client,
         sandbox_async_client=async_client,
     )
     try:
@@ -243,6 +245,7 @@ async def test_sandboxes_namespace_workspace_methods_async_and_sync() -> None:
         assert "rotated_at" in sync_client.sandboxes.rotate_signing_key()
     finally:
         sync_client.close_sandbox_streams()
+        sync_httpx_client.close()
         await async_client.aclose_sandbox_streams()
         await httpx_client.aclose()
 
@@ -323,6 +326,7 @@ async def test_restart_and_events_async_and_sync() -> None:
         return httpx.Response(404, json={"error": {"code": "not_found", "message": path}})
 
     httpx_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    sync_httpx_client = httpx.Client(transport=httpx.MockTransport(handler))
     async_client = AsyncHedra(
         base_url="https://api.hedra.test/v3",
         api_key="test-key",
@@ -331,6 +335,7 @@ async def test_restart_and_events_async_and_sync() -> None:
     sync_client = Hedra(
         base_url="https://api.hedra.test/v3",
         api_key="test-key",
+        httpx_client=sync_httpx_client,
         sandbox_async_client=async_client,
     )
     try:
@@ -365,6 +370,7 @@ async def test_restart_and_events_async_and_sync() -> None:
         assert all(e.replica == 1 for e in sync_evs)
     finally:
         sync_client.close_sandbox_streams()
+        sync_httpx_client.close()
         await async_client.aclose_sandbox_streams()
         await httpx_client.aclose()
 
@@ -414,6 +420,7 @@ async def test_pause_and_resume_inherits_source_config_and_allows_overrides() ->
         return httpx.Response(404, json={"error": {"code": "not_found", "message": path}})
 
     httpx_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    sync_httpx_client = httpx.Client(transport=httpx.MockTransport(handler))
     async_client = AsyncHedra(
         base_url="https://api.hedra.test/v3",
         api_key="test-key",
@@ -422,6 +429,7 @@ async def test_pause_and_resume_inherits_source_config_and_allows_overrides() ->
     sync_client = Hedra(
         base_url="https://api.hedra.test/v3",
         api_key="test-key",
+        httpx_client=sync_httpx_client,
         sandbox_async_client=async_client,
     )
     try:
@@ -508,6 +516,7 @@ async def test_pause_and_resume_inherits_source_config_and_allows_overrides() ->
         assert "dind" not in created_payloads[-1]
     finally:
         sync_client.close_sandbox_streams()
+        sync_httpx_client.close()
         await async_client.aclose_sandbox_streams()
         await httpx_client.aclose()
 

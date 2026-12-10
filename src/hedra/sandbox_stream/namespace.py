@@ -40,6 +40,38 @@ def _validate_env_var_type(variable_type: str) -> str:
     return variable_type
 
 
+_METRICS_BODY_KEYS = frozenset(
+    {
+        "window",
+        "metrics",
+        "series",
+        "buckets",
+        "summary",
+        "usage",
+        "gpu_seconds",
+        "cpu_seconds",
+        "active_sandboxes",
+        "total_sandboxes",
+        "cost_usd",
+    }
+)
+
+
+def _ensure_metrics_payload(data: dict[str, Any]) -> dict[str, Any]:
+    """Reject a sandbox resource body returned if ``GET /sandboxes/metrics`` matched a sandbox named ``metrics``."""
+    if (
+        isinstance(data.get("id"), str)
+        and isinstance(data.get("status"), str)
+        and not any(k in data for k in _METRICS_BODY_KEYS)
+    ):
+        raise SandboxStreamError(
+            "unimplemented",
+            "sandbox metrics are not enabled on this server",
+            {"http_status": 404},
+        )
+    return data
+
+
 def _unwrap_data_list(payload: Any) -> list[dict[str, Any]]:
     if isinstance(payload, list):
         return [_to_dict(item) for item in payload]
@@ -491,14 +523,14 @@ class AsyncSandboxesClient:
         fn = getattr(gen, "metrics", None) or getattr(gen, "get_metrics", None)
         try:
             if callable(fn):
-                return _to_dict(await fn(window=clean_window))
+                return _ensure_metrics_payload(_to_dict(await fn(window=clean_window)))
             _, data = await _api_request(
                 self._client,
                 "GET",
                 "sandboxes/metrics",
                 params={"window": clean_window},
             )
-            return _to_dict(data)
+            return _ensure_metrics_payload(_to_dict(data))
         except SandboxStreamError as exc:
             status = exc.details.get("http_status")
             if status in (404, 405, 501) or exc.code == "unimplemented":
@@ -905,7 +937,7 @@ class SyncSandboxesClient:
         fn = self._sync_generated_fn("metrics", "get_metrics")
         if fn is not None:
             try:
-                return _to_dict(fn(window=clean_window))
+                return _ensure_metrics_payload(_to_dict(fn(window=clean_window)))
             except SandboxStreamError as exc:
                 status = exc.details.get("http_status")
                 if status in (404, 405, 501) or exc.code == "unimplemented":

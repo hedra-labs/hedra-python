@@ -577,9 +577,18 @@ class AsyncSandboxFilesystem:
             [
                 "sh",
                 "-c",
-                'if [ ! -e "$1" ] && [ ! -L "$1" ]; then echo "$1: No such file or directory" >&2; exit 1; fi; '
-                'if [ -d "$2" ] && [ ! -L "$2" ]; then echo "$2: Is a directory" >&2; exit 1; fi; '
-                'mkdir -p -- "$(dirname "$2")" && mv -f -- "$1" "$2"',
+                'if [ ! -e "$1" ] && [ ! -L "$1" ]; then echo "$1: No such file or directory" >&2; exit 44; fi; '
+                'if [ "$1" = "$2" ]; then exit 0; fi; '
+                'if [ -d "$2" ] && [ ! -L "$2" ]; then echo "$2: Is a directory" >&2; exit 45; fi; '
+                'mkdir -p -- "$(dirname "$2")" || exit 1; '
+                'err=$(mv -fT -- "$1" "$2" 2>&1) && exit 0; '
+                'case "$err" in '
+                '*"invalid option"*|*"unrecognized option"*|*"illegal option"*|*"Usage:"*|*"usage:"*) '
+                'if [ -L "$2" ] && [ -d "$2" ]; then rm -f -- "$2" || exit 1; fi; '
+                'if [ -d "$2" ] && [ ! -L "$2" ]; then echo "$2: Is a directory" >&2; exit 45; fi; '
+                'mv -f -- "$1" "$2" ;; '
+                '*) printf "%s\\n" "$err" >&2; exit 1 ;; '
+                "esac",
                 "hedra-rename",
                 clean_old,
                 clean_new,
@@ -587,10 +596,14 @@ class AsyncSandboxFilesystem:
         )
         if res.exit_code != 0:
             err_msg = res.stderr.decode("utf-8", errors="replace").strip() or f"mv exited with code {res.exit_code}"
-            if "No such file" in err_msg:
+            if res.exit_code == 44:
                 code = "not_found"
-            elif "Is a directory" in err_msg:
+            elif res.exit_code == 45:
                 code = "invalid_argument"
+            elif "Is a directory" in err_msg or "cannot overwrite directory" in err_msg:
+                code = "invalid_argument"
+            elif "No such file" in err_msg:
+                code = "not_found"
             else:
                 code = "internal"
             raise SandboxStreamError(code, err_msg)
