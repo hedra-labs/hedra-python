@@ -66,7 +66,7 @@ from hedra.sandbox_stream._proto import session_pb2, session_pb2_grpc, status_pb
 from hedra.sandbox_stream.errors import _CORE_WRITE_FAILURE_DETAILS, _add_note, _from_rpc, _from_rpc_parts
 from hedra.sandbox_stream.filesystem import _RENAME_SCRIPT, _rename_error_code
 from hedra.sandbox_stream.image import _dockerignore_pattern_matches, _pack_build_context
-from hedra.sandbox_stream.stream import _extract_tar
+from hedra.sandbox_stream.stream import _TTY_OUTPUT_DEPTH, _extract_tar
 
 
 def _client(handler: Callable[..., Any], *, max_retries: int = 0) -> AsyncHedra:
@@ -2050,6 +2050,40 @@ def test_extract_tar_hard_link_errors_other_than_unlinkable_propagate(
 
 # ================================================================== Round 7 (review of e76a6a2)
 
+# ------------------------------------------------------------------ N6-C1: aclose before the read-ahead starts
+
+
+async def test_n6_c1_a_tty_closed_before_its_read_ahead_ran_still_ends_its_readers(
+    scripted: tuple[list[_ScriptedCall], list[str], Callable[[], AsyncSandboxSessionManager]],
+) -> None:
+    calls, _dropped, new_manager = scripted
+    manager = new_manager()
+    stream = AsyncSandboxStream(manager, "sb_n6_c1")
+
+    async def consume(tty: Any) -> list[bytes]:
+        return [chunk async for chunk in tty.read_output()]
+
+    try:
+        # The body raises before any await, so __aexit__ cancels a read-ahead that never ran.
+        calls.append(_ScriptedCall())
+        with pytest.raises(TypeError):
+            async with stream.exec_tty(["sh"]) as tty:
+                reader = asyncio.create_task(consume(tty))
+                await tty.send_stdin("not bytes")  # type: ignore[arg-type]
+        assert await asyncio.wait_for(reader, timeout=5.0) == []
+
+        # A bare aclose() straight after __aenter__, then a read.
+        calls.append(_ScriptedCall())
+        ctx = stream.exec_tty(["sh"])
+        tty2 = await ctx.__aenter__()
+        await tty2.aclose()
+        assert tty2._pump_task.done()
+        assert await asyncio.wait_for(consume(tty2), timeout=5.0) == []
+        await ctx.__aexit__(None, None, None)
+    finally:
+        await manager.aclose()
+
+
 # ------------------------------------------------------------------ N6-lock
 
 
@@ -2162,5 +2196,125 @@ async def test_n5_exitwrite_a_local_stdin_error_on_a_running_call_does_not_wait(
         assert err.value.code == "failed_precondition" and "stdin already closed" in err.value.message
         assert time.monotonic() - t0 < 0.5, "waited for an exit frame on a call that is still running"
         await _close(handle, kind)
+    finally:
+        await manager.aclose()
+
+
+# ------------------------------------------------------------------ N6-queue: TTY read-ahead backpressure
+
+
+class _FloodCall(_ScriptedCall):
+    """``chunks`` numbered output frames (endless if None), then exit 7 and EOF; counts frames read."""
+
+    def __init__(self, chunks: int | None) -> None:
+        super().__init__()
+        self.chunks = chunks
+        self.reads = 0
+
+    async def read(self) -> Any:
+        await asyncio.sleep(0)
+        if self.cancelled.is_set():
+            return grpc.aio.EOF
+        self.reads += 1
+        if self.chunks is None or self.reads <= self.chunks:
+            chunk = b"%d," % self.reads
+            return session_pb2.ExecServerFrame(data=session_pb2.ExecData(stream=session_pb2.STREAM_STDOUT, chunk=chunk))
+        if self.reads == self.chunks + 1:
+            return session_pb2.ExecServerFrame(exit_code=7)
+        return grpc.aio.EOF
+
+
+def _numbered(count: int) -> list[bytes]:
+    return [b"%d," % n for n in range(1, count + 1)]
+
+
+async def test_n6_queue_an_unread_tty_stops_reading_once_its_read_ahead_is_full(
+    scripted: tuple[list[_ScriptedCall], list[str], Callable[[], AsyncSandboxSessionManager]],
+) -> None:
+    calls, _dropped, new_manager = scripted
+    manager = new_manager()
+    flood = _FloodCall(None)
+    calls.append(flood)
+    try:
+        tty = await _start(AsyncSandboxStream(manager, "sb_flood"), "tty")
+        await asyncio.sleep(0.3)
+        assert flood.reads <= _TTY_OUTPUT_DEPTH + 1, f"read {flood.reads} frames with nobody reading"
+
+        got: list[bytes] = []
+        async for chunk in tty.read_output():
+            got.append(chunk)
+            if len(got) == 10:
+                break
+        assert got == _numbered(10)
+        await _until(lambda: flood.reads >= _TTY_OUTPUT_DEPTH + 10)
+        await asyncio.sleep(0.1)
+        assert flood.reads <= _TTY_OUTPUT_DEPTH + 11, "the read-ahead must resume only as far as it was drained"
+
+        # aclose() while the pump waits on the full queue: it stops, and readers end.
+        await asyncio.wait_for(tty.aclose(), timeout=5.0)
+        assert tty._pump_task.done()
+        rest = await asyncio.wait_for(_collect(tty), timeout=5.0)
+        assert len(rest) <= _TTY_OUTPUT_DEPTH
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.parametrize("chunks", [_TTY_OUTPUT_DEPTH, 3 * _TTY_OUTPUT_DEPTH + 5])
+async def test_n6_queue_all_output_and_the_exit_code_arrive_through_a_full_read_ahead(
+    scripted: tuple[list[_ScriptedCall], list[str], Callable[[], AsyncSandboxSessionManager]], chunks: int
+) -> None:
+    calls, _dropped, new_manager = scripted
+    manager = new_manager()
+    calls.append(_FloodCall(chunks))
+    try:
+        tty = await _start(AsyncSandboxStream(manager, f"sb_full_{chunks}"), "tty")
+        if chunks == _TTY_OUTPUT_DEPTH:
+            # The output exactly fills the queue, so the end marker finds no room: the exit frame is
+            # still recorded and readers still stop after the last chunk.
+            await _until(lambda: tty.exit_code == 7)
+            await asyncio.sleep(0.05)
+            assert tty._pump_task.done() and tty._output_q.full()
+        assert await asyncio.wait_for(_collect(tty), timeout=10.0) == _numbered(chunks)
+        assert tty.exit_code == 7
+        # A second read_output() ends at once, as the first did.
+        assert await asyncio.wait_for(_collect(tty), timeout=5.0) == []
+        await tty.aclose()
+    finally:
+        await manager.aclose()
+
+
+# ------------------------------------------------------------------ TTY: second read_output, aclose awaits the pump
+
+
+async def test_tty_a_second_read_output_raises_the_sessions_error_again(
+    scripted: tuple[list[_ScriptedCall], list[str], Callable[[], AsyncSandboxSessionManager]],
+) -> None:
+    calls, _dropped, new_manager = scripted
+    manager = new_manager()
+    calls.append(_ScriptedCall(read_error=_rpc_error(grpc.StatusCode.PERMISSION_DENIED, "no")))
+    try:
+        tty = await _start(AsyncSandboxStream(manager, "sb_tty_second_read"), "tty")
+        for _ in range(2):
+            with pytest.raises(SandboxStreamError) as err:
+                await asyncio.wait_for(_collect(tty), timeout=5.0)
+            assert err.value.code == "permission_denied"
+        await tty.aclose()
+    finally:
+        await manager.aclose()
+
+
+async def test_tty_aclose_returns_only_once_the_read_ahead_has_stopped(
+    scripted: tuple[list[_ScriptedCall], list[str], Callable[[], AsyncSandboxSessionManager]],
+) -> None:
+    calls, _dropped, new_manager = scripted
+    manager = new_manager()
+    calls.append(_ScriptedCall())
+    try:
+        tty = await _start(AsyncSandboxStream(manager, "sb_tty_aclose_waits"), "tty")
+        await asyncio.sleep(0.05)  # the read-ahead is now waiting on a read
+        assert not tty._pump_task.done()
+        await tty.aclose()
+        assert tty._pump_task.done()
+        await tty.aclose()  # idempotent
     finally:
         await manager.aclose()

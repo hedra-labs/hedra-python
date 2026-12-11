@@ -58,6 +58,9 @@ _PORT_CHUNK = 32 << 10
 _STDERR_MAX = 64 << 10
 _PROBE_MAX = 4 << 10
 _QUEUE_DEPTH = 16
+# Output chunks a TTY reads ahead of `read_output`. Once full, the read pump stops reading, so
+# gRPC flow control holds the producer back rather than the client buffering without bound.
+_TTY_OUTPUT_DEPTH = 64
 
 # Tar streaming helper scripts for cp_to / cp_from.
 _UPLOAD_SCRIPT = 'if [ -d "$1" ]; then cd -- "$1" && echo dir; else cd -- "$2" && echo new; fi && exec tar -xf -'
@@ -293,7 +296,11 @@ class AsyncTTYSession:
         # Frames are read ahead of ``read_output`` (as AsyncProcess's pump does), so the exit frame and
         # the output before it are already in hand when a later stdin write fails because the
         # process exited; grpc.aio would otherwise replace the call's status and lose them.
-        self._output_q: asyncio.Queue[bytes | None] = asyncio.Queue()
+        # The queue is bounded for backpressure; the exit frame is never queued, so it is recorded
+        # as soon as the pump reads it. `_output_ended` ends readers when a full queue had no room
+        # for the end marker.
+        self._output_q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=_TTY_OUTPUT_DEPTH)
+        self._output_ended: bool = False
         self._error: SandboxStreamError | None = None
         self._pump_task: asyncio.Task[None] = asyncio.create_task(self._pump())
 
@@ -431,14 +438,27 @@ class AsyncTTYSession:
         session's error, if it ended with one, after the output before it.
         """
         while True:
+            if self._output_ended and self._output_q.empty():
+                break
             chunk = await self._output_q.get()
             if chunk is None:
                 # Leave the end marker for any other reader of this session.
-                self._output_q.put_nowait(None)
+                self._end_output()
                 break
             yield chunk
         if self._error is not None:
             raise self._error
+
+    def _end_output(self) -> None:
+        """Mark the output finished and wake any reader waiting on the queue.
+
+        Safe to call more than once: readers stop at the first marker and put it back.
+        A full queue has no reader waiting on it, and readers see ``_output_ended``
+        once they drain it.
+        """
+        self._output_ended = True
+        with contextlib.suppress(asyncio.QueueFull):
+            self._output_q.put_nowait(None)
 
     async def _pump(self) -> None:
         try:
@@ -450,7 +470,7 @@ class AsyncTTYSession:
         except Exception as exc:  # e.g. a custom session minter raising its own error type
             self._error = SandboxStreamError("internal", f"reading the PTY output failed: {exc!r}")
         finally:
-            self._output_q.put_nowait(None)
+            self._end_output()
 
     async def _read_frames(self) -> None:
         grpc, grpc_aio = require_grpc()
@@ -488,7 +508,7 @@ class AsyncTTYSession:
                     if which == "data":
                         chunk = bytes(frame.data.chunk)
                         if chunk:
-                            self._output_q.put_nowait(chunk)
+                            await self._output_q.put(chunk)
                     elif which == "exit_code":
                         self._exit_code = int(frame.exit_code)
                         self._timed_out = bool(frame.exit_timed_out)
@@ -592,6 +612,8 @@ class AsyncTTYSession:
             self._pump_task.cancel()
         # gather (not a suppressed await) so a cancel of aclose() itself still propagates.
         await asyncio.gather(self._pump_task, return_exceptions=True)
+        # A pump cancelled before its first step never reached its finally: end any reader here.
+        self._end_output()
 
 
 class AsyncPortForward:
