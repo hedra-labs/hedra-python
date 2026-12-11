@@ -2619,3 +2619,44 @@ def test_extract_tar_a_hard_link_the_filesystem_cannot_make_is_refused(
         _extract_tar(buf, str(tmp_path), ".", ".", umask=0o022)  # type: ignore[arg-type]
     assert err.value.code == "invalid_argument" and "not linkable" in err.value.message
     assert os.strerror(errno_value) in err.value.message
+
+
+# ------------------------------------------------------------------ A write after the exit frame, call still open
+
+
+class _ExitedButOpenCall(_ScriptedCall):
+    """Output and exit 7, then the call stays open: writes still succeed, as before its status lands."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.pending = [
+            session_pb2.ExecServerFrame(data=session_pb2.ExecData(stream=session_pb2.STREAM_STDOUT, chunk=b"out")),
+            session_pb2.ExecServerFrame(exit_code=7),
+        ]
+
+    async def read(self) -> Any:
+        await asyncio.sleep(0)
+        if self.pending:
+            return self.pending.pop(0)
+        await self.cancelled.wait()
+        return grpc.aio.EOF
+
+
+@pytest.mark.parametrize("kind", ["spawn", "tty"])
+async def test_a_write_after_the_exit_frame_is_refused_even_if_the_call_accepts_it(
+    scripted: tuple[list[_ScriptedCall], list[str], Callable[[], AsyncSandboxSessionManager]], kind: str
+) -> None:
+    calls, _dropped, new_manager = scripted
+    manager = new_manager()
+    call = _ExitedButOpenCall()
+    calls.append(call)
+    try:
+        handle = await _start(AsyncSandboxStream(manager, f"sb_exited_open_{kind}"), kind)
+        await _until(lambda: (handle.returncode if kind == "spawn" else handle.exit_code) == 7)
+        with pytest.raises(SandboxStreamError) as err:
+            await _write(handle, kind, b"late")
+        assert err.value.code == "failed_precondition" and "already exited" in err.value.message
+        assert len(call.frames) == 1, "nothing but the start frame was sent"
+        await _close(handle, kind)
+    finally:
+        await manager.aclose()

@@ -393,6 +393,9 @@ class AsyncTTYSession:
         async with self._write_lock:
             if self._stdin_closed:
                 raise SandboxStreamError("failed_precondition", "stdin already closed")
+            if self._exit_code is not None and not self._timed_out:
+                # The exit frame is in, but the call may still accept a write until its status lands.
+                raise SandboxStreamError("failed_precondition", "the PTY process has already exited")
             self._any_input_sent = True
             try:
                 for offset in range(0, len(raw), _STDIN_CHUNK):

@@ -591,6 +591,9 @@ class AsyncProcess:
         async with self._write_lock:
             if self._stdin_closed:
                 raise BrokenPipeError("process stdin is already closed")
+            if self._returncode is not None and not self._timed_out:
+                # The exit frame is in, but the call may still accept a write until its status lands.
+                raise SandboxStreamError("failed_precondition", "the process has already exited")
             self._stdin_written = True
             try:
                 for offset in range(0, len(raw), _STDIN_CHUNK):
