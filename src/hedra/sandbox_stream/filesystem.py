@@ -660,10 +660,12 @@ class AsyncSandboxFilesystem:
         and moving a directory into itself is refused the same way. As with
         ``rename(2)``, a failed rename leaves both paths as they were. Replacing a
         symlink to a directory takes two steps through a ``.hedra-rename-<pid>``
-        entry next to ``new_path``; if the shell is killed with ``SIGKILL``
-        between them, that entry (holding the source) is left behind, while other
-        signals put both paths back. Returns ``None`` if the move succeeded but
-        the follow-up ``stat`` fails.
+        entry next to ``new_path``. ``SIGHUP``, ``SIGINT`` or ``SIGTERM`` during
+        them either puts both paths back (exit 1) or lets a finished move stand,
+        but ``SIGKILL`` can leave that entry (holding the source) behind. A call
+        that is cancelled or times out ends that way: the sandbox kills the
+        command's process group. Returns ``None`` if the move succeeded but the
+        follow-up ``stat`` fails.
         """
         clean_old = _check_abs_path(old_path)
         clean_new = _check_abs_path(new_path)
@@ -790,9 +792,15 @@ _RENAME_SCRIPT = (
     'link=$(readlink "$2") || exit 1; '
     'tmp="$(dirname "$2")/.hedra-rename-$$"; '
     'if [ -e "$tmp" ] || [ -L "$tmp" ]; then echo "$tmp: File exists" >&2; exit 1; fi; '
+    # Installed before the first step, the trap judges by what is on disk: with the staging entry
+    # there, the source goes back and the link is restored (exit 1); without it, the source still
+    # in place means nothing moved (exit 1), and the source gone means the last step finished
+    # (exit 0). A signal can land during either `mv`, which still completes. SIGKILL can't be caught.
+    'trap \'if [ -e "$tmp" ] || [ -L "$tmp" ]; then '
+    '{ [ -e "$1" ] || [ -L "$1" ]; } || mv -f -- "$tmp" "$1"; '
+    '[ -e "$2" ] || [ -L "$2" ] || ln -s -- "$link" "$2"; exit 1; fi; '
+    '{ [ -e "$1" ] || [ -L "$1" ]; } && exit 1; exit 0\' HUP INT TERM; '
     'err=$(mv -f -- "$1" "$tmp" 2>&1) || { printf "%s\\n" "$err" >&2; exit 46; }; '
-    # A catchable signal from here on puts both paths back (SIGKILL leaves the staging entry).
-    'trap \'mv -f -- "$tmp" "$1"; [ -e "$2" ] || [ -L "$2" ] || ln -s -- "$link" "$2"; exit 1\' HUP INT TERM; '
     'if ! rm -f -- "$2"; then mv -f -- "$tmp" "$1"; exit 1; fi; '
     'err=$(mv -f -- "$tmp" "$2" 2>&1) && exit 0; '
     'ln -s -- "$link" "$2"; mv -f -- "$tmp" "$1"; printf "%s\\n" "$err" >&2; exit 47; '

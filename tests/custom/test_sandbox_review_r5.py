@@ -2425,3 +2425,83 @@ async def test_n6_fswrite_no_status_or_ok_after_a_failed_write_is_reported_as_pa
         assert time.monotonic() - t0 < (0.5 if status == "ok" else 3.0)
     finally:
         await manager.aclose()
+
+
+# ------------------------------------------------------------------ N6-trap: signals during either rename step
+
+
+def _slow_mv(bin_dir: Path, mark: Path, step: str, real_mv: list[str]) -> str:
+    """An ``mv`` whose first call for ``step`` (the staging or the final move) stalls for 1 s, then moves."""
+    bin_dir.mkdir()
+    match = "*:*.hedra-rename-*" if step == "staging" else "*.hedra-rename-*:*"
+    script = bin_dir / "mv"
+    script.write_text(
+        "#!/bin/sh\n"
+        f'if [ ! -e "$MARK" ]; then case "$3:$4" in {match}) : > "$MARK"; : > "$MARK.ready"; sleep 1 ;; esac; fi\n'
+        f'{" ".join(real_mv)} "$@"; rc=$?\n'
+        'if [ -e "$MARK.ready" ]; then : > "$MARK.done"; fi\n'
+        "exit $rc\n"
+    )
+    script.chmod(0o755)
+    return str(bin_dir)
+
+
+@pytest.mark.parametrize(
+    "shell",
+    [
+        pytest.param(["sh"], id="system-sh"),
+        pytest.param(
+            ["busybox", "sh"],
+            id="busybox",
+            marks=pytest.mark.skipif(shutil.which("busybox") is None, reason="busybox is not installed"),
+        ),
+    ],
+)
+@pytest.mark.parametrize("step", ["staging", "final"])
+def test_n6_trap_sigterm_during_either_step_restores_both_paths_or_completes(
+    tmp_path: Path, shell: list[str], step: str
+) -> None:
+    work = tmp_path / "w"
+    work.mkdir()
+    src, link, real = _dir_link_case(work)
+    mark = tmp_path / "mark"
+    if shell[0] == "busybox":
+        applets = busybox_bin_dir(tmp_path)
+        real_mv = [str(shutil.which("busybox")), "mv"]
+        path = f"{_slow_mv(tmp_path / 'slow', mark, step, real_mv)}{os.pathsep}{applets}"
+    else:
+        gnu_mv = shutil.which("mv")
+        assert gnu_mv is not None
+        path = _slow_mv(tmp_path / "slow", mark, step, [gnu_mv])
+    env = dict(os.environ)
+    env["PATH"] = f"{path}{os.pathsep}{env.get('PATH', '')}"
+    env["MARK"] = str(mark)
+    probe = subprocess.run([*shell, "-c", "command -v mv"], env=env, capture_output=True, text=True)
+    if shell[0] == "busybox" and not probe.stdout.strip().startswith(str(tmp_path / "slow")):
+        pytest.skip("this busybox runs its own mv applet before PATH, so mv can't be slowed down")
+
+    proc = subprocess.Popen([*shell, "-c", _RENAME_SCRIPT, "hedra-rename", str(src), str(link)], env=env)
+    deadline = time.monotonic() + 10.0
+    while not (tmp_path / "mark.ready").exists():
+        assert time.monotonic() < deadline and proc.poll() is None, f"the {step} step never started"
+        time.sleep(0.01)
+    proc.terminate()  # SIGTERM to the shell only: the slowed mv still finishes
+    rc = proc.wait(10.0)
+    while not (tmp_path / "mark.done").exists():
+        assert time.monotonic() < deadline + 10.0, "the slowed mv never finished"
+        time.sleep(0.01)
+    if step == "staging":
+        assert rc == 1
+        _assert_both_paths_back(work, src, link, real)
+    else:
+        assert rc == 0, "the move had finished: the trap must report success"
+        assert not link.is_symlink() and (link / "f").read_bytes() == b"s"
+        assert not src.exists() and list(real.iterdir()) == []
+        assert not any(p.name.startswith(".hedra-rename-") for p in work.iterdir())
+
+
+def test_rename_docstring_says_a_cancelled_call_can_leave_the_staging_entry() -> None:
+    from hedra.sandbox_stream.filesystem import AsyncSandboxFilesystem
+
+    doc = " ".join((AsyncSandboxFilesystem.rename.__doc__ or "").split())
+    assert "cancelled or times out" in doc and "SIGKILL" in doc
