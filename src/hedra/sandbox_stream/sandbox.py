@@ -3064,7 +3064,10 @@ def _is_in_progress_conflict(exc: SandboxStreamError) -> bool:
 
 
 _UNSENT_HTTPX_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
-# The API's enveloped 503 for a create whose start it could not confirm; the create may exist.
+# The API's error code for a create whose start it could not confirm; the create may exist.
+_START_UNKNOWN_CODE = "sandbox_start_unknown"
+# The same answer from a server that predates that code: an enveloped 503 coded UNAVAILABLE,
+# told apart from a refusal only by its message.
 _UNDECIDED_CREATE_503_PHRASE = "could not tell whether the sandbox started"
 
 
@@ -3112,7 +3115,7 @@ def _is_retryable_create_error(exc: BaseException) -> bool:
         status = exc.details.get("http_status")
         if status in (408, 429, 500, 502, 503, 504):
             return True
-        if exc.code in ("unavailable", "timeout", "deadline_exceeded", "resource_exhausted"):
+        if exc.code in ("unavailable", "timeout", "deadline_exceeded", "resource_exhausted", _START_UNKNOWN_CODE):
             return True
     return False
 
@@ -3129,14 +3132,18 @@ def _is_uncertain_post_error(exc: BaseException) -> bool:
         return True
     if isinstance(exc, SandboxStreamError):
         status = exc.details.get("http_status")
+        # The API could not tell whether the sandbox started: the create stays pending under
+        # the key, so it may exist.
+        if exc.code == _START_UNKNOWN_CODE:
+            return True
         # The server answers 429 before any row exists (quota, rate limit): nothing to recover.
         if status == 429:
             return False
         # A 503 in the API's own error envelope (code UNAVAILABLE) is a refusal that released the
         # key, so a replay would be a new create. Two 503s say nothing about the POST: a bare one
-        # (a load balancer's, or another JSON shape such as a proxy's numeric code) and the API's
-        # answer when it could not tell whether the sandbox started, which leaves the create
-        # pending under the key ("could not tell whether the sandbox started").
+        # (a load balancer's, or another JSON shape such as a proxy's numeric code) and, from a
+        # server that predates SANDBOX_START_UNKNOWN, the same undecided answer coded
+        # UNAVAILABLE, which only its message tells apart.
         if status == 503 and exc.code == "unavailable" and _UNDECIDED_CREATE_503_PHRASE not in exc.message.lower():
             return False
         return True

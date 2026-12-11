@@ -96,19 +96,27 @@ async def _cancel_mid_post(client: AsyncHedra, post_started: asyncio.Event, **cr
 # ------------------------------------------------------------------ N4-503 / T1: which failed POSTs recover
 
 
-_UNDECIDED_503 = {
-    "error": {
-        "code": "UNAVAILABLE",
-        "message": "Hedra could not tell whether the sandbox started. GET /v3/sandboxes lists it if it did; "
-        "a retry with the same Idempotency-Key returns it.",
-    }
-}
+_UNDECIDED_MESSAGE = (
+    "Hedra could not tell whether the sandbox started. GET /v3/sandboxes lists it if it did; "
+    "a retry with the same Idempotency-Key returns it."
+)
+# The answer a server with the distinct code sends.
+_START_UNKNOWN_503 = {"error": {"code": "SANDBOX_START_UNKNOWN", "message": _UNDECIDED_MESSAGE, "retryable": True}}
+# The same answer from an older server: coded UNAVAILABLE, told apart by its message.
+_UNDECIDED_503 = {"error": {"code": "UNAVAILABLE", "message": _UNDECIDED_MESSAGE}}
 
 
 @pytest.mark.parametrize(
     "status, body, recovers",
     [
-        pytest.param(503, _UNDECIDED_503, True, id="undecided-503"),
+        pytest.param(503, _START_UNKNOWN_503, True, id="start-unknown-code-503"),
+        pytest.param(
+            503,
+            {"error": {"code": "SANDBOX_START_UNKNOWN", "message": "Reworded by a newer server."}},
+            True,
+            id="start-unknown-code-any-message",
+        ),
+        pytest.param(503, _UNDECIDED_503, True, id="undecided-503-older-server"),
         pytest.param(503, {"error": {"code": 503, "message": "Service Unavailable"}}, True, id="proxy-numeric-503"),
         pytest.param(503, None, True, id="bare-503"),
         pytest.param(500, {"error": {"code": "INTERNAL", "message": "boom"}}, True, id="enveloped-500"),
@@ -152,6 +160,19 @@ async def test_n4_503_only_the_enveloped_refusal_skips_create_recovery(
         assert err.value.details.get("sandbox_id") == "sb_503"
     else:
         assert posts == 1 and stopped == []
+
+
+def test_n4_503_start_unknown_is_matched_by_code_first_and_by_message_for_older_servers() -> None:
+    """The distinct code decides on its own; the message match covers only an UNAVAILABLE 503."""
+    by_code = SandboxStreamError("sandbox_start_unknown", "any wording", {"http_status": 503})
+    by_code_without_status = SandboxStreamError("sandbox_start_unknown", "any wording")
+    older_server = SandboxStreamError("unavailable", _UNDECIDED_MESSAGE, {"http_status": 503})
+    refusal = SandboxStreamError("unavailable", "Hedra could not start the sandbox in time.", {"http_status": 503})
+    for undecided in (by_code, by_code_without_status, older_server):
+        assert sandbox_mod._is_uncertain_post_error(undecided) is True
+        assert sandbox_mod._is_retryable_create_error(undecided) is True
+    assert sandbox_mod._is_uncertain_post_error(refusal) is False
+    assert sandbox_mod._is_retryable_create_error(refusal) is True
 
 
 # ------------------------------------------------------------------ N3-C1

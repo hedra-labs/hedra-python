@@ -40,9 +40,17 @@ jobs:
           curl -sSL https://install.python-poetry.org | python - -y --version 1.5.1
       - name: Install dependencies
         run: poetry install --extras sandbox
+      # The sandbox rename tests run their shell scripts under `busybox sh` as well as the
+      # runner's sh, and skip that case when busybox is missing, as it is on the runner image.
+      - name: Install busybox
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends busybox
+          busybox sh -c 'echo "busybox sh: ok"'
 
+      # -rA lists every test's outcome, so the log shows which ran and which skipped.
       - name: Test
-        run: poetry run pytest -rP -n auto .
+        run: poetry run pytest -rA -n auto .
 
       - name: Install aiohttp extra
         run: poetry install --extras "aiohttp sandbox"
