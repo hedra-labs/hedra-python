@@ -274,9 +274,53 @@ def _glob_segment_to_regex(seg: str) -> str:
     return "".join(out)
 
 
+def _class_end(pattern: str, start: int) -> int | None:
+    """Index just past the ``]`` closing the class that opens at ``pattern[start]``, if it closes."""
+    j = start + 1
+    n = len(pattern)
+    if j < n and pattern[j] == "^":
+        j += 1
+    members = 0
+    while j < n:
+        c = pattern[j]
+        if c == "]" and members:
+            return j + 1
+        j += 2 if c == "\\" and j + 1 < n else 1
+        members += 1
+    return None
+
+
+def _split_dockerignore_segments(pattern: str) -> list[str]:
+    """Split on ``/`` outside character classes: like BuildKit, ``k[a-z/]y`` matches ``k/y``."""
+    segs: list[str] = []
+    cur: list[str] = []
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < n:
+            cur.append(pattern[i : i + 2])
+            i += 2
+            continue
+        if ch == "[":
+            end = _class_end(pattern, i)
+            if end is not None:
+                cur.append(pattern[i:end])
+                i = end
+                continue
+        if ch == "/":
+            segs.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    segs.append("".join(cur))
+    return [seg for seg in segs if seg]
+
+
 @functools.lru_cache(maxsize=512)
 def _compile_dockerignore_pattern(pattern: str) -> re.Pattern[str]:
-    raw_segs = [s for s in pattern.split("/") if s]
+    raw_segs = _split_dockerignore_segments(pattern)
     segs: list[str] = []
     for s in raw_segs:
         if s == "**" and segs and segs[-1] == "**":

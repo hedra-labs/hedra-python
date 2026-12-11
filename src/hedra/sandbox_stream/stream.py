@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import errno
 import inspect
 import io
 import math
@@ -288,6 +289,12 @@ class AsyncTTYSession:
         self._any_input_sent: bool = False
         self._closed: bool = False
         self._write_lock = asyncio.Lock()
+        # Frames are read ahead of ``read_output`` (as AsyncProcess's pump does), so the exit frame and
+        # the output before it are already in hand when a later stdin write fails because the
+        # process exited; grpc.aio would otherwise replace the call's status and lose them.
+        self._output_q: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self._error: SandboxStreamError | None = None
+        self._pump_task: asyncio.Task[None] = asyncio.create_task(self._pump())
 
     @property
     def exit_code(self) -> int | None:
@@ -312,6 +319,9 @@ class AsyncTTYSession:
 
     async def _handle_write_error(self, exc: BaseException) -> NoReturn:
         grpc, grpc_aio = require_grpc()
+        if self._exit_code is not None and not self._timed_out:
+            # The read-ahead already has the exit frame: the write failed because the process exited.
+            raise SandboxStreamError("failed_precondition", "the PTY process has already exited") from None
         if isinstance(exc, grpc_aio.AioRpcError):
             rpc_exc = _unmask_rpc_error(exc, self._first_status)
             if rpc_exc.code() == grpc.StatusCode.OK:
@@ -411,7 +421,35 @@ class AsyncTTYSession:
                 await self._handle_write_error(exc)
 
     async def read_output(self) -> AsyncIterator[bytes]:
-        """Yield live output chunks from the PTY until the process exits."""
+        """Yield live output chunks from the PTY until the process exits.
+
+        Output is read ahead in the background from the start, so it is kept (with
+        ``exit_code``) even if the process exits before this is called. Raises the
+        session's error, if it ended with one, after the output before it.
+        """
+        while True:
+            chunk = await self._output_q.get()
+            if chunk is None:
+                # Leave the end marker for any other reader of this session.
+                self._output_q.put_nowait(None)
+                break
+            yield chunk
+        if self._error is not None:
+            raise self._error
+
+    async def _pump(self) -> None:
+        try:
+            await self._read_frames()
+        except asyncio.CancelledError:
+            raise
+        except SandboxStreamError as exc:
+            self._error = exc
+        except Exception as exc:  # e.g. a custom session minter raising its own error type
+            self._error = SandboxStreamError("internal", f"reading the PTY output failed: {exc!r}")
+        finally:
+            self._output_q.put_nowait(None)
+
+    async def _read_frames(self) -> None:
         grpc, grpc_aio = require_grpc()
         session_pb2, session_pb2_grpc = require_proto()
         received_exit_code = False
@@ -447,7 +485,7 @@ class AsyncTTYSession:
                     if which == "data":
                         chunk = bytes(frame.data.chunk)
                         if chunk:
-                            yield chunk
+                            self._output_q.put_nowait(chunk)
                     elif which == "exit_code":
                         self._exit_code = int(frame.exit_code)
                         self._timed_out = bool(frame.exit_timed_out)
@@ -534,6 +572,10 @@ class AsyncTTYSession:
                 await new_call.write(session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**retry_kwargs)))
         except grpc_aio.AioRpcError as exc:
             raise _from_rpc(_unmask_rpc_error(exc, new_first_status)) from None
+        except (SandboxStreamError, asyncio.CancelledError):
+            raise
+        except Exception as exc:  # e.g. a custom session minter raising its own error type
+            raise SandboxStreamError("internal", f"reconnecting without timeout_seconds failed: {exc!r}") from exc
         return True
 
     async def aclose(self) -> None:
@@ -543,6 +585,10 @@ class AsyncTTYSession:
         self._closed = True
         with contextlib.suppress(Exception):
             self._call.cancel()
+        if not self._pump_task.done():
+            self._pump_task.cancel()
+        # gather (not a suppressed await) so a cancel of aclose() itself still propagates.
+        await asyncio.gather(self._pump_task, return_exceptions=True)
 
 
 class AsyncPortForward:
@@ -1287,7 +1333,14 @@ def _extract_tar(
                             f"refused {member.name!r}: hard link target {member.linkname!r} does not exist",
                         ) from exc
                     except OSError as exc:
-                        kind = "a directory" if os.path.isdir(link_src) else "not linkable"
+                        # Only a target that can't be hard-linked is the archive's fault; anything
+                        # else (ENOSPC, EIO, ...) propagates as it does for regular members.
+                        if os.path.isdir(link_src):
+                            kind = "a directory"
+                        elif exc.errno in (errno.EPERM, errno.EMLINK, errno.EXDEV):
+                            kind = "not linkable"
+                        else:
+                            raise
                         raise SandboxStreamError(
                             "invalid_argument",
                             f"refused {member.name!r}: hard link target {member.linkname!r} is {kind}"

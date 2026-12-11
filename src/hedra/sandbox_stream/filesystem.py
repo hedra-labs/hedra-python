@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import math
+import posixpath
+import re
 from collections.abc import AsyncIterator, Coroutine, Generator, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -12,7 +14,14 @@ from types import TracebackType
 from typing import Any
 
 from ._grpc import require_grpc, require_proto
-from .errors import SandboxStreamError, _from_rpc
+from .errors import (
+    _CORE_WRITE_FAILURE_DETAILS,
+    SandboxStreamError,
+    _from_rpc,
+    _from_rpc_parts,
+    _unmask_status,
+    _watch_first_status,
+)
 from .session import AsyncSandboxSessionManager, _is_auth_error
 
 _FS_WRITE_CHUNK = 256 << 10
@@ -455,10 +464,12 @@ class AsyncSandboxFilesystem:
             atomic=atomic,
         )
 
+        grpc, _ = require_grpc()
         stale_token: str | None = None
         for attempt in range(2):
             stub, metadata, token = await self._get_stub(force_refresh=(attempt > 0), stale_token=stale_token)
             call = stub.FsWrite(metadata=metadata)
+            first_status = _watch_first_status(call)
             try:
                 await call.write(session_pb2.FsWriteChunk(header=header))
                 for offset in range(0, len(raw), _FS_WRITE_CHUNK):
@@ -478,12 +489,33 @@ class AsyncSandboxFilesystem:
             except asyncio.CancelledError:
                 call.cancel()
                 raise
-            except grpc_aio.AioRpcError as exc:
-                if attempt == 0 and _is_auth_error(exc):
+            except (grpc_aio.AioRpcError, asyncio.InvalidStateError) as exc:
+                # The broker can answer before the upload is done; its status may then be hidden behind
+                # grpc.aio's failed-write INTERNAL, or the next write raises InvalidStateError.
+                if isinstance(exc, grpc_aio.AioRpcError):
+                    code, details, trailing = exc.code(), exc.details() or "", exc.trailing_metadata()
+                else:
+                    code, details, trailing = None, "", None
+                    with contextlib.suppress(Exception):
+                        code = await call.code()
+                        details = (await call.details()) or ""
+                        trailing = await call.trailing_metadata()
+                code, details, trailing = _unmask_status(code, details, trailing, first_status)
+                if attempt == 0 and code == grpc.StatusCode.UNAUTHENTICATED:
                     self._manager.invalidate(self._sandbox, self._replica, token=token)
                     stale_token = token
                     continue
-                raise _from_rpc(exc) from None
+                if (
+                    code is None
+                    or code == grpc.StatusCode.OK
+                    or (code == grpc.StatusCode.INTERNAL and details == _CORE_WRITE_FAILURE_DETAILS)
+                ):
+                    raise SandboxStreamError(
+                        "internal",
+                        f"the sandbox ended the write to {clean} before all data was sent; "
+                        "the file may be partly written",
+                    ) from None
+                raise _from_rpc_parts(code, details, trailing) from None
         raise SandboxStreamError("unauthenticated", "authentication failed after session refresh")
 
     async def write_text(
@@ -570,8 +602,12 @@ class AsyncSandboxFilesystem:
         nesting the source inside it. A directory source cannot replace a file,
         a symlink to a file or a dangling symlink (also ``invalid_argument``),
         and moving a directory into itself is refused the same way. As with
-        ``rename(2)``, a failed rename leaves both paths as they were. Returns
-        ``None`` if the move succeeded but the follow-up ``stat`` fails.
+        ``rename(2)``, a failed rename leaves both paths as they were. Replacing a
+        symlink to a directory takes two steps through a ``.hedra-rename-<pid>``
+        entry next to ``new_path``; if the shell is killed with ``SIGKILL``
+        between them, that entry (holding the source) is left behind, while other
+        signals put both paths back. Returns ``None`` if the move succeeded but
+        the follow-up ``stat`` fails.
         """
         clean_old = _check_abs_path(old_path)
         clean_new = _check_abs_path(new_path)
@@ -581,6 +617,11 @@ class AsyncSandboxFilesystem:
         res = await stream.exec(["sh", "-c", _RENAME_SCRIPT, "hedra-rename", clean_old, clean_new])
         if res.exit_code != 0:
             err_msg = res.stderr.decode("utf-8", errors="replace").strip() or f"mv exited with code {res.exit_code}"
+            if res.exit_code in (46, 47):
+                # Name the caller's paths, not the staging entry: it stands for new_path in the
+                # first step (46) and holds old_path's entry in the last one (47).
+                staging = re.compile(re.escape(posixpath.dirname(clean_new)) + r"/\.hedra-rename-\d+")
+                err_msg = staging.sub(clean_new if res.exit_code == 46 else clean_old, err_msg)
             raise SandboxStreamError(_rename_error_code(res.exit_code, err_msg), err_msg)
         try:
             return await self.stat(clean_new)
@@ -693,10 +734,12 @@ _RENAME_SCRIPT = (
     'link=$(readlink "$2") || exit 1; '
     'tmp="$(dirname "$2")/.hedra-rename-$$"; '
     'if [ -e "$tmp" ] || [ -L "$tmp" ]; then echo "$tmp: File exists" >&2; exit 1; fi; '
-    'err=$(mv -f -- "$1" "$tmp" 2>&1) || { printf "%s\\n" "$err" >&2; exit 1; }; '
+    'err=$(mv -f -- "$1" "$tmp" 2>&1) || { printf "%s\\n" "$err" >&2; exit 46; }; '
+    # A catchable signal from here on puts both paths back (SIGKILL leaves the staging entry).
+    'trap \'mv -f -- "$tmp" "$1"; [ -e "$2" ] || [ -L "$2" ] || ln -s -- "$link" "$2"; exit 1\' HUP INT TERM; '
     'if ! rm -f -- "$2"; then mv -f -- "$tmp" "$1"; exit 1; fi; '
     'err=$(mv -f -- "$tmp" "$2" 2>&1) && exit 0; '
-    'ln -s -- "$link" "$2"; mv -f -- "$tmp" "$1"; printf "%s\\n" "$err" >&2; exit 1; '
+    'ln -s -- "$link" "$2"; mv -f -- "$tmp" "$1"; printf "%s\\n" "$err" >&2; exit 47; '
     "fi; "
     'if [ -d "$2" ] && [ ! -L "$2" ]; then echo "$2: Is a directory" >&2; exit 45; fi; '
     'err=$(mv -fT -- "$1" "$2" 2>&1) && exit 0; '
@@ -707,21 +750,23 @@ _RENAME_SCRIPT = (
     "esac"
 )
 
-# mv / rename(2) messages for a move the caller asked for that cannot happen.
+# mv / rename(2) messages (GNU coreutils and busybox, matched case-insensitively) for a move the
+# caller asked for that cannot happen.
 _RENAME_INVALID_PHRASES = (
-    "Is a directory",
+    "is a directory",
     "cannot overwrite directory",
     "cannot overwrite non-directory",
-    "Not a directory",
+    "not a directory",
     "subdirectory of itself",
-    "Invalid argument",
+    "invalid argument",
 )
 
 
 def _rename_error_code(exit_code: int, message: str) -> str:
     if exit_code == 44:
         return "not_found"
-    if exit_code == 45 or any(phrase in message for phrase in _RENAME_INVALID_PHRASES):
+    lowered = message.lower()
+    if exit_code == 45 or any(phrase in lowered for phrase in _RENAME_INVALID_PHRASES):
         return "invalid_argument"
     if "No such file" in message:
         return "not_found"

@@ -127,7 +127,9 @@ class _SyncLoopRunner:
         on_close: Callable[[], Coroutine[Any, Any, None]] | None = None,
         post_close: Callable[[], None] | None = None,
     ) -> None:
-        self._lock = threading.Lock()
+        # Reentrant: a handle's finalizer (``_release_handle``) takes this lock, and the GC can run it
+        # on a thread that already holds it (on 3.12+ at any eval-breaker check).
+        self._lock = threading.RLock()
         self._pid: int = os.getpid()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
@@ -168,11 +170,13 @@ class _SyncLoopRunner:
                 return self._loop
 
             self._pid = current_pid
+            # Count the call before publishing the loop, so a finalizer run in between never sees an
+            # idle runner with a loop and no thread.
+            if acquire_in_flight:
+                self._in_flight += 1
             loop = asyncio.new_event_loop()
             self._loop = loop
             self._ready.clear()
-            if acquire_in_flight:
-                self._in_flight += 1
 
             def _thread_main() -> None:
                 asyncio.set_event_loop(loop)
@@ -218,7 +222,10 @@ class _SyncLoopRunner:
             return self._begin_close_locked()
         return None
 
-    def _begin_close_locked(self) -> tuple[Any, ...]:
+    def _begin_close_locked(self) -> tuple[Any, ...] | None:
+        """With ``self._lock`` held: mark the runner closed and hand back what closing needs, once."""
+        if self._closed:
+            return None
         self._closed = True
         state = (self._loop, self._thread, self._on_close, self._post_close)
         self._loop = None
@@ -331,10 +338,9 @@ class _SyncLoopRunner:
                     post_close()
             return
         with self._lock:
-            if self._closed:
-                return
             state = self._begin_close_locked()
-        self._finish_close(*state)
+        if state is not None:
+            self._finish_close(*state)
 
     def _finish_close(
         self,
@@ -452,6 +458,8 @@ async def _drain_loop(
             started = first_seen.setdefault(task, now)
             if now - started >= per_task_timeout:
                 abandoned.add(task)
+                # ``aclose_sandbox_streams`` (the runner's on_close) must not wait on it a second time.
+                setattr(task, "_hedra_drain_abandoned", True)
                 kind = "create recovery" if getattr(task, "_hedra_create_recovery", False) else "operation"
                 _sync_logger.warning(
                     "sandbox sync runner closed with a %s still running after %.1fs%s",
@@ -462,7 +470,11 @@ async def _drain_loop(
             else:
                 waiting.append(task)
         if not waiting:
-            break
+            if cancelled_others:
+                break
+            # Every tracked recovery finished or outlived its deadline: the next pass still
+            # cancels the in-flight calls, so a create among them starts its own recovery.
+            continue
         next_deadline = min(first_seen[t] + per_task_timeout for t in waiting)
         await asyncio.wait(
             waiting,
@@ -2259,6 +2271,9 @@ def _close_evicted_default_sync_client(old_client: Hedra, *, same_pid: bool) -> 
 
     with old_client._sandbox_sync_lock:
         runner = old_client._sandbox_sync_runner
+        if runner is None:
+            # A runner made later (the caller still holds this client) closes when idle, too.
+            setattr(old_client, "_sandbox_evicted_post_close", _close_sync_httpx)
     if runner is not None:
         prior_post_close = runner._post_close
 

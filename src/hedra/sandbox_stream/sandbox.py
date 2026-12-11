@@ -470,6 +470,10 @@ class AsyncSandbox:
         then attached to the raised exception (``details`` on a
         ``SandboxStreamError``, an attribute and a note otherwise) and named
         in a WARNING log together with the sandbox ``name`` and ``labels``.
+        When the cancel comes from an outer ``asyncio.wait_for`` or
+        ``asyncio.timeout``, the ``TimeoutError`` they raise is a new exception:
+        the id is on the ``CancelledError`` further down its ``__context__``
+        chain (one level on Python 3.11+, two on 3.10).
         The ~95 s is the recovery replay alone. Before it, a failing POST is
         retried (the client's ``max_retries``, each wait honouring
         ``Retry-After`` up to 60 s, each attempt bounded by the client

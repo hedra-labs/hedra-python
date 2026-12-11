@@ -11,17 +11,32 @@
 - N2-stdin / N3-A1 / nits: ``exit_status_lost``, refusal caching, the fallback reconnect's errors,
   write after exit, rename, tar extraction, ``.dockerignore``, the session owner pid and the blob pack.
 - T1: the survivors listed at ``6f41574``.
+
+Round 6 (review of ``2b6c947``), at the end of this file:
+
+- N5-lock: the handle finalizer can run on a thread that holds the runner lock.
+- N5-C1: ``close()`` still cancels other calls when every recovery outlives its deadline.
+- N5-exitwrite / N2-stdin (TTY): a write after the process exited is ``failed_precondition``, and the
+  TTY's output and exit code survive it (read-ahead).
+- N5-fswrite: ``fs.write_bytes`` answered mid-upload reports the broker's status or a file-specific error.
+- T1 gaps and nits: handle retention, a kill during the fallback reconnect, the recovery budget after an
+  expired window, the drain-timeout error's metadata, rename messages and signals, ``.dockerignore``
+  classes with ``/``, tar ``OSError`` mapping, an eviction before the first sandbox call, a custom
+  minter's error during the reconnect, and where the id lands under ``wait_for``.
 """
 
 from __future__ import annotations
 
 import asyncio
+import errno
 import gc
 import io
 import json
 import logging
 import os
 import shutil
+import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -48,7 +63,8 @@ from hedra.sandbox_stream import (
 )
 from hedra.sandbox_stream._proto import session_pb2, session_pb2_grpc, status_pb2
 from hedra.sandbox_stream.errors import _CORE_WRITE_FAILURE_DETAILS, _add_note, _from_rpc, _from_rpc_parts
-from hedra.sandbox_stream.image import _pack_build_context
+from hedra.sandbox_stream.filesystem import _RENAME_SCRIPT, _rename_error_code
+from hedra.sandbox_stream.image import _dockerignore_pattern_matches, _pack_build_context
 from hedra.sandbox_stream.stream import _extract_tar
 
 
@@ -147,6 +163,14 @@ async def test_n3_c1_failure_after_the_in_progress_window_still_recovers(
     """502 (retried) -> 409 in progress -> a 502 that lands after the 409 window: recovery still runs."""
     monkeypatch.setattr(sandbox_mod, "_IN_PROGRESS_RETRY_WINDOW_SECONDS", 0.3)
     monkeypatch.setattr(sandbox_mod, "_POST_RECOVERY_BUDGET_SECONDS", 3.0)
+    budgets: list[Any] = []
+    real_recover = sandbox_mod._recover_and_stop_post_leak
+
+    async def spy_recover(*args: Any, **kwargs: Any) -> Any:
+        budgets.append(kwargs.get("budget_seconds"))
+        return await real_recover(*args, **kwargs)
+
+    monkeypatch.setattr(sandbox_mod, "_recover_and_stop_post_leak", spy_recover)
     posts = 0
     stopped: list[str] = []
 
@@ -177,6 +201,8 @@ async def test_n3_c1_failure_after_the_in_progress_window_still_recovers(
     assert err.value.details.get("http_status") == 502
     assert posts == 4 and stopped == ["sb_c1"]
     assert err.value.details.get("sandbox_id") == "sb_c1"
+    # Past the window the recovery gets the full budget (None), not what was left of the window.
+    assert budgets == [None]
 
     # The 409 window running out is the one case that skips recovery (the replay would only see 409s).
     posts = 0
@@ -599,7 +625,11 @@ async def test_tty_closed_during_the_fallback_reconnect_starts_nothing(
         sessions += 1
         if sessions == 2:
             reconnecting.set()
-            await release.wait()
+            # A minter that finishes despite the close's cancel: the session's own checks must stop it.
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                await release.wait()
         return await real_get_session(*args, **kwargs)
 
     manager.get_session = get_session  # type: ignore[method-assign]
@@ -612,8 +642,10 @@ async def test_tty_closed_during_the_fallback_reconnect_starts_nothing(
 
         reader = asyncio.create_task(read_all())
         await asyncio.wait_for(reconnecting.wait(), timeout=10.0)
-        await tty.aclose()
+        closing = asyncio.create_task(tty.aclose())
+        await asyncio.sleep(0.1)
         release.set()
+        await asyncio.wait_for(closing, timeout=10.0)
         await asyncio.wait_for(reader, timeout=10.0)
     await asyncio.sleep(0.2)
     assert len(servicer.starts) == 1, "a closed session must not start the command again"
@@ -792,6 +824,8 @@ class _ScriptedCall:
         self.read_error = read_error
         self.frames: list[Any] = []
         self.cancelled = asyncio.Event()
+        self.status_code: Any = None
+        self.response: Any = None
 
     def add_done_callback(self, _callback: Callable[[Any], None]) -> None:
         return None
@@ -813,13 +847,19 @@ class _ScriptedCall:
         return None
 
     async def code(self) -> Any:
-        return None
+        return self.status_code
 
     async def details(self) -> str:
         return ""
 
     async def trailing_metadata(self) -> Any:
         return None
+
+    def __await__(self) -> Any:
+        async def _response() -> Any:
+            return self.response
+
+        return _response().__await__()
 
     def done(self) -> bool:
         return self.cancelled.is_set()
@@ -847,7 +887,7 @@ def scripted(
         def __init__(self, _channel: Any) -> None:
             pass
 
-        Exec = PortForward = Logs = staticmethod(next_call)
+        Exec = PortForward = Logs = FsWrite = staticmethod(next_call)
 
     monkeypatch.setattr(session_pb2_grpc, "SessionServiceStub", _Stub)
 
@@ -879,7 +919,10 @@ def scripted(
 async def _start(stream: AsyncSandboxStream, kind: str, **kwargs: Any) -> Any:
     if kind == "spawn":
         return await stream.spawn(["sh"], **kwargs)
-    return await stream.exec_tty(["sh"], **kwargs).__aenter__()
+    ctx = stream.exec_tty(["sh"], **kwargs)
+    session = await ctx.__aenter__()
+    setattr(session, "_test_ctx", ctx)  # a collected context manager would close the session under the test
+    return session
 
 
 async def _write(handle: Any, kind: str, data: bytes) -> None:
@@ -1183,6 +1226,8 @@ async def test_n4_rename_maps_impossible_moves_and_keeps_the_link_when_the_move_
             with pytest.raises(SandboxStreamError) as err:
                 await fs.rename(str(src_dir), str(dst))
             assert err.value.code == "invalid_argument", (dst, err.value)
+            # The error names the caller's path, never the staging entry.
+            assert ".hedra-rename-" not in err.value.message, err.value
         assert inner_link.is_symlink() and os.readlink(inner_link) == str(other)
         assert list(other.iterdir()) == [] and (src_dir / "inner").exists()
 
@@ -1340,3 +1385,639 @@ async def test_cancel_as_the_pack_thread_returns_closes_its_temp_file(
         await asyncio.sleep(0.01)
     assert packed_files and packed_files[0].closed
     await client.aclose_sandbox_streams()
+
+
+# ================================================================== Round 6 (review of 2b6c947)
+
+# ------------------------------------------------------------------ N5-lock
+
+
+class _Cyclic:
+    def __init__(self) -> None:
+        self.me = self
+
+
+def _run_in_thread(fn: Callable[[], None], timeout: float = 5.0) -> bool:
+    done = threading.Event()
+
+    def body() -> None:
+        fn()
+        done.set()
+
+    threading.Thread(target=body, daemon=True).start()
+    return done.wait(timeout)
+
+
+def test_n5_lock_a_handle_collected_while_the_runner_lock_is_held_does_not_deadlock() -> None:
+    runner = sync_mod._SyncLoopRunner()
+    runner._retain(_Cyclic())  # only a cycle keeps it alive, so the GC collects it wherever it runs
+
+    def collect_under_the_lock() -> None:
+        with runner._lock:  # e.g. run()'s finally, or _release_handle itself
+            gc.collect()
+
+    assert _run_in_thread(collect_under_the_lock), "the handle finalizer deadlocked on the runner lock"
+    assert runner._handles == 0
+    runner.close()
+
+
+def test_n5_lock_a_nested_idle_close_and_close_close_the_runner_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = sync_mod._SyncLoopRunner()
+    assert runner.run(asyncio.sleep(0, result=1)) == 1
+    finishes: list[int] = []
+    real_finish = runner._finish_close
+
+    def counting_finish(*args: Any) -> None:
+        finishes.append(1)
+        real_finish(*args)
+
+    monkeypatch.setattr(runner, "_finish_close", counting_finish)
+    runner._retain(_Cyclic())
+    runner.close_when_idle()
+    assert not runner._closed
+
+    def collect_then_close() -> None:
+        with runner._lock:
+            gc.collect()  # the finalizer claims the idle close inside the held lock
+        runner.close()
+
+    assert _run_in_thread(collect_then_close)
+    deadline = time.monotonic() + 5.0
+    while not finishes and time.monotonic() < deadline:
+        time.sleep(0.01)
+    time.sleep(0.2)
+    assert runner._closed and finishes == [1]
+
+
+# ------------------------------------------------------------------ N5-C1
+
+
+def test_n5_c1_close_cancels_other_calls_when_every_recovery_outlives_its_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sync_mod, "_SYNC_CLOSE_DRAIN_TIMEOUT_SECONDS", 1.0)
+    client = _client(lambda _request: httpx.Response(500))
+    runner = sync_mod._SyncLoopRunner(on_close=client.aclose_sandbox_streams)
+    other_cancelled = threading.Event()
+
+    async def stuck_recovery() -> None:
+        await asyncio.sleep(60.0)
+
+    async def other_call() -> None:
+        try:
+            await asyncio.sleep(60.0)
+        except asyncio.CancelledError:
+            other_cancelled.set()
+            raise
+
+    async def schedule() -> None:
+        sandbox_mod._track_recovery_task(client, asyncio.ensure_future(stuck_recovery()), idempotency_key="key-stuck")
+        asyncio.ensure_future(other_call())
+
+    runner.run(schedule())
+    t0 = time.monotonic()
+    runner.close()
+    elapsed = time.monotonic() - t0
+    assert other_cancelled.is_set(), "close() left the other call running"
+    # One deadline: aclose_sandbox_streams doesn't wait again on the recovery the drain gave up on.
+    assert elapsed < 1.8, elapsed
+
+
+# ------------------------------------------------------------------ T1: drain-timeout error metadata
+
+
+def test_t1_a_call_still_running_at_its_drain_deadline_gets_its_create_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sync_mod, "_SYNC_CLOSE_DRAIN_TIMEOUT_SECONDS", 0.5)
+    runner = sync_mod._SyncLoopRunner()
+    started = threading.Event()
+    errors: list[BaseException] = []
+
+    async def ignores_cancel() -> None:
+        task = asyncio.current_task()
+        getattr(task, "_hedra_create_meta").update(idempotency_key="key-drain", sandbox_id="sb_drain")
+        started.set()
+        while True:
+            try:
+                await asyncio.sleep(60.0)
+            except asyncio.CancelledError:
+                continue
+
+    def worker() -> None:
+        try:
+            runner.run(ignores_cancel())
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    assert started.wait(5.0)
+    runner.close()
+    thread.join(10.0)
+    assert len(errors) == 1 and isinstance(errors[0], RuntimeError), errors
+    assert "key-drain" in str(errors[0]) and "sb_drain" in str(errors[0])
+    assert getattr(errors[0], "sandbox_id", None) == "sb_drain"
+
+
+# ------------------------------------------------------------------ T1: every sync handle holds the runner
+
+
+def test_t1_every_sync_handle_holds_the_runner_until_collected() -> None:
+    runner = sync_mod._SyncLoopRunner()
+    inner_proc = type("_Inner", (), {"stdout": object(), "stderr": object()})()
+    makers: list[tuple[str, Callable[[], Any], int]] = [
+        ("SyncPortForward", lambda: sync_mod.SyncPortForward(runner, object()), 1),  # type: ignore[arg-type]
+        ("SyncSandboxFile", lambda: sync_mod.SyncSandboxFile(runner, object()), 1),  # type: ignore[arg-type]
+        ("SyncSandboxFilesystem", lambda: sync_mod.SyncSandboxFilesystem(runner, object()), 1),  # type: ignore[arg-type]
+        ("SyncProcessStream", lambda: sync_mod.SyncProcessStream(runner, object()), 1),  # type: ignore[arg-type]
+        ("SyncTTYSession", lambda: sync_mod.SyncTTYSession(runner, object()), 1),
+        ("SyncProcess", lambda: sync_mod.SyncProcess(runner, inner_proc), 3),  # its stdout/stderr streams too
+    ]
+    for name, make, count in makers:
+        handle = make()
+        assert runner._handles == count, name
+        del handle
+        gc.collect()
+        assert runner._handles == 0, name
+    runner.close()
+
+
+# ------------------------------------------------------------------ N5-exitwrite + N2-stdin (TTY)
+
+
+class _ExitedCall(_ScriptedCall):
+    """Sends output, exit code 7 and EOF; every later write fails with grpc.aio's failed-write INTERNAL."""
+
+    def __init__(self) -> None:
+        super().__init__(write_error=_rpc_error(grpc.StatusCode.INTERNAL, _CORE_WRITE_FAILURE_DETAILS))
+        self.pending = [
+            session_pb2.ExecServerFrame(data=session_pb2.ExecData(stream=session_pb2.STREAM_STDOUT, chunk=b"out")),
+            session_pb2.ExecServerFrame(exit_code=7),
+        ]
+
+    async def read(self) -> Any:
+        await asyncio.sleep(0)
+        if self.pending:
+            return self.pending.pop(0)
+        return grpc.aio.EOF
+
+
+async def _until(predicate: Callable[[], bool], timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline, "condition never became true"
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("kind", ["spawn", "tty"])
+async def test_n5_exitwrite_a_write_after_the_exit_frame_is_failed_precondition(
+    scripted: tuple[list[_ScriptedCall], list[str], Callable[[], AsyncSandboxSessionManager]], kind: str
+) -> None:
+    calls, _dropped, new_manager = scripted
+    manager = new_manager()
+    calls.append(_ExitedCall())
+    try:
+        handle = await _start(AsyncSandboxStream(manager, f"sb_exitwrite_{kind}"), kind)
+        await _until(lambda: (handle.returncode if kind == "spawn" else handle.exit_code) == 7)
+        with pytest.raises(SandboxStreamError) as err:
+            await _write(handle, kind, b"late")
+        assert err.value.code == "failed_precondition", err.value
+        if kind == "tty":
+            await handle.aclose()
+            assert [c async for c in handle.read_output()] == [b"out"]
+        else:
+            assert await handle.stdout.read() == b"out"
+            await _close(handle, kind)
+    finally:
+        await manager.aclose()
+
+
+class _ExitBeforeInputBroker(session_pb2_grpc.SessionServiceServicer):
+    """The program prints and exits 7 at once, without reading stdin."""
+
+    async def Exec(self, request_iterator: Any, context: Any) -> AsyncIterator[Any]:
+        await request_iterator.__anext__()
+        yield session_pb2.ExecServerFrame(data=session_pb2.ExecData(stream=session_pb2.STREAM_STDOUT, chunk=b"bye"))
+        yield session_pb2.ExecServerFrame(exit_code=7)
+
+
+async def test_n2_stdin_tty_keeps_output_and_exit_code_when_stdin_follows_the_exit() -> None:
+    server = grpc.aio.server()
+    session_pb2_grpc.add_SessionServiceServicer_to_server(_ExitBeforeInputBroker(), server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+
+    async def mint(_sandbox: str, _replica: int) -> SessionCredentials:
+        return SessionCredentials(
+            token="tok", broker_url=f"127.0.0.1:{port}", expires_at=datetime.now(timezone.utc) + timedelta(minutes=5)
+        )
+
+    manager = AsyncSandboxSessionManager(mint, insecure=True)
+    try:
+        for _ in range(5):
+            async with AsyncSandboxStream(manager, "sb_tty_exit").exec_tty(["sh"]) as tty:
+                await _until(lambda: tty.exit_code is not None)
+                with pytest.raises(SandboxStreamError) as err:
+                    await tty.send_stdin(b"too late")
+                assert err.value.code == "failed_precondition", err.value
+                assert b"".join([c async for c in tty.read_output()]) == b"bye"
+                assert tty.exit_code == 7
+    finally:
+        await manager.aclose()
+        await server.stop(grace=0.2)
+
+
+# ------------------------------------------------------------------ N5-fswrite
+
+
+async def test_n5_fswrite_an_answer_mid_upload_is_reported_for_the_file(
+    scripted: tuple[list[_ScriptedCall], list[str], Callable[[], AsyncSandboxSessionManager]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls, dropped, new_manager = scripted
+    manager = new_manager()
+    fs = AsyncSandboxStream(manager, "sb_fswrite").fs
+    data = b"x" * (3 * 1024 * 1024)
+    try:
+        # grpc.aio's failed-write INTERNAL with no earlier status: a file-specific error, not exit_status_lost.
+        calls.append(_ScriptedCall(write_error=_rpc_error(grpc.StatusCode.INTERNAL, _CORE_WRITE_FAILURE_DETAILS)))
+        with pytest.raises(SandboxStreamError) as masked:
+            await fs.write_bytes("/data/big.bin", data)
+        assert masked.value.code == "internal" and "/data/big.bin" in masked.value.message
+        assert "partly written" in masked.value.message
+
+        # The broker answered first and the next write raised InvalidStateError: its status is reported.
+        refused = _ScriptedCall(write_error=asyncio.InvalidStateError("RPC already finished"))
+        refused.status_code = grpc.StatusCode.PERMISSION_DENIED
+        calls.append(refused)
+        with pytest.raises(SandboxStreamError) as denied:
+            await fs.write_bytes("/data/big.bin", data)
+        assert denied.value.code == "permission_denied", denied.value
+
+        # An expired token answered mid-upload still gets the one retry with a fresh token.
+        dropped.clear()
+        expired = _ScriptedCall(write_error=asyncio.InvalidStateError("RPC already finished"))
+        expired.status_code = grpc.StatusCode.UNAUTHENTICATED
+        ok = _ScriptedCall()
+        ok.response = session_pb2.FsWriteResponse(bytes_written=len(data))
+        calls.extend([expired, ok])
+        info = await fs.write_bytes("/data/big.bin", data)
+        assert info.size == len(data) and dropped == ["tok-1"]
+    finally:
+        await manager.aclose()
+
+    # A status that landed before grpc.aio masked it is unmasked (and an auth one retried).
+    masking: list[_MaskingCall] = []
+
+    class _Stub:
+        def __init__(self, _channel: Any) -> None:
+            pass
+
+        def FsWrite(self, **_kwargs: Any) -> _MaskingCall:
+            call = _MaskingCall("write", first_codes.pop(0))
+            masking.append(call)
+            return call
+
+    monkeypatch.setattr(session_pb2_grpc, "SessionServiceStub", _Stub)
+    first_codes = [grpc.StatusCode.PERMISSION_DENIED, grpc.StatusCode.UNAUTHENTICATED, grpc.StatusCode.UNAUTHENTICATED]
+    manager2 = new_manager()
+    fs2 = AsyncSandboxStream(manager2, "sb_fswrite_mask").fs
+    try:
+        with pytest.raises(SandboxStreamError) as perm:
+            await fs2.write_bytes("/data/a", b"a")
+        assert perm.value.code == "permission_denied"
+        with pytest.raises(SandboxStreamError) as auth:
+            await fs2.write_bytes("/data/a", b"a")
+        assert auth.value.code == "unauthenticated" and len(masking) == 3
+    finally:
+        await manager2.aclose()
+
+
+# ------------------------------------------------------------------ T1 + N3-A1 nit: kill / minter errors in the reconnect
+
+
+@pytest.mark.parametrize("reconnect", ["ok", "fails"])
+async def test_spawn_killed_during_the_fallback_reconnect_starts_nothing(
+    broker: tuple[_Broker, Callable[[], AsyncSandboxSessionManager]], reconnect: str
+) -> None:
+    servicer, new_manager = broker
+    servicer.mode = "refuse_timeout"
+    servicer.refusal_delay = 0.2
+    manager = new_manager()
+    real_get_session = manager.get_session
+    reconnecting = asyncio.Event()
+    release = asyncio.Event()
+    sessions = 0
+
+    async def get_session(*args: Any, **kwargs: Any) -> Any:
+        nonlocal sessions
+        sessions += 1
+        if sessions == 2:
+            reconnecting.set()
+            # A minter that finishes despite kill()'s cancel: the process's own checks must stop it.
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                await release.wait()
+            if reconnect == "fails":
+                raise SandboxStreamError("unavailable", "could not mint a session")
+        return await real_get_session(*args, **kwargs)
+
+    manager.get_session = get_session  # type: ignore[method-assign]
+    proc = await AsyncSandboxStream(manager, f"sb_spawn_killed_{reconnect}").spawn(["true"], timeout=30)
+    await asyncio.wait_for(reconnecting.wait(), timeout=10.0)
+    killing = asyncio.create_task(proc.kill())
+    await asyncio.sleep(0.1)
+    release.set()
+    await asyncio.wait_for(killing, timeout=10.0)
+    # Killed: no error from the abandoned reconnect, and the command is not started again.
+    assert await asyncio.wait_for(proc.wait(), timeout=10.0) == -9
+    await asyncio.sleep(0.2)
+    assert len(servicer.starts) == 1
+
+
+@pytest.mark.parametrize("kind", ["spawn", "tty"])
+async def test_n3_a1_a_custom_minters_error_during_the_reconnect_is_reported(
+    broker: tuple[_Broker, Callable[[], AsyncSandboxSessionManager]], kind: str
+) -> None:
+    servicer, new_manager = broker
+    servicer.mode = "refuse_timeout"
+    servicer.refusal_delay = 0.2
+    manager = new_manager()
+    real_get_session = manager.get_session
+    sessions = 0
+
+    async def get_session(*args: Any, **kwargs: Any) -> Any:
+        nonlocal sessions
+        sessions += 1
+        if sessions == 2:
+            raise LookupError("vault is sealed")
+        return await real_get_session(*args, **kwargs)
+
+    manager.get_session = get_session  # type: ignore[method-assign]
+    stream = AsyncSandboxStream(manager, f"sb_minter_{kind}")
+    with pytest.raises(SandboxStreamError) as err:
+        if kind == "spawn":
+            proc = await stream.spawn(["true"], timeout=30)
+            await asyncio.wait_for(proc.wait(), timeout=10.0)
+        else:
+            async with stream.exec_tty(["sh"], timeout=30) as tty:
+                async for _ in tty.read_output():
+                    pass
+    assert err.value.code == "internal" and "vault is sealed" in err.value.message, err.value
+    assert err.value.message.startswith("reconnecting without timeout_seconds failed"), err.value
+
+
+async def test_tty_a_read_failure_of_another_type_is_reported_not_dropped(
+    scripted: tuple[list[_ScriptedCall], list[str], Callable[[], AsyncSandboxSessionManager]],
+) -> None:
+    calls, _dropped, new_manager = scripted
+    manager = new_manager()
+    calls.append(_ScriptedCall(read_error=RuntimeError("frame decoder broke")))
+    try:
+        tty = await _start(AsyncSandboxStream(manager, "sb_tty_read_error"), "tty")
+        with pytest.raises(SandboxStreamError) as err:
+            async for _ in tty.read_output():
+                pass
+        assert err.value.code == "internal" and "frame decoder broke" in err.value.message, err.value
+        await tty.aclose()
+    finally:
+        await manager.aclose()
+
+
+async def test_tty_aclose_stops_the_read_ahead_while_it_waits_on_a_reconnect(
+    broker: tuple[_Broker, Callable[[], AsyncSandboxSessionManager]],
+) -> None:
+    servicer, new_manager = broker
+    servicer.mode = "refuse_timeout"
+    servicer.refusal_delay = 0.2
+    manager = new_manager()
+    real_get_session = manager.get_session
+    reconnecting = asyncio.Event()
+    sessions = 0
+
+    async def get_session(*args: Any, **kwargs: Any) -> Any:
+        nonlocal sessions
+        sessions += 1
+        if sessions == 2:
+            reconnecting.set()
+            await asyncio.Event().wait()  # a minter that never answers
+        return await real_get_session(*args, **kwargs)
+
+    manager.get_session = get_session  # type: ignore[method-assign]
+    try:
+        tty = await _start(AsyncSandboxStream(manager, "sb_tty_aclose_pump"), "tty", timeout=30)
+        await asyncio.wait_for(reconnecting.wait(), timeout=10.0)
+        t0 = time.monotonic()
+        await asyncio.wait_for(tty.aclose(), timeout=5.0)
+        assert time.monotonic() - t0 < 2.0
+        assert len(servicer.starts) == 1
+    finally:
+        await manager.aclose()
+
+
+# ------------------------------------------------------------------ N2-cache nit: evicted before its first sandbox call
+
+
+def test_n2_cache_a_client_evicted_before_its_first_sandbox_call_still_closes_its_runner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sync_mod, "_default_sync_clients", {})
+    monkeypatch.setattr(sync_mod, "_DEFAULT_SYNC_CLIENT_CACHE_MAXSIZE", 1)
+    monkeypatch.setenv("HEDRA_API_KEY", "key-early-a")
+    c0 = sync_mod._resolve_sync_client(None)
+    monkeypatch.setenv("HEDRA_API_KEY", "key-early-b")
+    c1 = sync_mod._resolve_sync_client(None)  # evicts c0, which has no runner yet
+
+    r0, _ = c0._get_sandbox_sync_bridge()
+    assert r0.run(asyncio.sleep(0, result="works")) == "works"
+    assert not r0._closed
+    del c0
+    gc.collect()
+    deadline = time.monotonic() + 10.0
+    while not r0._closed and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert r0._closed, "a runner made after the eviction must close once its client is gone"
+    sync_mod._close_evicted_default_sync_client(c1, same_pid=True)
+
+
+# ------------------------------------------------------------------ N3-EP2 nit: the id under wait_for
+
+
+async def test_n3_ep2_the_id_is_on_the_cancelled_error_under_wait_for() -> None:
+    posts = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal posts
+        if request.url.path == "/v3/sandboxes":
+            posts += 1
+            if posts == 1:
+                await asyncio.sleep(30.0)
+            return httpx.Response(201, json={"id": "sb_ctx", "status": "active"})
+        raise AssertionError(request.url)
+
+    client = _client(handler)
+    with pytest.raises(asyncio.TimeoutError) as err:
+        await asyncio.wait_for(
+            AsyncSandbox.create(client, image="python:3.12-slim", idempotency_key="key-ctx", wait=False), timeout=0.3
+        )
+    chain: list[BaseException] = []
+    exc: BaseException | None = err.value
+    while exc is not None and len(chain) < 5:
+        chain.append(exc)
+        exc = exc.__context__
+    depth = next(i for i, e in enumerate(chain) if getattr(e, "sandbox_id", None) == "sb_ctx")
+    assert isinstance(chain[depth], asyncio.CancelledError)
+    assert depth == (2 if sys.version_info < (3, 11) else 1), [type(e).__name__ for e in chain]
+    await client.aclose_sandbox_streams()
+
+
+# ------------------------------------------------------------------ rename: messages and signals
+
+
+def test_rename_error_mapping_covers_gnu_and_busybox_messages() -> None:
+    invalid = [
+        "mv: cannot overwrite non-directory '/w/f' with directory '/w/d'",  # GNU
+        "mv: cannot move '/w/d' to a subdirectory of itself, '/w/d/sub/x'",  # GNU
+        "mv: cannot overwrite directory '/w/d2' with non-directory",  # GNU
+        "mv: can't rename '/w/d': Not a directory",  # busybox
+        "mv: can't rename '/w/d': Invalid argument",  # busybox
+        "mv: '/w/d2' is a directory",  # busybox
+    ]
+    for message in invalid:
+        assert _rename_error_code(1, message) == "invalid_argument", message
+    assert _rename_error_code(1, "mv: can't rename '/w/a': Permission denied") == "permission_denied"
+    assert _rename_error_code(1, "mv: cannot move '/w/a' to '/ro/a': Read-only file system") == "permission_denied"
+    assert _rename_error_code(1, "mv: error writing '/w/a': Input/output error") == "internal"
+
+
+def _final_step_mv(bin_dir: Path, mark: Path, action: str) -> dict[str, str]:
+    """An ``mv`` whose first call with the staging entry as source (the last step) fails or stalls."""
+    bin_dir.mkdir()
+    real_mv = shutil.which("mv")
+    assert real_mv is not None
+    body = (
+        "echo \"mv: cannot move '$3' to '$4': Device or resource busy\" >&2; exit 1"
+        if action == "fail"
+        else ': > "$MARK.ready"; sleep 1; exit 1'
+    )
+    script = bin_dir / "mv"
+    script.write_text(
+        "#!/bin/sh\n"
+        f'if [ ! -e "$MARK" ]; then case "$3" in *.hedra-rename-*) : > "$MARK"; {body} ;; esac; fi\n'
+        f'exec {real_mv} "$@"\n'
+    )
+    script.chmod(0o755)
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    env["MARK"] = str(mark)
+    return env
+
+
+def _dir_link_case(work: Path) -> tuple[Path, Path, Path]:
+    real = work / "real"
+    real.mkdir()
+    link = work / "dlink"
+    link.symlink_to(real)
+    src = work / "src"
+    src.mkdir()
+    (src / "f").write_bytes(b"s")
+    return src, link, real
+
+
+def _assert_both_paths_back(work: Path, src: Path, link: Path, real: Path) -> None:
+    assert (src / "f").read_bytes() == b"s"
+    assert link.is_symlink() and os.readlink(link) == str(real)
+    assert not any(p.name.startswith(".hedra-rename-") for p in work.iterdir())
+
+
+def test_rename_a_signal_between_the_two_steps_puts_both_paths_back(tmp_path: Path) -> None:
+    work = tmp_path / "w"
+    work.mkdir()
+    src, link, real = _dir_link_case(work)
+    env = _final_step_mv(tmp_path / "bin", tmp_path / "mark", "stall")
+    proc = subprocess.Popen(["sh", "-c", _RENAME_SCRIPT, "hedra-rename", str(src), str(link)], env=env)
+    deadline = time.monotonic() + 10.0
+    while not (tmp_path / "mark.ready").exists():
+        assert time.monotonic() < deadline and proc.poll() is None, "the last step never started"
+        time.sleep(0.01)
+    proc.terminate()
+    assert proc.wait(10.0) != 0
+    _assert_both_paths_back(work, src, link, real)
+
+
+async def test_rename_a_failed_last_step_names_the_callers_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = tmp_path / "w"
+    work.mkdir()
+    src, link, real = _dir_link_case(work)
+    env = _final_step_mv(tmp_path / "bin", tmp_path / "mark", "fail")
+    monkeypatch.setenv("MARK", env["MARK"])
+    server = grpc.aio.server()
+    session_pb2_grpc.add_SessionServiceServicer_to_server(
+        _RealShBroker(["sh"], env["PATH"].split(os.pathsep)[0]), server
+    )
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+
+    async def mint(_sandbox: str, _replica: int) -> SessionCredentials:
+        return SessionCredentials(
+            token="tok", broker_url=f"127.0.0.1:{port}", expires_at=datetime.now(timezone.utc) + timedelta(minutes=5)
+        )
+
+    manager = AsyncSandboxSessionManager(mint, insecure=True)
+    try:
+        with pytest.raises(SandboxStreamError) as err:
+            await AsyncSandboxStream(manager, "sb_rename_last").fs.rename(str(src), str(link))
+    finally:
+        await manager.aclose()
+        await server.stop(grace=0.2)
+    assert ".hedra-rename-" not in err.value.message and str(src) in err.value.message, err.value
+    _assert_both_paths_back(work, src, link, real)
+
+
+# ------------------------------------------------------------------ .dockerignore classes and tar OSError
+
+
+def test_dockerignore_a_class_that_spells_slash_is_not_split() -> None:
+    assert _dockerignore_pattern_matches("k/y", "k[a-z/]y")
+    assert _dockerignore_pattern_matches("kay", "k[a-z/]y")
+    assert _dockerignore_pattern_matches("k/y/deep", "k[a-z/]y")
+    assert not _dockerignore_pattern_matches("k/y", "k[a-z]y")
+    assert _dockerignore_pattern_matches("a/b/c", "a/b[/]c")
+
+
+def test_extract_tar_hard_link_errors_other_than_unlinkable_propagate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def archive() -> io.BytesIO:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            info = tarfile.TarInfo("a.txt")
+            info.size = 1
+            tf.addfile(info, io.BytesIO(b"a"))
+            hard = tarfile.TarInfo("b.txt")
+            hard.type = tarfile.LNKTYPE
+            hard.linkname = "a.txt"
+            tf.addfile(hard)
+        buf.seek(0)
+        return buf
+
+    for errno_value, expected in ((errno.ENOSPC, OSError), (errno.EPERM, SandboxStreamError)):
+        dest = tmp_path / f"out-{errno_value}"
+        dest.mkdir()
+
+        def failing_link(*_args: Any, _e: int = errno_value, **_kwargs: Any) -> None:
+            raise OSError(_e, os.strerror(_e))
+
+        monkeypatch.setattr(os, "link", failing_link)
+        with pytest.raises(expected) as err:
+            _extract_tar(archive(), str(dest), ".", ".", umask=0o022)  # type: ignore[arg-type]
+        if expected is OSError:
+            assert isinstance(err.value, OSError) and err.value.errno == errno.ENOSPC
+        else:
+            assert isinstance(err.value, SandboxStreamError) and err.value.code == "invalid_argument"
+            assert "not linkable" in err.value.message
+        monkeypatch.undo()

@@ -463,6 +463,8 @@ class AsyncProcess:
             return exc
         except grpc_aio.AioRpcError as exc:
             return _from_rpc(_unmask_rpc_error(exc, new_first_status))
+        except Exception as exc:  # e.g. a custom session minter raising its own error type
+            return SandboxStreamError("internal", f"reconnecting without timeout_seconds failed: {exc!r}")
         return None
 
     @property
@@ -498,6 +500,10 @@ class AsyncProcess:
 
     async def _handle_write_error(self, exc: BaseException) -> NoReturn:
         grpc, grpc_aio = require_grpc()
+        if self._returncode is not None and not self._timed_out:
+            # The pump already has the exit frame: whatever status the failed write left on the call
+            # (grpc.aio's "Internal error from Core" included), the process has simply exited.
+            raise SandboxStreamError("failed_precondition", "the process has already exited") from None
         if isinstance(exc, grpc_aio.AioRpcError):
             rpc_exc = _unmask_rpc_error(exc, self._first_status)
             if rpc_exc.code() == grpc.StatusCode.OK:

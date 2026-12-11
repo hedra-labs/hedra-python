@@ -327,6 +327,12 @@ class Hedra(BaseHedra):
             self._sandbox_sync_runner = runner
             self._sandbox_async_client = async_client
             self._sandbox_owns_async_client = owns_async
+            evicted_post_close = getattr(self, "_sandbox_evicted_post_close", None)
+            if evicted_post_close is not None:
+                # The default-client cache evicted this client before its first sandbox call: this
+                # runner closes once the client and its handles are gone, like one that existed then.
+                runner._post_close = evicted_post_close
+                runner.close_when_idle()
             return runner, async_client
 
     def create_sandbox(
@@ -659,7 +665,8 @@ class AsyncHedra(AsyncBaseHedra):
 
     async def aclose_sandbox_streams(self) -> None:
         """Await any pending create-recovery tasks and close all open sandbox broker gRPC channels."""
-        pending = list(self._pending_create_recoveries)
+        # A recovery the sync runner's close() already gave up on (and logged) is not waited on again.
+        pending = [t for t in self._pending_create_recoveries if not getattr(t, "_hedra_drain_abandoned", False)]
         if pending:
             done, _ = await asyncio.shield(asyncio.wait(pending))
             for task in done:
