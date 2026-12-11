@@ -23,6 +23,19 @@ Round 6 (review of ``2b6c947``), at the end of this file:
   expired window, the drain-timeout error's metadata, rename messages and signals, ``.dockerignore``
   classes with ``/``, tar ``OSError`` mapping, an eviction before the first sandbox call, a custom
   minter's error during the reconnect, and where the id lands under ``wait_for``.
+
+Round 7 (review of ``e76a6a2``), at the end of this file:
+
+- N6-C1: a TTY closed before its read-ahead ran still ends its readers.
+- N6-lock: a finalizer reentering the runner's handle count never loses a release.
+- N5-exitwrite: a failed write waits briefly for an exit frame the read pump has not read yet.
+- N6-queue: the TTY read-ahead is bounded, and its output and exit code still arrive.
+- N6-fswrite: a status that lands after the failed write is reported, and an append that may have
+  written data is not retried.
+- N6-trap: SIGTERM during either rename step restores both paths or reports the finished move.
+- Coverage: ``.dockerignore`` patterns BuildKit refuses, FsWrite's no-status / OK fallbacks, a second
+  ``read_output``, ``aclose`` awaiting the read-ahead, the evicted client's HTTP client, and tar
+  EMLINK / EXDEV.
 """
 
 from __future__ import annotations
@@ -2530,3 +2543,79 @@ def test_dockerignore_patterns_buildkit_refuses_raise_and_the_rest_are_kept(tmp_
 
     (ctx / ".dockerignore").write_text("\n".join(accepted) + "\n# x/[ in a comment is fine\n")
     _pack_build_context(str(ctx))
+
+
+# ------------------------------------------------------------------ N2-cache: the evicted client's own HTTP client
+
+
+def test_n2_cache_an_evicted_clients_http_client_closes_with_its_runner(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sync_mod, "_default_sync_clients", {})
+    monkeypatch.setattr(sync_mod, "_DEFAULT_SYNC_CLIENT_CACHE_MAXSIZE", 1)
+
+    def sync_http(client: Hedra) -> httpx.Client:
+        return client._client_wrapper.httpx_client.httpx_client  # type: ignore[no-any-return]
+
+    def wait_closed(http: httpx.Client, what: str) -> None:
+        deadline = time.monotonic() + 10.0
+        while not http.is_closed and time.monotonic() < deadline:
+            gc.collect()
+            time.sleep(0.02)
+        assert http.is_closed, what
+
+    # Evicted with a runner: the runner's close also closes the client's HTTP client.
+    monkeypatch.setenv("HEDRA_API_KEY", "key-http-a")
+    c0 = sync_mod._resolve_sync_client(None)
+    r0, _ = c0._get_sandbox_sync_bridge()
+    http0 = sync_http(c0)
+    monkeypatch.setenv("HEDRA_API_KEY", "key-http-b")
+    c1 = sync_mod._resolve_sync_client(None)
+    assert not http0.is_closed, "a client still referenced keeps its HTTP client"
+    del c0
+    wait_closed(http0, "the evicted runner closed without closing the client's HTTP client")
+    assert r0._closed
+
+    # Evicted before its first sandbox call, then used: the later runner closes it.
+    http1 = sync_http(c1)
+    monkeypatch.setenv("HEDRA_API_KEY", "key-http-c")
+    c2 = sync_mod._resolve_sync_client(None)
+    r1, _ = c1._get_sandbox_sync_bridge()
+    assert r1.run(asyncio.sleep(0, result=1)) == 1
+    del c1
+    wait_closed(http1, "a runner made after the eviction did not close the client's HTTP client")
+    assert r1._closed
+
+    # Evicted and never used for a sandbox: collecting the client closes it.
+    http2 = sync_http(c2)
+    monkeypatch.setenv("HEDRA_API_KEY", "key-http-d")
+    c3 = sync_mod._resolve_sync_client(None)
+    del c2
+    wait_closed(http2, "an evicted client without a runner kept its HTTP client open")
+    sync_mod._close_evicted_default_sync_client(c3, same_pid=True)
+
+
+# ------------------------------------------------------------------ _extract_tar: EMLINK / EXDEV
+
+
+@pytest.mark.parametrize("errno_value", [errno.EMLINK, errno.EXDEV])
+def test_extract_tar_a_hard_link_the_filesystem_cannot_make_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, errno_value: int
+) -> None:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        info = tarfile.TarInfo("a.txt")
+        info.size = 1
+        tf.addfile(info, io.BytesIO(b"a"))
+        hard = tarfile.TarInfo("b.txt")
+        hard.type = tarfile.LNKTYPE
+        hard.linkname = "a.txt"
+        tf.addfile(hard)
+    buf.seek(0)
+
+    def failing_link(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError(errno_value, os.strerror(errno_value))
+
+    monkeypatch.setattr(os, "link", failing_link)
+    with pytest.raises(SandboxStreamError) as err:
+        _extract_tar(buf, str(tmp_path), ".", ".", umask=0o022)  # type: ignore[arg-type]
+    assert err.value.code == "invalid_argument" and "not linkable" in err.value.message
+    assert os.strerror(errno_value) in err.value.message
