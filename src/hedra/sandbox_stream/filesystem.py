@@ -7,6 +7,7 @@ import contextlib
 import math
 import posixpath
 import re
+import time
 from collections.abc import AsyncIterator, Coroutine, Generator, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -25,6 +26,10 @@ from .errors import (
 from .session import AsyncSandboxSessionManager, _is_auth_error
 
 _FS_WRITE_CHUNK = 256 << 10
+# How long a failed FsWrite keeps re-reading the call's status while it is still grpc.aio's
+# failed-write INTERNAL: the broker's own status can land on the call just after it.
+_FS_WRITE_STATUS_SETTLE_SECONDS = 1.0
+_FS_WRITE_STATUS_POLL_SECONDS = 0.02
 _VALID_OPEN_MODES = frozenset({"r", "rb", "w", "wb", "a", "ab"})
 
 # Proto3 enum wire values matching hedra.sandbox.v1.FsFileType / FsWatchEventType
@@ -439,6 +444,50 @@ class AsyncSandboxFilesystem:
         """Read a UTF-8 (or ``encoding``) text file from the sandbox."""
         return (await self.read_bytes(path)).decode(encoding)
 
+    @staticmethod
+    async def _read_call_status(call: Any, timeout: float) -> tuple[Any, str, Any]:
+        """The call's ``(code, details, trailing)``, or ``(None, "", None)`` if it can't be read in time."""
+
+        async def read() -> tuple[Any, str, Any]:
+            code = await call.code()
+            details = (await call.details()) or ""
+            trailing = await call.trailing_metadata()
+            return code, details, trailing
+
+        try:
+            return await asyncio.wait_for(read(), timeout=max(timeout, 0.0))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return None, "", None
+
+    @classmethod
+    async def _settled_write_status(cls, call: Any, exc: BaseException, first_status: Any) -> tuple[Any, str, Any]:
+        """The status a failed ``FsWrite`` ended with, past grpc.aio's failed-write ``INTERNAL``.
+
+        A broker that answers before the upload is done (a refusal, or a status
+        it sends once the file is written) can reach the call just after the
+        write failed. Its status then shows up on the call a moment later, so it
+        is re-read for up to ``_FS_WRITE_STATUS_SETTLE_SECONDS``.
+        """
+        grpc, grpc_aio = require_grpc()
+        deadline = time.monotonic() + _FS_WRITE_STATUS_SETTLE_SECONDS
+        if isinstance(exc, grpc_aio.AioRpcError):
+            status: tuple[Any, str, Any] = (exc.code(), exc.details() or "", exc.trailing_metadata())
+        else:
+            status = await cls._read_call_status(call, deadline - time.monotonic())
+        code, details, trailing = _unmask_status(*status, first_status)
+
+        def masked() -> bool:
+            return code is None or (code == grpc.StatusCode.INTERNAL and details == _CORE_WRITE_FAILURE_DETAILS)
+
+        while masked() and time.monotonic() < deadline:
+            await asyncio.sleep(_FS_WRITE_STATUS_POLL_SECONDS)
+            status = await cls._read_call_status(call, deadline - time.monotonic())
+            if status[0] is not None:
+                code, details, trailing = _unmask_status(*status, first_status)
+        return code, details, trailing
+
     async def write_bytes(
         self,
         path: str,
@@ -449,7 +498,13 @@ class AsyncSandboxFilesystem:
         append: bool = False,
         atomic: bool = False,
     ) -> FileInfo:
-        """Stream bytes into ``path`` inside the sandbox via ``FsWrite``."""
+        """Stream bytes into ``path`` inside the sandbox via ``FsWrite``.
+
+        An expired session token is refreshed and the write retried once, except
+        for an ``append`` that may already have written part of ``data``: that
+        one raises ``SandboxStreamError("unauthenticated")`` so the bytes are
+        never appended twice.
+        """
         clean = _check_abs_path(path)
         if isinstance(data, str) or not isinstance(data, (bytes, bytearray, memoryview)):
             raise TypeError(f"data must be bytes-like, not {type(data).__name__}")
@@ -470,9 +525,11 @@ class AsyncSandboxFilesystem:
             stub, metadata, token = await self._get_stub(force_refresh=(attempt > 0), stale_token=stale_token)
             call = stub.FsWrite(metadata=metadata)
             first_status = _watch_first_status(call)
+            sent_data = False
             try:
                 await call.write(session_pb2.FsWriteChunk(header=header))
                 for offset in range(0, len(raw), _FS_WRITE_CHUNK):
+                    sent_data = True
                     await call.write(session_pb2.FsWriteChunk(data=raw[offset : offset + _FS_WRITE_CHUNK]))
                 await call.done_writing()
                 resp = await call
@@ -492,18 +549,17 @@ class AsyncSandboxFilesystem:
             except (grpc_aio.AioRpcError, asyncio.InvalidStateError) as exc:
                 # The broker can answer before the upload is done; its status may then be hidden behind
                 # grpc.aio's failed-write INTERNAL, or the next write raises InvalidStateError.
-                if isinstance(exc, grpc_aio.AioRpcError):
-                    code, details, trailing = exc.code(), exc.details() or "", exc.trailing_metadata()
-                else:
-                    code, details, trailing = None, "", None
-                    with contextlib.suppress(Exception):
-                        code = await call.code()
-                        details = (await call.details()) or ""
-                        trailing = await call.trailing_metadata()
-                code, details, trailing = _unmask_status(code, details, trailing, first_status)
+                code, details, trailing = await self._settled_write_status(call, exc, first_status)
                 if attempt == 0 and code == grpc.StatusCode.UNAUTHENTICATED:
                     self._manager.invalidate(self._sandbox, self._replica, token=token)
                     stale_token = token
+                    if append and sent_data:
+                        # Sending again from the start would append any bytes the broker already wrote twice.
+                        raise SandboxStreamError(
+                            "unauthenticated",
+                            f"the session expired during the append to {clean}; it was not retried "
+                            "because part of the data may already be appended",
+                        ) from None
                     continue
                 if (
                     code is None

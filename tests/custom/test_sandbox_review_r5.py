@@ -2318,3 +2318,110 @@ async def test_tty_aclose_returns_only_once_the_read_ahead_has_stopped(
         await tty.aclose()  # idempotent
     finally:
         await manager.aclose()
+
+
+# ------------------------------------------------------------------ N6-fswrite
+
+
+class _LateStatusCall(_ScriptedCall):
+    """Data writes fail with grpc.aio's failed-write INTERNAL; the broker's status lands ``delay`` later."""
+
+    def __init__(self, code: Any, delay: float = 0.1) -> None:
+        super().__init__(write_error=_rpc_error(grpc.StatusCode.INTERNAL, _CORE_WRITE_FAILURE_DETAILS))
+        self.real_code = code
+        self.delay = delay
+        self.failed_at: float | None = None
+
+    def _landed(self) -> bool:
+        return self.failed_at is not None and time.monotonic() - self.failed_at >= self.delay
+
+    async def write(self, frame: Any) -> None:
+        self.frames.append(frame)
+        if len(self.frames) > 1:
+            if self.failed_at is None:
+                self.failed_at = time.monotonic()
+            assert self.write_error is not None
+            raise self.write_error
+
+    async def code(self) -> Any:
+        return self.real_code if self._landed() else grpc.StatusCode.INTERNAL
+
+    async def details(self) -> str:
+        return "refused" if self._landed() else _CORE_WRITE_FAILURE_DETAILS
+
+    def done(self) -> bool:
+        return True
+
+
+def _written(size: int) -> _ScriptedCall:
+    ok = _ScriptedCall()
+    ok.response = session_pb2.FsWriteResponse(bytes_written=size)
+    return ok
+
+
+async def test_n6_fswrite_a_status_that_lands_after_the_failed_write_is_reported(
+    scripted: tuple[list[_ScriptedCall], list[str], Callable[[], AsyncSandboxSessionManager]],
+) -> None:
+    calls, dropped, new_manager = scripted
+    manager = new_manager()
+    fs = AsyncSandboxStream(manager, "sb_fswrite_late").fs
+    data = b"y" * (1024 * 1024)
+    try:
+        calls.append(_LateStatusCall(grpc.StatusCode.PERMISSION_DENIED))
+        with pytest.raises(SandboxStreamError) as denied:
+            await fs.write_bytes("/data/late.bin", data)
+        assert denied.value.code == "permission_denied", denied.value
+
+        # A late UNAUTHENTICATED is retried with a fresh token (a plain write starts over safely).
+        calls.extend([_LateStatusCall(grpc.StatusCode.UNAUTHENTICATED), _written(len(data))])
+        info = await fs.write_bytes("/data/late.bin", data)
+        assert info.size == len(data) and dropped == ["tok-1"]
+    finally:
+        await manager.aclose()
+
+
+async def test_n6_fswrite_an_append_that_may_have_written_data_is_not_retried(
+    scripted: tuple[list[_ScriptedCall], list[str], Callable[[], AsyncSandboxSessionManager]],
+) -> None:
+    calls, dropped, new_manager = scripted
+    manager = new_manager()
+    fs = AsyncSandboxStream(manager, "sb_fswrite_append").fs
+    data = b"z" * (1024 * 1024)
+    try:
+        expired = _LateStatusCall(grpc.StatusCode.UNAUTHENTICATED)
+        calls.append(expired)
+        with pytest.raises(SandboxStreamError) as err:
+            await fs.write_bytes("/data/log.txt", data, append=True)
+        assert err.value.code == "unauthenticated" and "not retried" in err.value.message, err.value
+        assert dropped == ["tok-1"], "the expired token is still dropped for the next call"
+
+        # Refused on the header, before any data was sent: the append is retried.
+        calls.extend(
+            [_ScriptedCall(start_error=_rpc_error(grpc.StatusCode.UNAUTHENTICATED, "expired")), _written(len(data))]
+        )
+        info = await fs.write_bytes("/data/log.txt", data, append=True)
+        assert info.size == len(data)
+        assert len(calls) == 3
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.parametrize("status", ["none", "ok"])
+async def test_n6_fswrite_no_status_or_ok_after_a_failed_write_is_reported_as_partly_written(
+    scripted: tuple[list[_ScriptedCall], list[str], Callable[[], AsyncSandboxSessionManager]], status: str
+) -> None:
+    calls, _dropped, new_manager = scripted
+    manager = new_manager()
+    fs = AsyncSandboxStream(manager, f"sb_fswrite_{status}").fs
+    try:
+        call = _ScriptedCall(write_error=asyncio.InvalidStateError("RPC already finished"))
+        call.status_code = None if status == "none" else grpc.StatusCode.OK
+        calls.append(call)
+        t0 = time.monotonic()
+        with pytest.raises(SandboxStreamError) as err:
+            await fs.write_bytes("/data/p.bin", b"p" * 1024)
+        assert err.value.code == "internal" and "partly written" in err.value.message, err.value
+        # An OK status is final; only a missing one is waited on (briefly).
+        assert time.monotonic() - t0 < (0.5 if status == "ok" else 3.0)
+    finally:
+        await manager.aclose()
