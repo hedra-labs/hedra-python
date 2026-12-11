@@ -65,7 +65,7 @@ from hedra.sandbox_stream import (
 from hedra.sandbox_stream._proto import session_pb2, session_pb2_grpc, status_pb2
 from hedra.sandbox_stream.errors import _CORE_WRITE_FAILURE_DETAILS, _add_note, _from_rpc, _from_rpc_parts
 from hedra.sandbox_stream.filesystem import _RENAME_SCRIPT, _rename_error_code
-from hedra.sandbox_stream.image import _dockerignore_pattern_matches, _pack_build_context
+from hedra.sandbox_stream.image import _buildkit_accepts_pattern, _dockerignore_pattern_matches, _pack_build_context
 from hedra.sandbox_stream.stream import _TTY_OUTPUT_DEPTH, _extract_tar
 
 
@@ -2505,3 +2505,28 @@ def test_rename_docstring_says_a_cancelled_call_can_leave_the_staging_entry() ->
 
     doc = " ".join((AsyncSandboxFilesystem.rename.__doc__ or "").split())
     assert "cancelled or times out" in doc and "SIGKILL" in doc
+
+
+# ------------------------------------------------------------------ .dockerignore patterns BuildKit refuses
+
+
+def test_dockerignore_patterns_buildkit_refuses_raise_and_the_rest_are_kept(tmp_path: Path) -> None:
+    # Verdicts of moby/patternmatcher v0.6.1 (Go 1.27) for these cleaned patterns.
+    refused = ["x/[", "w[a/", "q[]]z", "*.py[", "a*[", "[a-]", "a\\", "[^]", "logs/*.[ch", "a\\q", "a*{2}", "**/*["]
+    accepted = ["x/[a-z]", "k[a-z/]y", "[!x]", "a]b", "[\\]]", "a\\[b", "a{2}", "x|y", "!keep"]
+    for pattern in refused:
+        assert not _buildkit_accepts_pattern(pattern), pattern
+    for pattern in accepted:
+        assert _buildkit_accepts_pattern(pattern.lstrip("!")), pattern
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    (ctx / "Dockerfile").write_text("FROM scratch\n")
+    for line in ["x/[", "!w[a/", "  q[]]z  "]:
+        (ctx / ".dockerignore").write_text(f"node_modules\n{line}\n")
+        with pytest.raises(ValueError) as err:
+            _pack_build_context(str(ctx))
+        assert "syntax error in pattern" in str(err.value) and repr(line.strip()) in str(err.value)
+
+    (ctx / ".dockerignore").write_text("\n".join(accepted) + "\n# x/[ in a comment is fine\n")
+    _pack_build_context(str(ctx))

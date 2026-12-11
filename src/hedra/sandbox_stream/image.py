@@ -174,7 +174,367 @@ def _check_local_path(local_path: str | os.PathLike[str], what: str) -> str:
     return raw
 
 
-def _parse_ignore_patterns(patterns: Sequence[str]) -> list[tuple[bool, str]]:
+# BuildKit (moby/patternmatcher) fails a build with "syntax error in pattern" when a cleaned
+# `.dockerignore` pattern either makes Go's `filepath.Match(pattern, ".")` return an error, or
+# turns into a regular expression Go's regexp package refuses once a path is checked against it.
+# Both are ported below, so this refuses exactly what BuildKit refuses: a stricter check would
+# reject `.dockerignore` files that build fine.
+
+
+def _go_get_esc(chunk: str, i: int) -> tuple[str, int] | None:
+    n = len(chunk)
+    if i >= n or chunk[i] in "-]":
+        return None
+    if chunk[i] == "\\":
+        i += 1
+        if i >= n:
+            return None
+    r = chunk[i]
+    i += 1
+    if i >= n:
+        return None
+    return r, i
+
+
+def _go_scan_chunk(pattern: str) -> tuple[bool, str, str]:
+    star = False
+    while pattern.startswith("*"):
+        pattern = pattern[1:]
+        star = True
+    in_range = False
+    i = 0
+    while i < len(pattern):
+        c = pattern[i]
+        if c == "\\":
+            if i + 1 < len(pattern):
+                i += 1
+        elif c == "[":
+            in_range = True
+        elif c == "]":
+            in_range = False
+        elif c == "*" and not in_range:
+            return star, pattern[:i], pattern[i:]
+        i += 1
+    return star, pattern, ""
+
+
+def _go_match_chunk(chunk: str, s: str) -> tuple[str, bool] | None:
+    """``(rest, ok)``, or ``None`` for Go's ``ErrBadPattern``."""
+    failed = False
+    i = 0
+    n = len(chunk)
+    while i < n:
+        failed = failed or not s
+        c = chunk[i]
+        if c == "[":
+            r = "\0"
+            if not failed:
+                r, s = s[0], s[1:]
+            i += 1
+            negated = False
+            if i < n and chunk[i] == "^":
+                negated = True
+                i += 1
+            match = False
+            ranges = 0
+            while True:
+                if i < n and chunk[i] == "]" and ranges:
+                    i += 1
+                    break
+                esc = _go_get_esc(chunk, i)
+                if esc is None:
+                    return None
+                lo, i = esc
+                hi = lo
+                if chunk[i] == "-":
+                    esc = _go_get_esc(chunk, i + 1)
+                    if esc is None:
+                        return None
+                    hi, i = esc
+                match = match or lo <= r <= hi
+                ranges += 1
+            failed = failed or match == negated
+        elif c == "?":
+            if not failed:
+                failed = s[0] == "/"
+                s = s[1:]
+            i += 1
+        else:
+            if c == "\\":
+                i += 1
+                if i >= n:
+                    return None
+            if not failed:
+                failed = chunk[i] != s[0]
+                s = s[1:]
+            i += 1
+    return ("", False) if failed else (s, True)
+
+
+def _go_match_dot_ok(pattern: str) -> bool:
+    """Whether Go's ``filepath.Match(pattern, ".")`` returns no error."""
+    name = "."
+    while pattern:
+        star, chunk, pattern = _go_scan_chunk(pattern)
+        if star and not chunk:
+            return True
+        res = _go_match_chunk(chunk, name)
+        if res is None:
+            return False
+        rest, ok = res
+        if ok and (not rest or pattern):
+            name = rest
+            continue
+        if not star:
+            return True
+        matched = False
+        i = 0
+        while i < len(name) and name[i] != "/":
+            res = _go_match_chunk(chunk, name[i + 1 :])
+            if res is None:
+                return False
+            rest, ok = res
+            if ok and not (not pattern and rest):
+                name = rest
+                matched = True
+                break
+            i += 1
+        if not matched:
+            return True
+    return True
+
+
+def _buildkit_regex(pattern: str) -> str | None:
+    """The regular expression patternmatcher builds for ``pattern``, or ``None`` if it needs none."""
+    out = ["^"]
+    kind = "exact"
+    i = 0
+    n = len(pattern)
+    first = True
+    while i < n:
+        ch = pattern[i]
+        i += 1
+        if ch == "*":
+            if i < n and pattern[i] == "*":
+                i += 1
+                if i < n and pattern[i] == "/":
+                    i += 1
+                if i >= n:
+                    if kind == "exact":
+                        kind = "prefix"
+                    else:
+                        out.append(".*")
+                        kind = "regexp"
+                else:
+                    out.append("(.*/)?")
+                    kind = "regexp"
+                if first:
+                    kind = "suffix"
+            else:
+                out.append("[^/]*")
+                kind = "regexp"
+        elif ch == "?":
+            out.append("[^/]")
+            kind = "regexp"
+        elif ch in ".+()$":
+            # patternmatcher means to escape `{`, `|` and `}` too, but its byte table drops them.
+            out.append("\\" + ch)
+        elif ch == "\\":
+            if i < n:
+                out.append("\\" + pattern[i])
+                i += 1
+                kind = "regexp"
+            else:
+                out.append("\\")
+        elif ch in "[]":
+            out.append(ch)
+            kind = "regexp"
+        else:
+            out.append(ch)
+        first = False
+    return "".join(out) + "$" if kind == "regexp" else None
+
+
+_RE2_POSIX_CLASSES = frozenset(
+    ("alnum", "alpha", "ascii", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper")
+    + ("word", "xdigit")
+)
+
+
+def _re2_escape_end(regex: str, i: int, *, in_class: bool) -> int | None:
+    """Index past the escape starting at ``regex[i] == "\\"`` as Go's regexp reads it, or ``None``."""
+    n = len(regex)
+    if i + 1 >= n:
+        return None  # trailing backslash
+    c = regex[i + 1]
+    j = i + 2
+    if c < "\x80" and not c.isalnum():
+        return j  # an escaped punctuation character is itself (``\\_`` included)
+    if c in "dDsSwW" or c in "afnrtv":
+        return j
+    if not in_class and c in "AbBz":
+        return j
+    if c in "pP":
+        if j < n and regex[j] == "{":
+            # A Unicode category or script name; the name itself is not checked against Go's tables.
+            close = regex.find("}", j)
+            name = regex[j + 1 : close].lstrip("^") if close > j else ""
+            return close + 1 if name.replace("_", "").isalpha() else None
+        return j + 1 if j < n and regex[j] in "CLMNPSZclmnpsz" else None
+    if c == "Q" and not in_class:
+        end = regex.find("\\E", j)
+        return n if end < 0 else end + 2
+    if c in "1234567" and not (j < n and "0" <= regex[j] <= "7"):
+        return None  # a backreference
+    if c in "01234567":
+        k = j
+        while k < n and k < j + 2 and "0" <= regex[k] <= "7":
+            k += 1
+        return k
+    if c == "x":
+        if j < n and regex[j] == "{":
+            close = regex.find("}", j)
+            digits = regex[j + 1 : close] if close > j else ""
+            return close + 1 if digits and all(d in "0123456789abcdefABCDEF" for d in digits) else None
+        hexes = regex[j : j + 2]
+        return j + 2 if len(hexes) == 2 and all(d in "0123456789abcdefABCDEF" for d in hexes) else None
+    return None
+
+
+_RE2_CONTROL_ESCAPES = {"a": "\a", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v"}
+
+
+def _re2_class_char(regex: str, i: int) -> tuple[str | None, int] | None:
+    """One class member: ``(char, next)`` (``char`` is ``None`` for a class like ``\\d``), or ``None``."""
+    if i >= len(regex):
+        return None
+    if regex[i] != "\\":
+        return regex[i], i + 1
+    end = _re2_escape_end(regex, i, in_class=True)
+    if end is None:
+        return None
+    c = regex[i + 1]
+    if c in "dDsSwWpP":
+        return None, end
+    if c in _RE2_CONTROL_ESCAPES:
+        return _RE2_CONTROL_ESCAPES[c], end
+    if c in "01234567":
+        return chr(int(regex[i + 1 : end], 8)), end
+    if c == "x":
+        return chr(int(regex[i + 2 : end].strip("{}"), 16)), end
+    return c, end
+
+
+_RE2_REPEAT = re.compile(r"\{(0|[1-9][0-9]*)(,(0|[1-9][0-9]*)?)?\}")
+
+
+def _re2_class_end(regex: str, i: int) -> int | None:
+    """Index past the class opening at ``regex[i] == "["``, or ``None`` if Go's regexp refuses it."""
+    n = len(regex)
+    i += 1
+    if i < n and regex[i] == "^":
+        i += 1
+    first = True
+    while True:
+        if i >= n:
+            return None  # missing closing ]
+        if regex[i] == "]" and not first:
+            return i + 1
+        first = False
+        if regex.startswith("[:", i):
+            close = regex.find(":]", i + 2)
+            if close >= 0:
+                if regex[i + 2 : close].lstrip("^") not in _RE2_POSIX_CLASSES:
+                    return None
+                i = close + 2
+                continue
+        member = _re2_class_char(regex, i)
+        if member is None:
+            return None
+        lo, i = member
+        if lo is not None and i + 1 < n and regex[i] == "-" and regex[i + 1] != "]":
+            high = _re2_class_char(regex, i + 1)
+            if high is None:
+                return None
+            hi, i = high
+            if hi is None or hi < lo:
+                return None  # invalid character class range
+
+
+def _re2_accepts(regex: str) -> bool:
+    """Whether Go's ``regexp.Compile`` accepts ``regex`` (the subset patternmatcher generates).
+
+    patternmatcher escapes only ``.+()$``, so a ``{n}``, ``|`` or class from the
+    pattern reaches the regexp as written.
+    """
+    i = 0
+    n = len(regex)
+    # What a repetition would apply to: nothing (start of an alternative or group), an atom, or
+    # another repetition (`lazy_ok` while a single `?` may still make that one non-greedy).
+    prev = "none"
+    lazy_ok = False
+    while i < n:
+        ch = regex[i]
+        repeat_end: int | None = None
+        if ch in "*+?":
+            repeat_end = i + 1
+        elif ch == "{":
+            m = _RE2_REPEAT.match(regex, i)
+            if m is not None:
+                lo_count = int(m.group(1))
+                hi_count = lo_count if m.group(2) is None else (int(m.group(3)) if m.group(3) else -1)
+                if lo_count > 1000 or hi_count > 1000 or (hi_count >= 0 and lo_count > hi_count):
+                    return False  # invalid repeat count
+                repeat_end = m.end()
+        if repeat_end is not None:
+            if prev == "repeat" and ch == "?" and lazy_ok:
+                lazy_ok = False
+            elif prev == "none":
+                return False  # missing argument to repetition operator
+            elif prev == "repeat":
+                return False  # invalid nested repetition operator
+            else:
+                prev = "repeat"
+                lazy_ok = True
+            i = repeat_end
+            continue
+        if ch in "(|":
+            prev = "none"
+            i += 1
+            continue
+        if ch == "\\":
+            end = _re2_escape_end(regex, i, in_class=False)
+        elif ch == "[":
+            end = _re2_class_end(regex, i)
+        else:
+            end = i + 1
+        if end is None:
+            return False
+        prev = "atom"
+        i = end
+    return True
+
+
+def _buildkit_accepts_pattern(pattern: str) -> bool:
+    """Whether BuildKit accepts the cleaned ``.dockerignore`` pattern ``pattern``.
+
+    It refuses an unclosed or empty class (``x/[``, ``w[a/``, ``q[]]z``,
+    ``logs/*.[ch``), a trailing ``\\``, a range without an end, an escape Go's
+    regexp rejects (``\\q``) and a repeat it rejects (``a*{2}``). Checked
+    against moby/patternmatcher v0.6.1 built with Go 1.27.
+    """
+    if not _go_match_dot_ok(pattern):
+        return False
+    regex = _buildkit_regex(pattern)
+    return regex is None or _re2_accepts(regex)
+
+
+def _parse_ignore_patterns(patterns: Sequence[str], *, dockerignore: str | None = None) -> list[tuple[bool, str]]:
+    """Parse ignore lines into ``(negated, pattern)`` rules.
+
+    With ``dockerignore`` (the file's path, for the message), a pattern BuildKit
+    would reject raises ``ValueError`` here instead of failing the remote build.
+    """
     rules: list[tuple[bool, str]] = []
     for idx, raw_line in enumerate(patterns):
         if idx == 0:
@@ -191,6 +551,11 @@ def _parse_ignore_patterns(patterns: Sequence[str]) -> list[tuple[bool, str]]:
             continue
         # BuildKit cleans the pattern before it strips the leading "/", so "/../x" means "x".
         normed = posixpath.normpath(pattern).lstrip("/")
+        if dockerignore is not None and not _buildkit_accepts_pattern(normed):
+            raise ValueError(
+                f"{dockerignore}: syntax error in pattern {line!r}; BuildKit fails the build on it "
+                "(escape a literal '[', '{' or '\\' with a backslash)"
+            )
         if normed in ("", ".", "..") or normed.startswith("../"):
             continue
         rules.append((negated, normed))
@@ -204,7 +569,9 @@ def _parse_dockerignore(root: Path) -> list[tuple[bool, str]]:
     ignore_path = root / ".dockerignore"
     if not ignore_path.is_file():
         return []
-    return _parse_ignore_patterns(ignore_path.read_text(encoding="utf-8", errors="replace").splitlines())
+    return _parse_ignore_patterns(
+        ignore_path.read_text(encoding="utf-8", errors="replace").splitlines(), dockerignore=str(ignore_path)
+    )
 
 
 def _glob_segment_to_regex(seg: str) -> str:
