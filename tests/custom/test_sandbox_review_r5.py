@@ -50,6 +50,7 @@ import grpc  # type: ignore[import-untyped]
 import grpc.aio  # type: ignore[import-untyped]
 import httpx
 import pytest
+from _sandbox_shells import busybox_bin_dir
 
 import hedra.sandbox_stream.sandbox as sandbox_mod
 import hedra.sandbox_stream.session as session_mod
@@ -1205,6 +1206,9 @@ async def test_n4_rename_maps_impossible_moves_and_keeps_the_link_when_the_move_
     work = tmp_path / "w"
     work.mkdir()
     path_prefix = _no_t_mv(tmp_path / "bin") if no_t else None
+    if shell[0] == "busybox":
+        # Busybox's own mv, not the GNU one a busybox without "prefer applets" finds on PATH.
+        path_prefix = busybox_bin_dir(tmp_path)
     server = grpc.aio.server()
     session_pb2_grpc.add_SessionServiceServicer_to_server(_RealShBroker(shell, path_prefix), server)
     port = server.add_insecure_port("127.0.0.1:0")

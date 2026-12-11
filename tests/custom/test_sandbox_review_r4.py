@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 import time
 from collections.abc import AsyncIterator, Callable
@@ -22,6 +23,7 @@ import grpc  # type: ignore[import-untyped]
 import grpc.aio  # type: ignore[import-untyped]
 import httpx
 import pytest
+from _sandbox_shells import busybox_bin_dir
 
 import hedra.sandbox_stream.sandbox as sandbox_mod
 from hedra import AsyncHedra, AsyncSandbox
@@ -299,15 +301,18 @@ async def test_n2_tty_write_after_the_call_finished_reports_the_broker_status(
 class _RealShBroker(session_pb2_grpc.SessionServiceServicer):
     """Runs the ``Exec`` argv on this machine, with ``sh`` replaced by ``shell``."""
 
-    def __init__(self, shell: list[str]) -> None:
+    def __init__(self, shell: list[str], path_prefix: str | None = None) -> None:
         self._shell = shell
+        self._env = dict(os.environ)
+        if path_prefix is not None:
+            self._env["PATH"] = f"{path_prefix}{os.pathsep}{self._env.get('PATH', '')}"
 
     async def Exec(self, request_iterator: Any, context: Any) -> AsyncIterator[Any]:
         first = await request_iterator.__anext__()
         argv = list(first.start.argv)
         assert argv[0] == "sh"
         proc = await asyncio.create_subprocess_exec(
-            *self._shell, *argv[1:], stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            *self._shell, *argv[1:], stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=self._env
         )
         out, err = await proc.communicate()
         if out:
@@ -342,8 +347,10 @@ class _RealShBroker(session_pb2_grpc.SessionServiceServicer):
     ],
 )
 async def test_nf6_rename_onto_symlink_to_directory_replaces_the_link(shell: list[str], tmp_path: Path) -> None:
+    # The busybox case runs busybox's own mv, not the GNU one a busybox without "prefer applets" finds.
+    path_prefix = busybox_bin_dir(tmp_path) if shell[0] == "busybox" else None
     server = grpc.aio.server()
-    session_pb2_grpc.add_SessionServiceServicer_to_server(_RealShBroker(shell), server)
+    session_pb2_grpc.add_SessionServiceServicer_to_server(_RealShBroker(shell, path_prefix), server)
     port = server.add_insecure_port("127.0.0.1:0")
     await server.start()
 

@@ -42,11 +42,19 @@ jobs:
         run: poetry install --extras sandbox
       # The sandbox rename tests run their shell scripts under `busybox sh` as well as the
       # runner's sh, and skip that case when busybox is missing, as it is on the runner image.
+      # Ubuntu's busybox is built without "prefer applets", so `busybox sh` alone runs GNU
+      # `mv`; the tests put a directory of busybox applet links first on PATH
+      # (tests/custom/_sandbox_shells.py). The check below shows the difference.
       - name: Install busybox
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends busybox
-          busybox sh -c 'echo "busybox sh: ok"'
+          applets="$(mktemp -d)"
+          for applet in $(busybox --list); do ln -s "$(command -v busybox)" "$applets/$applet"; done
+          echo "busybox sh, runner PATH: $(busybox sh -c 'mv --version 2>&1 | head -n 1')"
+          echo "busybox sh, applets first: $(PATH="$applets:$PATH" busybox sh -c 'mv --help 2>&1 | head -n 1')"
+          PATH="$applets:$PATH" busybox sh -c 'mv --help 2>&1' | grep -q BusyBox
+          rm -rf "$applets"
 
       # -rA lists every test's outcome, so the log shows which ran and which skipped.
       - name: Test
