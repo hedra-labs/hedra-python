@@ -205,7 +205,11 @@ class _SyncLoopRunner:
 
     def _release_handle(self) -> None:
         with self._lock:
-            self._handles = max(0, self._handles - 1)
+            # No call between the read and the write: a finalizer reentering at an eval-breaker
+            # check (the lock is reentrant) would otherwise lose this decrement.
+            self._handles -= 1
+            if self._handles < 0:
+                self._handles = 0
             state = self._claim_idle_close_locked()
         if state is not None:
             # Finalizers run on whichever thread collected the handle, possibly the loop thread.
@@ -317,7 +321,10 @@ class _SyncLoopRunner:
             with self._lock:
                 if future is not None:
                     self._pending_futures.pop(future, None)
-                self._in_flight = max(0, self._in_flight - 1)
+                # As in _release_handle: no call between the read and the write.
+                self._in_flight -= 1
+                if self._in_flight < 0:
+                    self._in_flight = 0
                 state = self._claim_idle_close_locked()
             if state is not None:
                 self._finish_close(*state)

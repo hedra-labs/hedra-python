@@ -2046,3 +2046,36 @@ def test_extract_tar_hard_link_errors_other_than_unlinkable_propagate(
             assert isinstance(err.value, SandboxStreamError) and err.value.code == "invalid_argument"
             assert "not linkable" in err.value.message
         monkeypatch.undo()
+
+
+# ================================================================== Round 7 (review of e76a6a2)
+
+# ------------------------------------------------------------------ N6-lock
+
+
+def test_n6_lock_a_finalizer_reentering_the_decrement_never_loses_a_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = sync_mod._SyncLoopRunner()
+    runner._handles = 2
+    nested: list[int] = []
+    real_max = max
+
+    def reentrant_max(*args: Any, **kwargs: Any) -> Any:
+        # A call between the read and the write is where the GC can run a handle's finalizer.
+        if not nested:
+            nested.append(1)
+            runner._release_handle()
+        return real_max(*args, **kwargs)
+
+    monkeypatch.setattr(sync_mod, "max", reentrant_max, raising=False)
+    runner._release_handle()
+    assert runner._handles == 2 - 1 - len(nested), "a nested release was overwritten by a stale count"
+    monkeypatch.undo()
+
+    # With the count right, an idle-close runner closes once its last handle is released.
+    runner.close_when_idle()
+    for _ in range(runner._handles):
+        runner._release_handle()
+    deadline = time.monotonic() + 5.0
+    while not runner._closed and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert runner._closed and runner._handles == 0
