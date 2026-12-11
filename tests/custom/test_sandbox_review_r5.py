@@ -2079,3 +2079,88 @@ def test_n6_lock_a_finalizer_reentering_the_decrement_never_loses_a_release(monk
     while not runner._closed and time.monotonic() < deadline:
         time.sleep(0.01)
     assert runner._closed and runner._handles == 0
+
+
+# ------------------------------------------------------------------ N5-exitwrite: the pump not done yet
+
+
+class _LateExitCall(_ScriptedCall):
+    """Output, then exit 7 and EOF; the exit frame reaches the reader only just after a write failed."""
+
+    def __init__(self) -> None:
+        super().__init__(write_error=_rpc_error(grpc.StatusCode.INTERNAL, _CORE_WRITE_FAILURE_DETAILS))
+        self.write_failed = asyncio.Event()
+        self.pending = [
+            session_pb2.ExecServerFrame(data=session_pb2.ExecData(stream=session_pb2.STREAM_STDOUT, chunk=b"out")),
+            session_pb2.ExecServerFrame(exit_code=7),
+        ]
+
+    async def write(self, frame: Any) -> None:
+        self.frames.append(frame)
+        if len(self.frames) > 1:
+            self.write_failed.set()
+            assert self.write_error is not None
+            raise self.write_error
+
+    async def read(self) -> Any:
+        await asyncio.sleep(0)
+        if not self.pending:
+            return grpc.aio.EOF
+        if len(self.pending) == 1:
+            await self.write_failed.wait()
+            await asyncio.sleep(0.05)
+        return self.pending.pop(0)
+
+
+@pytest.mark.parametrize("kind", ["spawn", "tty"])
+async def test_n5_exitwrite_a_write_waits_for_an_exit_frame_the_pump_has_not_read_yet(
+    scripted: tuple[list[_ScriptedCall], list[str], Callable[[], AsyncSandboxSessionManager]], kind: str
+) -> None:
+    calls, _dropped, new_manager = scripted
+    manager = new_manager()
+    calls.append(_LateExitCall())
+    try:
+        handle = await _start(AsyncSandboxStream(manager, f"sb_late_exit_{kind}"), kind)
+        with pytest.raises(SandboxStreamError) as err:
+            await _write(handle, kind, b"late")
+        assert err.value.code == "failed_precondition", err.value
+        if kind == "spawn":
+            assert await asyncio.wait_for(handle.wait(), timeout=5.0) == 7
+            assert await handle.stdout.read() == b"out"
+            await _close(handle, kind)
+        else:
+            assert handle.exit_code == 7
+            assert await asyncio.wait_for(_collect(handle), timeout=5.0) == [b"out"]
+            await handle.aclose()
+    finally:
+        await manager.aclose()
+
+
+async def _collect(tty: Any) -> list[bytes]:
+    return [chunk async for chunk in tty.read_output()]
+
+
+class _RunningCall(_ScriptedCall):
+    """A call still running whose writes raise InvalidStateError (stdin was half-closed underneath)."""
+
+    def __init__(self) -> None:
+        super().__init__(write_error=asyncio.InvalidStateError("done_writing was called"))
+
+
+@pytest.mark.parametrize("kind", ["spawn", "tty"])
+async def test_n5_exitwrite_a_local_stdin_error_on_a_running_call_does_not_wait(
+    scripted: tuple[list[_ScriptedCall], list[str], Callable[[], AsyncSandboxSessionManager]], kind: str
+) -> None:
+    calls, _dropped, new_manager = scripted
+    manager = new_manager()
+    calls.append(_RunningCall())
+    try:
+        handle = await _start(AsyncSandboxStream(manager, f"sb_running_{kind}"), kind)
+        t0 = time.monotonic()
+        with pytest.raises(SandboxStreamError) as err:
+            await _write(handle, kind, b"x")
+        assert err.value.code == "failed_precondition" and "stdin already closed" in err.value.message
+        assert time.monotonic() - t0 < 0.5, "waited for an exit frame on a call that is still running"
+        await _close(handle, kind)
+    finally:
+        await manager.aclose()

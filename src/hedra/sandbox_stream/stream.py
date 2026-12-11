@@ -42,6 +42,7 @@ from .filesystem import AsyncSandboxFilesystem
 from .process import (
     AsyncProcess,
     _AsyncProcessSpawnContext,
+    _await_exit_frame,
     _client_exec_deadline,
     _mark_exec_timeout_unsupported,
     _timeout_refusal_is_certain,
@@ -319,6 +320,8 @@ class AsyncTTYSession:
 
     async def _handle_write_error(self, exc: BaseException) -> NoReturn:
         grpc, grpc_aio = require_grpc()
+        if self._exit_code is None:
+            await _await_exit_frame(self._pump_task, self._call, exc)
         if self._exit_code is not None and not self._timed_out:
             # The read-ahead already has the exit frame: the write failed because the process exited.
             raise SandboxStreamError("failed_precondition", "the PTY process has already exited") from None

@@ -25,6 +25,30 @@ from .secret import Secret, _merge_exec_env_and_secrets
 from .session import AsyncSandboxSessionManager, _is_auth_error
 
 _STDIN_CHUNK = 32 << 10
+# How long a failed stdin write waits for the read pump to take an exit frame the ended call
+# already holds, before mapping the write's own (possibly masked) status.
+_EXIT_FRAME_GRACE_SECONDS = 1.0
+
+
+async def _await_exit_frame(pump_task: asyncio.Task[None], call: Any, exc: BaseException) -> None:
+    """Give the read pump a moment to read the exit frame of a call that has ended.
+
+    A stdin write fails as soon as the call ends, often before the pump has read the
+    frames the broker sent ahead of the status, the exit frame among them.
+    """
+    if pump_task.done():
+        return
+    if not isinstance(exc, require_grpc()[1].AioRpcError):
+        # An InvalidStateError on a call that is still running is a local stdin state error.
+        done_fn = getattr(call, "done", None)
+        if not callable(done_fn):
+            return
+        try:
+            if not done_fn():
+                return
+        except Exception:
+            return
+    await asyncio.wait({pump_task}, timeout=_EXIT_FRAME_GRACE_SECONDS)
 
 
 def _client_exec_deadline(timeout_s: float) -> float:
@@ -500,6 +524,8 @@ class AsyncProcess:
 
     async def _handle_write_error(self, exc: BaseException) -> NoReturn:
         grpc, grpc_aio = require_grpc()
+        if self._returncode is None:
+            await _await_exit_frame(self._pump_task, self._call, exc)
         if self._returncode is not None and not self._timed_out:
             # The pump already has the exit frame: whatever status the failed write left on the call
             # (grpc.aio's "Internal error from Core" included), the process has simply exited.
