@@ -4076,3 +4076,63 @@ __all__ = [
     "tokens",
     "webhooks",
 ]
+
+# Hand-maintained sandbox streaming exports. Kept in one appended block at EOF
+# so SDK regeneration never conflicts with the generated sorted lists above, and
+# omitting DTO names owned by generated API types (SandboxEvent,
+# SandboxConnectToken, SandboxSnapshot, SandboxTunnel — import the high-level
+# streaming dataclasses from `hedra.sandbox_stream` if needed).
+if typing.TYPE_CHECKING:
+    from .sandbox_stream import (
+        AsyncProcess as AsyncProcess,
+        AsyncSandbox as AsyncSandbox,
+        AsyncSandboxesClient as AsyncSandboxesClient,
+        AsyncSandboxFile as AsyncSandboxFile,
+        AsyncSandboxFilesystem as AsyncSandboxFilesystem,
+        CommandResult as CommandResult,
+        FileInfo as FileInfo,
+        FileWatchEvent as FileWatchEvent,
+        Image as Image,
+        LogChunk as LogChunk,
+        Sandbox as Sandbox,
+        SandboxBuildError as SandboxBuildError,
+        Secret as Secret,
+        SyncPortForward as SyncPortForward,
+        SyncProcess as SyncProcess,
+        SyncSandbox as SyncSandbox,
+        SyncSandboxesClient as SyncSandboxesClient,
+        SyncSandboxFile as SyncSandboxFile,
+        SyncSandboxFilesystem as SyncSandboxFilesystem,
+        SyncTTYSession as SyncTTYSession,
+        Volume as Volume,
+        VolumeCommit as VolumeCommit,
+        VolumeFileEntry as VolumeFileEntry,
+    )
+
+_HAND_SANDBOX_EXPORTS: typing.Dict[str, str] = {
+    "AsyncProcess": ".sandbox_stream",
+    "AsyncSandbox": ".sandbox_stream",
+    "AsyncSandboxesClient": ".sandbox_stream",
+    "AsyncSandboxFile": ".sandbox_stream",
+    "AsyncSandboxFilesystem": ".sandbox_stream",
+    "CommandResult": ".sandbox_stream",
+    "FileInfo": ".sandbox_stream",
+    "FileWatchEvent": ".sandbox_stream",
+    "Image": ".sandbox_stream",
+    "LogChunk": ".sandbox_stream",
+    "Sandbox": ".sandbox_stream",
+    "SandboxBuildError": ".sandbox_stream",
+    "Secret": ".sandbox_stream",
+    "SyncPortForward": ".sandbox_stream",
+    "SyncProcess": ".sandbox_stream",
+    "SyncSandbox": ".sandbox_stream",
+    "SyncSandboxesClient": ".sandbox_stream",
+    "SyncSandboxFile": ".sandbox_stream",
+    "SyncSandboxFilesystem": ".sandbox_stream",
+    "SyncTTYSession": ".sandbox_stream",
+    "Volume": ".sandbox_stream",
+    "VolumeCommit": ".sandbox_stream",
+    "VolumeFileEntry": ".sandbox_stream",
+}
+_dynamic_imports.update(_HAND_SANDBOX_EXPORTS)
+__all__.extend(_HAND_SANDBOX_EXPORTS.keys())

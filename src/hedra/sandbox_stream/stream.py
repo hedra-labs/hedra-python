@@ -1,0 +1,2278 @@
+"""Async gRPC ``SessionService`` streaming client: exec, TTY, tar cp, and port-forward."""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import contextlib
+import errno
+import inspect
+import io
+import math
+import os
+import posixpath
+import queue
+import re
+import shutil
+import stat
+import tarfile
+import threading
+import time
+import zlib
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from types import TracebackType
+from typing import IO, TYPE_CHECKING, Any, NoReturn, cast
+
+from ._grpc import require_grpc, require_proto
+from .errors import (
+    SandboxDisconnectedError,
+    SandboxStreamError,
+    SandboxUnreachableError,
+    _FirstRpcStatus,
+    _from_rpc,
+    _from_rpc_parts,
+    _unmask_rpc_error,
+    _unmask_status,
+    _watch_first_status,
+)
+from .filesystem import AsyncSandboxFilesystem
+from .process import (
+    AsyncProcess,
+    _AsyncProcessSpawnContext,
+    _await_exit_frame,
+    _client_exec_deadline,
+    _mark_exec_timeout_unsupported,
+    _timeout_refusal_is_certain,
+)
+from .secret import Secret, _merge_exec_env_and_secrets
+from .session import AsyncSandboxSessionManager, _is_auth_error
+
+if TYPE_CHECKING:
+    import grpc.aio  # type: ignore[import-untyped]
+
+_STDIN_CHUNK = 32 << 10
+_PORT_CHUNK = 32 << 10
+_STDERR_MAX = 64 << 10
+_PROBE_MAX = 4 << 10
+_QUEUE_DEPTH = 16
+# Allow one frame to cross the budget. Include an estimate for the bytes
+# object and its queue slot so tiny frames cannot exhaust memory first.
+_TTY_READ_AHEAD_BYTES = 16 << 20
+_TTY_CHUNK_OVERHEAD = 64
+
+# Tar streaming helper scripts for cp_to / cp_from.
+_UPLOAD_SCRIPT = 'if [ -d "$1" ]; then cd -- "$1" && echo dir; else cd -- "$2" && echo new; fi && exec tar -xf -'
+_UPLOAD_SCRIPT_GZ = (
+    'if [ -d "$1" ]; then cd -- "$1" && mode=dir; else cd -- "$2" && mode=new; fi && '
+    'if command -v gzip >/dev/null 2>&1; then echo "${mode}:gz" && exec tar -xzf -; '
+    'else echo "${mode}:raw" && exec tar -xf -; fi'
+)
+_TOTALS_ANNOUNCED = "[hedra-cp] totals"
+_LOSS_MARKER = "dropped: the broker stopped reading this sandbox's stream"
+_TOTALS_RE = re.compile(rb"Total bytes written: (\d+)")
+_DOWNLOAD_SCRIPT = (
+    "export LC_ALL=C\n"
+    "h=\n"
+    'if [ -L "$1/$2" ]; then if [ -d "$1/$2" ]; then set -- "$1" "$2/."; else h=-h; fi; fi\n'
+    'case "$(tar --version 2>/dev/null)" in\n'
+    f'*GNU*) echo "{_TOTALS_ANNOUNCED}" >&2; '
+    'exec tar -cf - -b 64 --totals $h -C "$1" -- "$2" ;;\n'
+    '*) exec tar -cf - $h -C "$1" -- "$2" ;;\n'
+    "esac"
+)
+_DOWNLOAD_SCRIPT_GZ = (
+    "export LC_ALL=C\n"
+    "h=\n"
+    'if [ -L "$1/$2" ]; then if [ -d "$1/$2" ]; then set -- "$1" "$2/."; else h=-h; fi; fi\n'
+    "gz=0\n"
+    "if command -v gzip >/dev/null 2>&1; then gz=1; fi\n"
+    'case "$(tar --version 2>/dev/null)" in\n'
+    f'*GNU*) echo "{_TOTALS_ANNOUNCED}" >&2; '
+    'if [ "$gz" = 1 ]; then exec tar -cf - -b 64 --totals -z $h -C "$1" -- "$2"; '
+    'else exec tar -cf - -b 64 --totals $h -C "$1" -- "$2"; fi ;;\n'
+    '*) if [ "$gz" = 1 ]; then exec tar -czf - $h -C "$1" -- "$2"; '
+    'else exec tar -cf - $h -C "$1" -- "$2"; fi ;;\n'
+    "esac"
+)
+_ERR_NO_TAR = "the image has no `tar`; `cp` needs GNU tar and `sh` in the image"
+
+OutputCallback = Callable[[bytes], Awaitable[None] | None]
+
+
+def _resolve_workdir(workdir: str | None, cwd: str | None) -> str | None:
+    if workdir is not None and cwd is not None:
+        raise ValueError("specify either 'workdir' or 'cwd', not both")
+    return cwd if cwd is not None else workdir
+
+
+def _resolve_timeout(
+    timeout_seconds: int | None,
+    timeout: int | float | None,
+) -> tuple[int | None, float | None]:
+    """Return ``(proto_timeout_seconds, client_timeout_float)``."""
+    if timeout is not None and timeout_seconds is not None:
+        raise ValueError("specify either 'timeout' or 'timeout_seconds', not both")
+    if timeout is not None:
+        if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout < 0:
+            raise ValueError(f"timeout must be a finite number >= 0, got {timeout!r}")
+        if timeout == 0:
+            return 0, 0.0
+        return max(1, int(math.ceil(float(timeout)))), float(timeout)
+    if timeout_seconds is not None:
+        if isinstance(timeout_seconds, bool) or timeout_seconds < 0:
+            raise ValueError(f"timeout_seconds must be >= 0, got {timeout_seconds!r}")
+        return timeout_seconds, float(timeout_seconds)
+    return None, None
+
+
+@dataclass(frozen=True)
+class ExecResult:
+    """Low-level binary outcome of a command executed over ``AsyncSandboxStream.exec``."""
+
+    exit_code: int
+    stdout: bytes
+    stderr: bytes
+    timed_out: bool = False
+
+    @property
+    def stdout_text(self) -> str:
+        """UTF-8 decoded ``stdout`` (replacing invalid byte sequences)."""
+        return self.stdout.decode("utf-8", errors="replace")
+
+    @property
+    def stderr_text(self) -> str:
+        """UTF-8 decoded ``stderr`` (replacing invalid byte sequences)."""
+        return self.stderr.decode("utf-8", errors="replace")
+
+    @property
+    def ok(self) -> bool:
+        """``True`` when the command exited with status 0 and did not time out."""
+        return self.exit_code == 0 and not self.timed_out
+
+    def raise_for_status(self) -> ExecResult:
+        """Raise ``SandboxStreamError`` if the command failed or timed out, else return ``self``."""
+        if self.ok:
+            return self
+        if self.timed_out:
+            raise SandboxStreamError(
+                "timeout",
+                f"command timed out (exit_code={self.exit_code})",
+                {"exit_code": self.exit_code, "timed_out": True},
+            )
+        detail = self.stderr_text.strip()
+        suffix = f": {detail}" if detail else ""
+        raise SandboxStreamError(
+            "command_failed",
+            f"command exited with code {self.exit_code}{suffix}",
+            {"exit_code": self.exit_code, "timed_out": False},
+        )
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    """Text-first outcome returned by ``AsyncSandbox.exec`` and ``SyncSandbox.exec``."""
+
+    exit_code: int
+    stdout: str
+    stderr: str
+    stdout_bytes: bytes
+    stderr_bytes: bytes
+    timed_out: bool = False
+
+    @classmethod
+    def from_exec_result(cls, result: ExecResult) -> CommandResult:
+        return cls(
+            exit_code=result.exit_code,
+            stdout=result.stdout_text,
+            stderr=result.stderr_text,
+            stdout_bytes=result.stdout,
+            stderr_bytes=result.stderr,
+            timed_out=result.timed_out,
+        )
+
+    @property
+    def ok(self) -> bool:
+        """``True`` when the command exited with status 0 and did not time out."""
+        return self.exit_code == 0 and not self.timed_out
+
+    def raise_for_status(self) -> CommandResult:
+        """Raise ``SandboxStreamError`` if the command failed or timed out, else return ``self``."""
+        if self.ok:
+            return self
+        if self.timed_out:
+            raise SandboxStreamError(
+                "timeout",
+                f"command timed out (exit_code={self.exit_code})",
+                {"exit_code": self.exit_code, "timed_out": True},
+            )
+        detail = self.stderr.strip()
+        suffix = f": {detail}" if detail else ""
+        raise SandboxStreamError(
+            "command_failed",
+            f"command exited with code {self.exit_code}{suffix}",
+            {"exit_code": self.exit_code, "timed_out": False},
+        )
+
+
+@dataclass(frozen=True)
+class LogChunk:
+    """One streamed log chunk returned by ``AsyncSandboxStream.logs(...)``."""
+
+    data: bytes
+    stream: str = "stdout"
+    at: datetime | None = None
+    session_id: str | None = None
+    eof: bool = False
+
+    @property
+    def text(self) -> str:
+        """UTF-8 decoded chunk text (replacing invalid byte sequences)."""
+        return self.data.decode("utf-8", errors="replace")
+
+
+def _pb_stream_name(stream_val: int) -> str:
+    # Proto3 enum wire values: STREAM_STDOUT=1, STREAM_STDERR=2.
+    if stream_val == 2:
+        return "stderr"
+    if stream_val == 1:
+        return "stdout"
+    return "unspecified"
+
+
+def _log_chunk_from_pb(pb: Any) -> LogChunk:
+    at: datetime | None = None
+    if pb.HasField("at"):
+        ts = pb.at
+        at = datetime.fromtimestamp(ts.seconds + ts.nanos / 1_000_000_000.0, tz=timezone.utc)
+    sid = str(pb.session_id) if pb.session_id else None
+    return LogChunk(
+        data=bytes(pb.data),
+        stream=_pb_stream_name(int(pb.stream)),
+        at=at,
+        session_id=sid,
+        eof=bool(pb.eof),
+    )
+
+
+class AsyncTTYSession:
+    """Interactive PTY session opened by ``AsyncSandboxStream.exec_tty``."""
+
+    def __init__(
+        self,
+        call: Any,
+        *,
+        manager: AsyncSandboxSessionManager | None = None,
+        sandbox: str = "",
+        replica: int = 0,
+        token: str | None = None,
+        client_timeout: float | None = None,
+        start_kwargs: dict[str, Any] | None = None,
+        fallback_client_timeout: float | None = None,
+        first_status: _FirstRpcStatus | None = None,
+        confirm_timeout_unsupported: bool = False,
+    ) -> None:
+        self._call = call
+        self._first_status = first_status if first_status is not None else _watch_first_status(call)
+        # See AsyncProcess: the first frame after a fallback retry confirms the `timeout_seconds` refusal.
+        self._confirm_timeout_unsupported = confirm_timeout_unsupported
+        self._manager = manager
+        self._sandbox = sandbox
+        self._replica = replica
+        self._token = token
+        self._client_deadline: float | None = (
+            (time.monotonic() + client_timeout) if client_timeout is not None else None
+        )
+        self._start_kwargs: dict[str, Any] | None = dict(start_kwargs) if start_kwargs is not None else None
+        self._fallback_client_timeout: float | None = fallback_client_timeout
+        self._exit_code: int | None = None
+        self._timed_out: bool = False
+        self._received_any_frame: bool = False
+        self._stdin_closed: bool = False
+        self._any_input_sent: bool = False
+        self._closed: bool = False
+        self._write_lock = asyncio.Lock()
+        # Read ahead while the queue has room. Once full, the pump cannot see the
+        # exit frame until a reader drains output. A late stdin write can then
+        # cause grpc.aio to discard the unread tail, including the exit status.
+        self._output_q: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self._buffered_bytes = 0
+        self._output_drained = asyncio.Event()
+        self._error: SandboxStreamError | None = None
+        self._pump_task: asyncio.Task[None] = asyncio.create_task(self._pump())
+
+    @property
+    def exit_code(self) -> int | None:
+        """Command exit code once the PTY session has exited, else ``None``."""
+        return self._exit_code
+
+    @property
+    def timed_out(self) -> bool:
+        """Whether the supervisor or client-side deadline terminated the command due to timeout."""
+        return self._timed_out
+
+    def _note_start_refusal(self, err: SandboxStreamError) -> SandboxStreamError:
+        """Cache an `unsupported` refusal of `timeout_seconds` that surfaced on a write."""
+        if (
+            err.code == "unsupported"
+            and not self._received_any_frame
+            and self._manager is not None
+            and _timeout_refusal_is_certain(self._start_kwargs)
+        ):
+            _mark_exec_timeout_unsupported(self._manager, self._sandbox, self._replica)
+        return err
+
+    async def _handle_write_error(self, exc: BaseException) -> NoReturn:
+        grpc, grpc_aio = require_grpc()
+        if self._exit_code is None:
+            await _await_exit_frame(self._pump_task, self._call, exc)
+        if self._exit_code is not None and not self._timed_out:
+            # The read-ahead already has the exit frame: the write failed because the process exited.
+            raise SandboxStreamError("failed_precondition", "the PTY process has already exited") from None
+        if isinstance(exc, grpc_aio.AioRpcError):
+            rpc_exc = _unmask_rpc_error(exc, self._first_status)
+            if rpc_exc.code() == grpc.StatusCode.OK:
+                raise SandboxStreamError("failed_precondition", "the PTY process has already exited") from None
+            if not self._received_any_frame and _is_auth_error(rpc_exc) and self._manager is not None:
+                self._manager.invalidate(self._sandbox, self._replica, token=self._token)
+            if self._client_deadline is not None and rpc_exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
+                self._timed_out = True
+                self._exit_code = 124
+            raise self._note_start_refusal(_from_rpc(rpc_exc)) from None
+        if isinstance(exc, asyncio.InvalidStateError):
+            done_fn = getattr(self._call, "done", None)
+            if callable(done_fn):
+                call_done = False
+                with contextlib.suppress(Exception):
+                    call_done = bool(done_fn())
+                if not call_done:
+                    raise SandboxStreamError("failed_precondition", "stdin already closed") from None
+            code = None
+            details = ""
+            trailing = None
+            with contextlib.suppress(Exception):
+                code = await self._call.code()
+            with contextlib.suppress(Exception):
+                details = (await self._call.details()) or ""
+            with contextlib.suppress(Exception):
+                trailing = await self._call.trailing_metadata()
+            code, details, trailing = _unmask_status(code, details, trailing, self._first_status)
+            if code is not None and code != grpc.StatusCode.OK:
+                if (
+                    code == grpc.StatusCode.UNAUTHENTICATED
+                    and not self._received_any_frame
+                    and self._manager is not None
+                ):
+                    self._manager.invalidate(self._sandbox, self._replica, token=self._token)
+                if code == grpc.StatusCode.DEADLINE_EXCEEDED and self._client_deadline is not None:
+                    self._timed_out = True
+                    self._exit_code = 124
+                if self._timed_out and code in (grpc.StatusCode.CANCELLED, grpc.StatusCode.DEADLINE_EXCEEDED):
+                    raise SandboxStreamError("timeout", "the sandbox did not answer within the deadline") from None
+                raise self._note_start_refusal(_from_rpc_parts(code, details, trailing)) from None
+            if self._timed_out or (self._client_deadline is not None and time.monotonic() >= self._client_deadline):
+                self._timed_out = True
+                if self._exit_code is None:
+                    self._exit_code = 124
+                raise SandboxStreamError("timeout", "the sandbox did not answer within the deadline") from None
+            raise SandboxStreamError("failed_precondition", "the PTY process has already exited") from None
+        raise exc
+
+    async def send_stdin(self, data: bytes) -> None:
+        """Send raw input bytes to the PTY."""
+        if isinstance(data, str) or not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError(f"stdin data must be bytes, not {type(data).__name__}")
+        raw = bytes(data)
+        if not raw:
+            return
+        _, grpc_aio = require_grpc()
+        session_pb2, _ = require_proto()
+        async with self._write_lock:
+            if self._stdin_closed:
+                raise SandboxStreamError("failed_precondition", "stdin already closed")
+            if self._exit_code is not None and not self._timed_out:
+                # The exit frame is in, but the call may still accept a write until its status lands.
+                raise SandboxStreamError("failed_precondition", "the PTY process has already exited")
+            self._any_input_sent = True
+            try:
+                for offset in range(0, len(raw), _STDIN_CHUNK):
+                    await self._call.write(session_pb2.ExecClientFrame(stdin=raw[offset : offset + _STDIN_CHUNK]))
+            except (grpc_aio.AioRpcError, asyncio.InvalidStateError) as exc:
+                await self._handle_write_error(exc)
+
+    async def send_eof(self) -> None:
+        """Signal end-of-input on the PTY stream."""
+        _, grpc_aio = require_grpc()
+        session_pb2, _ = require_proto()
+        async with self._write_lock:
+            if self._stdin_closed:
+                return
+            self._stdin_closed = True
+            self._any_input_sent = True
+            try:
+                await self._call.write(session_pb2.ExecClientFrame(stdin_eof=True))
+                await self._call.done_writing()
+            except (grpc_aio.AioRpcError, asyncio.InvalidStateError) as exc:
+                await self._handle_write_error(exc)
+
+    async def resize(self, rows: int, cols: int) -> None:
+        """Resize the remote PTY window."""
+        if rows <= 0 or cols <= 0:
+            raise ValueError("rows and cols must be positive integers")
+        _, grpc_aio = require_grpc()
+        session_pb2, _ = require_proto()
+        async with self._write_lock:
+            if self._stdin_closed:
+                raise SandboxStreamError("failed_precondition", "stdin already closed")
+            self._any_input_sent = True
+            try:
+                await self._call.write(session_pb2.ExecClientFrame(resize=session_pb2.ExecResize(rows=rows, cols=cols)))
+            except (grpc_aio.AioRpcError, asyncio.InvalidStateError) as exc:
+                await self._handle_write_error(exc)
+
+    async def read_output(self) -> AsyncIterator[bytes]:
+        """Yield live output chunks from the PTY until the process exits.
+
+        The background reader buffers up to a 16 MiB budget including estimated
+        per-chunk overhead. When full, it waits for you to consume output. Until
+        then ``exit_code`` can stay unknown after exit, a late stdin write may
+        raise ``exit_status_lost``, and the client timeout still runs. Any session
+        error is raised after the buffered output has been yielded.
+        """
+        while True:
+            chunk = await self._output_q.get()
+            if chunk is None:
+                # Leave the end marker for any other reader of this session.
+                self._end_output()
+                break
+            self._buffered_bytes -= len(chunk) + _TTY_CHUNK_OVERHEAD
+            if self._buffered_bytes < _TTY_READ_AHEAD_BYTES:
+                self._output_drained.set()
+            yield chunk
+        if self._error is not None:
+            raise self._error
+
+    def _end_output(self) -> None:
+        """Leave a sentinel for the next reader, including after early close."""
+        self._output_q.put_nowait(None)
+
+    async def _next_tty_frame(self) -> Any:
+        # Include backpressure in the same deadline as the transport read.
+        while self._buffered_bytes >= _TTY_READ_AHEAD_BYTES:
+            self._output_drained.clear()
+            await self._output_drained.wait()
+        return await self._call.read()
+
+    async def _pump(self) -> None:
+        try:
+            await self._read_frames()
+        except asyncio.CancelledError:
+            raise
+        except SandboxStreamError as exc:
+            self._error = exc
+        except Exception as exc:  # e.g. a custom session minter raising its own error type
+            self._error = SandboxStreamError("internal", f"reading the PTY output failed: {exc!r}")
+        finally:
+            self._end_output()
+
+    async def _read_frames(self) -> None:
+        grpc, grpc_aio = require_grpc()
+        session_pb2, session_pb2_grpc = require_proto()
+        received_exit_code = False
+        dropped_server_timeout = False
+        while True:
+            try:
+                while True:
+                    if self._client_deadline is not None:
+                        remaining = self._client_deadline - time.monotonic()
+                        if remaining <= 0:
+                            self._timed_out = True
+                            self._exit_code = 124
+                            with contextlib.suppress(Exception):
+                                self._call.cancel()
+                            return
+                        try:
+                            frame = await asyncio.wait_for(self._next_tty_frame(), timeout=remaining)
+                        except asyncio.TimeoutError:
+                            self._timed_out = True
+                            self._exit_code = 124
+                            with contextlib.suppress(Exception):
+                                self._call.cancel()
+                            return
+                    else:
+                        frame = await self._next_tty_frame()
+                    if frame == grpc_aio.EOF:
+                        return
+                    self._received_any_frame = True
+                    if self._confirm_timeout_unsupported:
+                        self._confirm_timeout_unsupported = False
+                        _mark_exec_timeout_unsupported(self._manager, self._sandbox, self._replica)
+                    which = frame.WhichOneof("frame")
+                    if which == "data":
+                        chunk = bytes(frame.data.chunk)
+                        if chunk:
+                            self._buffered_bytes += len(chunk) + _TTY_CHUNK_OVERHEAD
+                            self._output_q.put_nowait(chunk)
+                    elif which == "exit_code":
+                        self._exit_code = int(frame.exit_code)
+                        self._timed_out = bool(frame.exit_timed_out)
+                        received_exit_code = True
+                        # Exit frame arrived; drop client deadline so a late EOF never overwrites exit code.
+                        self._client_deadline = None
+            except grpc_aio.AioRpcError as exc:
+                exc = _unmask_rpc_error(exc, self._first_status)
+                if not self._received_any_frame and _is_auth_error(exc) and self._manager is not None:
+                    self._manager.invalidate(self._sandbox, self._replica, token=self._token)
+                if received_exit_code or exc.code() == grpc.StatusCode.OK:
+                    return
+                if self._client_deadline is not None and exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
+                    self._timed_out = True
+                    self._exit_code = 124
+                    return
+                mapped = _from_rpc(exc)
+                if (
+                    mapped.code == "unsupported"
+                    and not dropped_server_timeout
+                    and not self._received_any_frame
+                    and self._start_kwargs is not None
+                    and "timeout_seconds" in self._start_kwargs
+                    and self._manager is not None
+                ):
+                    certain = _timeout_refusal_is_certain(self._start_kwargs)
+                    if certain:
+                        _mark_exec_timeout_unsupported(self._manager, self._sandbox, self._replica)
+                    if not self._any_input_sent and not self._closed:
+                        dropped_server_timeout = True
+                        self._confirm_timeout_unsupported = not certain
+                        retry_kwargs = dict(self._start_kwargs)
+                        retry_kwargs.pop("timeout_seconds", None)
+                        self._start_kwargs = retry_kwargs
+                        fallback_timeout = self._fallback_client_timeout
+                        self._client_deadline = (
+                            (time.monotonic() + fallback_timeout)
+                            if (fallback_timeout is not None and fallback_timeout > 0)
+                            else None
+                        )
+                        if not await self._reconnect_without_timeout(
+                            retry_kwargs, fallback_timeout, session_pb2, session_pb2_grpc
+                        ):
+                            return
+                        continue
+                raise mapped from None
+
+    async def _reconnect_without_timeout(
+        self,
+        retry_kwargs: dict[str, Any],
+        fallback_timeout: float | None,
+        session_pb2: Any,
+        session_pb2_grpc: Any,
+    ) -> bool:
+        """Open a new Exec stream for the `unsupported` fallback.
+
+        Returns False if the session was closed meanwhile, and raises a
+        ``SandboxStreamError`` (never a raw ``grpc.aio.AioRpcError``) if the
+        reconnect fails.
+        """
+        _, grpc_aio = require_grpc()
+        assert self._manager is not None
+        new_first_status: _FirstRpcStatus | None = None
+        try:
+            channel, creds = await self._manager.get_session(self._sandbox, self._replica)
+            if self._closed:
+                return False
+            stub = session_pb2_grpc.SessionServiceStub(channel)
+            call_kwargs: dict[str, Any] = {"metadata": (("authorization", f"Bearer {creds.token}"),)}
+            if fallback_timeout is not None and fallback_timeout > 0:
+                call_kwargs["timeout"] = fallback_timeout
+            new_call = stub.Exec(**call_kwargs)
+            new_first_status = _watch_first_status(new_call)
+            async with self._write_lock:
+                with contextlib.suppress(Exception):
+                    self._call.cancel()
+                self._call = new_call
+                self._first_status = new_first_status
+                self._token = creds.token
+                if self._closed:
+                    with contextlib.suppress(Exception):
+                        new_call.cancel()
+                    return False
+                await new_call.write(session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**retry_kwargs)))
+        except grpc_aio.AioRpcError as exc:
+            raise _from_rpc(_unmask_rpc_error(exc, new_first_status)) from None
+        except (SandboxStreamError, asyncio.CancelledError):
+            raise
+        except Exception as exc:  # e.g. a custom session minter raising its own error type
+            raise SandboxStreamError("internal", f"reconnecting without timeout_seconds failed: {exc!r}") from exc
+        return True
+
+    async def aclose(self) -> None:
+        """Close and cancel the underlying gRPC stream."""
+        if self._closed:
+            return
+        self._closed = True
+        with contextlib.suppress(Exception):
+            self._call.cancel()
+        if not self._pump_task.done():
+            self._pump_task.cancel()
+        # gather (not a suppressed await) so a cancel of aclose() itself still propagates.
+        await asyncio.gather(self._pump_task, return_exceptions=True)
+        # A pump cancelled before its first step never reached its finally: end any reader here.
+        self._end_output()
+
+
+class AsyncPortForward:
+    """Async context manager forwarding a local TCP port to a sandbox port via gRPC."""
+
+    def __init__(
+        self,
+        manager: AsyncSandboxSessionManager,
+        sandbox: str,
+        remote_port: int,
+        *,
+        replica: int = 0,
+        local_host: str = "127.0.0.1",
+        local_port: int = 0,
+    ) -> None:
+        if not (1 <= remote_port <= 65535):
+            raise ValueError(f"remote_port must be between 1 and 65535, got {remote_port}")
+        if not (0 <= local_port <= 65535):
+            raise ValueError(f"local_port must be between 0 and 65535, got {local_port}")
+        self._manager = manager
+        self._sandbox = sandbox
+        self._replica = replica
+        self._remote_port = remote_port
+        self._local_host = local_host
+        self._requested_local_port = local_port
+        self._bound_local_port = local_port
+        self._server: asyncio.AbstractServer | None = None
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._closed = False
+
+    @property
+    def remote_port(self) -> int:
+        return self._remote_port
+
+    @property
+    def local_host(self) -> str:
+        return self._local_host
+
+    @property
+    def local_port(self) -> int:
+        return self._bound_local_port
+
+    @property
+    def address(self) -> tuple[str, int]:
+        return (self._local_host, self._bound_local_port)
+
+    async def start(self) -> AsyncPortForward:
+        """Bind the local TCP listener and begin accepting forwarded connections."""
+        if self._server is not None:
+            return self
+        self._closed = False
+        server = await asyncio.start_server(
+            self._accept_client,
+            host=self._local_host,
+            port=self._requested_local_port,
+        )
+        self._server = server
+        if server.sockets:
+            sockname = server.sockets[0].getsockname()
+            self._local_host = str(sockname[0])
+            self._bound_local_port = int(sockname[1])
+        return self
+
+    def _accept_client(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        if self._closed:
+            writer.close()
+            return
+        task = asyncio.create_task(self._bridge_connection(reader, writer))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _bridge_connection(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        _, grpc_aio = require_grpc()
+        session_pb2, session_pb2_grpc = require_proto()
+        call: Any = None
+        try:
+            stale_token: str | None = None
+            for attempt in range(2):
+                channel, creds = await self._manager.get_session(
+                    self._sandbox,
+                    self._replica,
+                    force_refresh=(attempt > 0),
+                    stale_token=stale_token,
+                )
+                stub = session_pb2_grpc.SessionServiceStub(channel)
+                call = stub.PortForward(metadata=(("authorization", f"Bearer {creds.token}"),))
+                try:
+                    await call.write(session_pb2.PortClientFrame(open=self._remote_port))
+                    relayed_any = await self._pump_bidirectional(reader, writer, call)
+                    if relayed_any is None:
+                        return
+                    return
+                except grpc_aio.AioRpcError as exc:
+                    if attempt == 0 and _is_auth_error(exc):
+                        self._manager.invalidate(self._sandbox, self._replica, token=creds.token)
+                        stale_token = creds.token
+                        with contextlib.suppress(Exception):
+                            call.cancel()
+                        call = None
+                        continue
+                    return
+        except asyncio.CancelledError:
+            if call is not None:
+                with contextlib.suppress(Exception):
+                    call.cancel()
+            raise
+        except Exception:
+            if call is not None:
+                with contextlib.suppress(Exception):
+                    call.cancel()
+        finally:
+            if call is not None:
+                with contextlib.suppress(Exception):
+                    call.cancel()
+            if not writer.is_closing():
+                writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+
+    async def _pump_bidirectional(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        call: Any,
+    ) -> bool:
+        _, grpc_aio = require_grpc()
+        session_pb2, _ = require_proto()
+        transferred = False
+        grpc_error: grpc.aio.AioRpcError | None = None
+
+        async def tcp_to_grpc() -> None:
+            nonlocal transferred
+            try:
+                while True:
+                    chunk = await reader.read(_PORT_CHUNK)
+                    if not chunk:
+                        await call.write(session_pb2.PortClientFrame(eof=True))
+                        await call.done_writing()
+                        return
+                    transferred = True
+                    await call.write(session_pb2.PortClientFrame(data=chunk))
+            except asyncio.CancelledError:
+                raise
+            except (grpc_aio.AioRpcError, asyncio.InvalidStateError, OSError):
+                return
+
+        async def grpc_to_tcp() -> None:
+            nonlocal transferred, grpc_error
+            try:
+                while True:
+                    frame = await call.read()
+                    if frame == grpc_aio.EOF:
+                        break
+                    which = frame.WhichOneof("frame")
+                    if which == "data" and frame.data:
+                        transferred = True
+                        writer.write(bytes(frame.data))
+                        await writer.drain()
+                    elif which == "eof":
+                        break
+            except asyncio.CancelledError:
+                raise
+            except grpc_aio.AioRpcError as exc:
+                grpc_error = exc
+            except OSError:
+                return
+            finally:
+                if (grpc_error is None or transferred) and writer.can_write_eof() and not writer.is_closing():
+                    with contextlib.suppress(OSError, RuntimeError):
+                        writer.write_eof()
+
+        up_task = asyncio.create_task(tcp_to_grpc())
+        down_task = asyncio.create_task(grpc_to_tcp())
+        try:
+            # Wait for the remote->local side to finish; if local->remote finishes first
+            # (half-close), keep draining server output until the server closes or errors.
+            await down_task
+        finally:
+            if not up_task.done():
+                up_task.cancel()
+            if not down_task.done():
+                down_task.cancel()
+            await asyncio.gather(up_task, down_task, return_exceptions=True)
+
+        if grpc_error is not None and not transferred:
+            raise grpc_error
+        return transferred
+
+    async def aclose(self) -> None:
+        """Stop accepting new connections and cancel all active forwarded streams."""
+        self._closed = True
+        server = self._server
+        self._server = None
+        if server is not None:
+            server.close()
+
+        tasks = list(self._tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._tasks.clear()
+
+        if server is not None:
+            await server.wait_closed()
+
+    async def __aenter__(self) -> AsyncPortForward:
+        return await self.start()
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        await self.aclose()
+
+
+# ------------------------------------------------------------------ tar cp helpers
+
+
+def _no_tar(code: int, output: bool) -> bool:
+    """Match ``noTar`` in ``cp.go``: exit 127 or silent exit 2."""
+    return code == 127 or (code == 2 and not output)
+
+
+def _validate_remote(remote: str) -> str:
+    if not remote or not remote.startswith("/"):
+        raise ValueError("remote path must be absolute")
+    if ".." in remote.split("/"):
+        raise ValueError("remote path must not contain '..'")
+    clean = posixpath.normpath(remote)
+    if clean.startswith("//"):
+        clean = "/" + clean.lstrip("/")
+    return clean
+
+
+def _process_umask() -> int:
+    try:
+        with open("/proc/self/status", encoding="ascii", errors="ignore") as f:
+            for line in f:
+                if line.startswith("Umask:"):
+                    return int(line.split(":", 1)[1].strip(), 8)
+    except OSError:
+        pass
+    mask = os.umask(0)
+    os.umask(mask)
+    return mask
+
+
+def _err_reason(err: SandboxStreamError) -> str:
+    return err.message or err.code
+
+
+def _incomplete_error(err: SandboxStreamError, message: str) -> SandboxStreamError:
+    if isinstance(err, SandboxDisconnectedError):
+        return SandboxDisconnectedError(message, details=err.details)
+    if isinstance(err, SandboxUnreachableError):
+        return SandboxUnreachableError(message, details=err.details)
+    return SandboxStreamError(err.code, message, err.details)
+
+
+class _CopyStderr:
+    """Line-oriented stderr parser matching ``copyStderr`` in ``cp.go``."""
+
+    def __init__(self) -> None:
+        self._partial = bytearray()
+        self._kept = bytearray()
+        self.any = False
+        self.gnu = False
+        self.dropped = False
+        self.totals: int | None = None
+
+    def write(self, data: bytes) -> None:
+        if data:
+            self.any = True
+        self._partial.extend(data)
+        while True:
+            idx = self._partial.find(b"\n")
+            if idx < 0:
+                break
+            line = bytes(self._partial[: idx + 1])
+            del self._partial[: idx + 1]
+            self._handle_line(line)
+        if len(self._partial) > _STDERR_MAX:
+            self.flush()
+
+    def flush(self) -> None:
+        if self._partial:
+            line = bytes(self._partial)
+            self._partial.clear()
+            self._handle_line(line)
+
+    def _handle_line(self, line: bytes) -> None:
+        if _TOTALS_ANNOUNCED.encode("ascii") in line:
+            self.gnu = True
+            return
+        match = _TOTALS_RE.search(line)
+        if match is not None:
+            self.totals = int(match.group(1))
+            return
+        if _LOSS_MARKER.encode("ascii") in line:
+            self.dropped = True
+        room = _STDERR_MAX - len(self._kept)
+        if room > 0:
+            self._kept.extend(line[:room])
+
+    def text(self) -> str:
+        self.flush()
+        return self._kept.decode("utf-8", "replace").strip()
+
+
+class _AsyncQueueWriter(io.RawIOBase):
+    """Thread-safe writable stream pushing ``_STDIN_CHUNK`` chunks to an ``asyncio.Queue``."""
+
+    def __init__(
+        self,
+        send_q: asyncio.Queue[bytes | BaseException | None],
+        loop: asyncio.AbstractEventLoop,
+        stop: threading.Event,
+    ) -> None:
+        self._q = send_q
+        self._loop = loop
+        self._stop = stop
+        self._buf = bytearray()
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, b: Any) -> int:
+        view = memoryview(b).cast("B")
+        total = len(view)
+        self._buf.extend(view)
+        while len(self._buf) >= _STDIN_CHUNK:
+            chunk = bytes(self._buf[:_STDIN_CHUNK])
+            del self._buf[:_STDIN_CHUNK]
+            self._put(chunk)
+        return total
+
+    def flush(self) -> None:
+        if self._stop.is_set():
+            self._buf.clear()
+            return
+        if self._buf:
+            chunk = bytes(self._buf)
+            self._buf.clear()
+            self._put(chunk)
+
+    def _put(self, item: bytes | None) -> None:
+        if self._stop.is_set():
+            raise BrokenPipeError("exec stream closed")
+        fut = asyncio.run_coroutine_threadsafe(self._q.put(item), self._loop)
+        while not self._stop.is_set():
+            try:
+                fut.result(timeout=0.05)
+                return
+            except (TimeoutError, concurrent.futures.TimeoutError):
+                continue
+            except Exception as exc:
+                raise BrokenPipeError("exec stream closed") from exc
+        fut.cancel()
+        raise BrokenPipeError("exec stream closed")
+
+
+class _StreamEnded(Exception):
+    """Internal sentinel pushed to ``_QueueReader`` when the exec stream failed."""
+
+
+class _QueueReader(io.RawIOBase):
+    """Readable stream fed by ``on_stdout`` chunks over a bounded thread queue."""
+
+    def __init__(self, recv_q: queue.Queue[bytes | _StreamEnded | None]) -> None:
+        self._q = recv_q
+        self._buf = bytearray()
+        self._eof = False
+
+    def readable(self) -> bool:
+        return True
+
+    def read(self, size: int = -1) -> bytes:
+        if size == 0:
+            return b""
+        if size < 0:
+            chunks = [bytes(self._buf)]
+            self._buf.clear()
+            while not self._eof:
+                item = self._q.get()
+                if item is None:
+                    self._eof = True
+                    break
+                if isinstance(item, _StreamEnded):
+                    self._eof = True
+                    raise item
+                chunks.append(item)
+            return b"".join(chunks)
+        while not self._buf and not self._eof:
+            item = self._q.get()
+            if item is None:
+                self._eof = True
+                break
+            if isinstance(item, _StreamEnded):
+                self._eof = True
+                raise item
+            if item:
+                self._buf.extend(item)
+        if not self._buf:
+            return b""
+        out = bytes(self._buf[:size])
+        del self._buf[:size]
+        return out
+
+    def readinto(self, b: Any) -> int:
+        data = self.read(len(b))
+        n = len(data)
+        b[:n] = data
+        return n
+
+    def drain(self) -> None:
+        self._buf.clear()
+        while not self._eof:
+            item = self._q.get()
+            if item is None or isinstance(item, _StreamEnded):
+                self._eof = True
+
+
+def _tar_filter(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
+    if not (info.isfile() or info.isdir() or info.issym() or info.islnk()):
+        return None
+    info.uid = 0
+    info.gid = 0
+    info.uname = ""
+    info.gname = ""
+    info.mtime = int(info.mtime)
+    return info
+
+
+class _GzipStreamWriter(io.RawIOBase):
+    """Streaming gzip compressor (``level=1``, ``wbits=31``) over a writable stream."""
+
+    def __init__(self, inner: Any, *, level: int = 1) -> None:
+        self._inner = inner
+        self._comp = zlib.compressobj(level=level, method=zlib.DEFLATED, wbits=31)
+        self._finished = False
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, b: Any) -> int:
+        view = memoryview(b).cast("B")
+        if not view:
+            return 0
+        compressed = self._comp.compress(view)
+        if compressed:
+            self._inner.write(compressed)
+        return len(view)
+
+    def finish(self) -> None:
+        if not self._finished:
+            self._finished = True
+            tail = self._comp.flush(zlib.Z_FINISH)
+            if tail:
+                self._inner.write(tail)
+
+
+class _AutoGunzipDecoder:
+    """Streaming auto-detector that transparently gunzips ``\\x1f\\x8b`` streams and tracks raw tar bytes."""
+
+    def __init__(self) -> None:
+        self._header = bytearray()
+        self._mode: str = "pending"
+        self._decomp: Any = None
+        self._nul_trailer = False
+        self.wire_bytes: int = 0
+        self.tar_bytes: int = 0
+
+    def _decompress_gzip(self, data: bytes) -> bytes:
+        assert self._decomp is not None
+        out = bytearray()
+        buf = data
+        while buf:
+            if self._nul_trailer:
+                # bsdtar/libarchive pads its compressed output to the 10240-byte block
+                # size with NULs after the gzip member (GNU gzip ignores them too).
+                if buf.strip(b"\x00"):
+                    raise zlib.error("trailing garbage after gzip stream")
+                break
+            part = self._decomp.decompress(buf)
+            if part:
+                out.extend(part)
+            if self._decomp.eof:
+                buf = self._decomp.unused_data
+                if buf[:1] == b"\x00":
+                    self._nul_trailer = True
+                elif buf:
+                    # Support concatenated multi-member gzip streams.
+                    self._decomp = zlib.decompressobj(wbits=31)
+            else:
+                break
+        return bytes(out)
+
+    def feed(self, chunk: bytes) -> bytes:
+        if not chunk:
+            return b""
+        self.wire_bytes += len(chunk)
+        if self._mode == "pending":
+            self._header.extend(chunk)
+            if len(self._header) < 2:
+                return b""
+            data = bytes(self._header)
+            self._header.clear()
+            if data[:2] == b"\x1f\x8b":
+                self._mode = "gzip"
+                self._decomp = zlib.decompressobj(wbits=31)
+                out = self._decompress_gzip(data)
+                self.tar_bytes += len(out)
+                return out
+            self._mode = "raw"
+            self.tar_bytes += len(data)
+            return data
+        if self._mode == "raw":
+            self.tar_bytes += len(chunk)
+            return chunk
+        out = self._decompress_gzip(chunk)
+        self.tar_bytes += len(out)
+        return out
+
+    def finish(self) -> bytes:
+        if self._mode == "pending":
+            data = bytes(self._header)
+            self._header.clear()
+            self._mode = "raw"
+            self.tar_bytes += len(data)
+            return data
+        if self._mode == "gzip" and self._decomp is not None:
+            tail = bytes(self._decomp.flush())
+            self.tar_bytes += len(tail)
+            if not self._decomp.eof:
+                raise zlib.error("truncated gzip stream")
+            return tail
+        return b""
+
+
+def _write_tar(fileobj: Any, src: str, arcname: str, *, compress: bool = False) -> None:
+    sink: Any = _GzipStreamWriter(fileobj, level=1) if compress else fileobj
+    with tarfile.open(fileobj=sink, mode="w|", dereference=False) as archive:
+        if arcname == ".":
+            for entry in sorted(os.listdir(src)):
+                archive.add(
+                    os.path.join(src, entry),
+                    arcname=entry,
+                    recursive=True,
+                    filter=_tar_filter,
+                )
+        else:
+            archive.add(src, arcname=arcname, recursive=True, filter=_tar_filter)
+    if isinstance(sink, _GzipStreamWriter):
+        sink.finish()
+    fileobj.flush()
+
+
+class _CopyAborted(Exception):
+    """Internal sentinel raised from exec callbacks to cancel the stream."""
+
+
+def _local_target(local_str: str, base: str) -> tuple[str, str]:
+    """Match ``localTarget`` in ``cp.go``."""
+    try:
+        st = os.stat(local_str)
+    except FileNotFoundError:
+        if local_str.endswith(("/", os.sep)) or os.path.basename(local_str) in (".", ".."):
+            raise FileNotFoundError(f"{local_str} is not a directory") from None
+        parent = os.path.dirname(local_str) or "."
+        pst = os.stat(parent)
+        if not stat.S_ISDIR(pst.st_mode):
+            raise NotADirectoryError(f"{local_str}: its parent {parent} is not a directory") from None
+        return parent, os.path.basename(local_str)
+
+    if stat.S_ISDIR(st.st_mode):
+        return local_str, ("." if base == "." else base)
+    if local_str.endswith(("/", os.sep)):
+        raise NotADirectoryError(f"{local_str} is not a directory")
+    abs_local = os.path.abspath(local_str)
+    return os.path.dirname(abs_local), os.path.basename(abs_local)
+
+
+def _has_unsafe_path_component(part: str) -> bool:
+    """Return True if ``part`` could traverse directories or escape root on this platform."""
+    if part == ".." or "\x00" in part:
+        return True
+    if os.sep == "/":
+        # POSIX: '\\' and ':' are ordinary filename bytes.
+        return False
+    if os.sep in part or (os.altsep is not None and os.altsep in part):
+        return True
+    # Windows: drive prefixes ("C:", "C:foo") and NTFS streams ("a:b").
+    return ":" in part or bool(os.path.splitdrive(part)[0])
+
+
+def _local_name(entry: str, base: str, name: str) -> str:
+    """Validate and map a tar archive member path to its destination path."""
+    if entry.startswith("/") or "\x00" in entry or (os.sep != "/" and "\\" in entry):
+        raise SandboxStreamError("invalid_argument", f"unsafe archive member {entry!r}")
+    if any(_has_unsafe_path_component(p) for p in entry.split("/")):
+        raise SandboxStreamError("invalid_argument", f"unsafe archive member {entry!r}")
+    clean = posixpath.normpath(entry)
+    if any(_has_unsafe_path_component(p) for p in clean.split("/")):
+        raise SandboxStreamError("invalid_argument", f"unsafe archive member {entry!r}")
+    if base == ".":
+        if clean == ".":
+            return name
+        return posixpath.join(name, clean)
+    if clean == base:
+        return name
+    prefix = base + "/"
+    if clean.startswith(prefix):
+        return name + clean[len(base) :]
+    raise SandboxStreamError("invalid_argument", f"archive member {entry!r} is outside {base!r}")
+
+
+def _replace_non_dir(path: str) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(st.st_mode):
+        raise SandboxStreamError("invalid_argument", f"{path} is a directory")
+    os.unlink(path)
+
+
+def _mkdir_over(path: str) -> None:
+    try:
+        os.mkdir(path, 0o700)
+        return
+    except FileExistsError:
+        st = os.lstat(path)
+        if not stat.S_ISDIR(st.st_mode):
+            raise SandboxStreamError("invalid_argument", f"{path} exists and is not a directory") from None
+
+
+def _safe_join(root: str, rel_posix: str) -> str:
+    """Resolve ``rel_posix`` under ``root``, rejecting traversal, drive prefixes, and symlink components."""
+    if rel_posix == ".":
+        return root
+    if "\x00" in rel_posix or (os.sep != "/" and "\\" in rel_posix):
+        raise SandboxStreamError("invalid_argument", f"unsafe archive path {rel_posix!r}")
+    parts = [p for p in rel_posix.split("/") if p and p != "."]
+    if any(_has_unsafe_path_component(p) for p in parts):
+        raise SandboxStreamError("invalid_argument", f"unsafe archive path {rel_posix!r}")
+    cur = root
+    for i, part in enumerate(parts):
+        cur = os.path.join(cur, part)
+        if i < len(parts) - 1:
+            try:
+                st = os.lstat(cur)
+            except FileNotFoundError:
+                os.mkdir(cur, 0o700)
+            else:
+                if not stat.S_ISDIR(st.st_mode):
+                    raise SandboxStreamError("invalid_argument", f"cannot traverse non-directory {cur!r}")
+    return cur
+
+
+def _extract_tar(
+    reader: _QueueReader,
+    dest_dir: str,
+    base: str,
+    name: str,
+    *,
+    umask: int,
+    on_member: Callable[[str], None] | None = None,
+) -> None:
+    dest_root = os.path.abspath(dest_dir)
+    pending_dirs: list[tuple[str, int, float]] = []
+    # Symlinks are created after every other member so none can redirect a later write
+    # (target path -> link text; a later member at the same path replaces it).
+    pending_links: dict[str, str] = {}
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+
+    try:
+        with tarfile.open(fileobj=cast(IO[bytes], reader), mode="r|*") as archive:
+            for member in archive:
+                local = _local_name(member.name, base, name)
+                if local == name and not (member.isfile() or member.isdir()):
+                    raise SandboxStreamError(
+                        "invalid_argument",
+                        f"refused {member.name!r}: the copy's top is not a file or a directory",
+                    )
+                if on_member is not None:
+                    on_member(local)
+                target = _safe_join(dest_root, local)
+                pending_links.pop(target, None)
+                mode = (member.mode & 0o777) & ~umask
+                mtime = float(member.mtime)
+
+                if member.isdir():
+                    _mkdir_over(target)
+                    if local != ".":
+                        pending_dirs.append((target, mode, mtime))
+                elif member.isfile():
+                    _replace_non_dir(target)
+                    extracted = archive.extractfile(member)
+                    if extracted is None:
+                        raise SandboxStreamError("internal", f"missing data for {member.name!r}")
+                    fd = os.open(target, open_flags, member.mode & 0o777)
+                    try:
+                        with os.fdopen(fd, "wb") as sink:
+                            shutil.copyfileobj(extracted, sink, _STDIN_CHUNK)
+                    except BaseException:
+                        with contextlib.suppress(OSError):
+                            os.unlink(target)
+                        raise
+                    os.utime(target, (mtime, mtime))
+                elif member.issym():
+                    pending_links[target] = member.linkname
+                elif member.islnk():
+                    link_local = _local_name(member.linkname, base, name)
+                    if name != "." and link_local == name:
+                        raise SandboxStreamError(
+                            "invalid_argument",
+                            f"refused {member.name!r}: a hard link to the copy's top",
+                        )
+                    link_src = _safe_join(dest_root, link_local)
+                    _replace_non_dir(target)
+                    if link_src in pending_links:
+                        # A hard link to a symlink member is another symlink with the same text;
+                        # the symlink itself is not on disk yet.
+                        pending_links[target] = pending_links[link_src]
+                        continue
+                    try:
+                        os.link(link_src, target, follow_symlinks=False)
+                    except FileNotFoundError as exc:
+                        raise SandboxStreamError(
+                            "invalid_argument",
+                            f"refused {member.name!r}: hard link target {member.linkname!r} does not exist",
+                        ) from exc
+                    except OSError as exc:
+                        # Only a target that can't be hard-linked is the archive's fault; anything
+                        # else (ENOSPC, EIO, ...) propagates as it does for regular members.
+                        if os.path.isdir(link_src):
+                            kind = "a directory"
+                        elif exc.errno in (errno.EPERM, errno.EMLINK, errno.EXDEV):
+                            kind = "not linkable"
+                        else:
+                            raise
+                        raise SandboxStreamError(
+                            "invalid_argument",
+                            f"refused {member.name!r}: hard link target {member.linkname!r} is {kind}"
+                            f" ({exc.strerror or exc})",
+                        ) from exc
+    except tarfile.TarError as exc:
+        raise SandboxStreamError("internal", f"corrupt tar stream: {exc}") from exc
+
+    for link_target, linkname in pending_links.items():
+        _replace_non_dir(link_target)
+        os.symlink(linkname, link_target)
+
+    for dir_path, dir_mode, dir_mtime in reversed(pending_dirs):
+        os.chmod(dir_path, dir_mode)
+        os.utime(dir_path, (dir_mtime, dir_mtime))
+
+
+class AsyncSandboxStream:
+    """Async streaming handle bound to one sandbox replica."""
+
+    def __init__(
+        self,
+        manager: AsyncSandboxSessionManager,
+        sandbox: str,
+        *,
+        replica: int = 0,
+    ) -> None:
+        self._manager = manager
+        self._sandbox = sandbox
+        self._replica = replica
+        self._fs: AsyncSandboxFilesystem | None = None
+
+    @property
+    def fs(self) -> AsyncSandboxFilesystem:
+        """Native gRPC ``Fs*`` filesystem client for this sandbox replica."""
+        if self._fs is None:
+            self._fs = AsyncSandboxFilesystem(self._manager, self._sandbox, replica=self._replica)
+        return self._fs
+
+    @property
+    def sandbox(self) -> str:
+        return self._sandbox
+
+    @property
+    def replica(self) -> int:
+        return self._replica
+
+    async def exec(
+        self,
+        argv: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        stdin: str | bytes | AsyncIterable[bytes] | None = None,
+        on_stdout: OutputCallback | None = None,
+        on_stderr: OutputCallback | None = None,
+        workdir: str | None = None,
+        cwd: str | None = None,
+        timeout_seconds: int | None = None,
+        timeout: int | float | None = None,
+        secret_names: Sequence[str] | None = None,
+        secrets: Sequence[Secret | str] | None = None,
+    ) -> ExecResult:
+        """Run ``argv`` inside the sandbox over ``SessionService.Exec``.
+
+        When ``on_stdout`` or ``on_stderr`` is provided, chunks are delivered
+        live to the callback instead of being buffered in
+        ``ExecResult.stdout`` / ``ExecResult.stderr``. ``stdin`` accepts a
+        UTF-8 ``str``, ``bytes``, or an ``AsyncIterable[bytes]``.
+
+        ``workdir`` / ``cwd`` and ``secrets`` / ``secret_names`` need a sandbox
+        broker recent enough to support them. An older broker ignores them
+        and reports no error: the command runs in the image's default directory
+        and without those secrets.
+        """
+        effective_workdir = _resolve_workdir(workdir, cwd)
+        effective_timeout, effective_timeout_float = _resolve_timeout(timeout_seconds, timeout)
+        merged_env, merged_secret_names = _merge_exec_env_and_secrets(env, secret_names, secrets)
+
+        stdin_bytes: bytes | None = None
+        stdin_stream: AsyncIterable[bytes] | None = None
+        if stdin is not None:
+            if isinstance(stdin, str):
+                stdin_bytes = stdin.encode("utf-8")
+            elif isinstance(stdin, (bytes, bytearray, memoryview)):
+                stdin_bytes = bytes(stdin)
+            elif hasattr(stdin, "__aiter__"):
+                stdin_stream = stdin
+            else:
+                raise TypeError(f"stdin must be str, bytes, or an AsyncIterable of bytes, not {type(stdin).__name__}")
+
+        grpc, grpc_aio = require_grpc()
+        session_pb2, session_pb2_grpc = require_proto()
+        is_unsupported_fn = getattr(self._manager, "is_exec_timeout_unsupported", None)
+        timeout_unsupported = (
+            bool(is_unsupported_fn(self._sandbox, self._replica)) if callable(is_unsupported_fn) else False
+        )
+        start_kwargs: dict[str, Any] = {
+            "argv": list(argv),
+            "tty": False,
+            "env": merged_env,
+        }
+        if effective_workdir:
+            start_kwargs["workdir"] = effective_workdir
+        if effective_timeout is not None and effective_timeout > 0 and not timeout_unsupported:
+            start_kwargs["timeout_seconds"] = effective_timeout
+        if merged_secret_names:
+            start_kwargs["secret_names"] = merged_secret_names
+        start_frame = session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**start_kwargs))
+        if effective_timeout_float is not None and effective_timeout_float > 0:
+            client_timeout: float | None = (
+                _client_exec_deadline(effective_timeout_float)
+                if "timeout_seconds" in start_kwargs
+                else effective_timeout_float
+            )
+        else:
+            client_timeout = None
+
+        stale_token: str | None = None
+        auth_retried = False
+        dropped_server_timeout = timeout_unsupported
+        # Set when this attempt retries without `timeout_seconds` after a refusal that may have been
+        # about `workdir` / `secret_names`: the retry's first frame confirms it was the timeout.
+        confirm_timeout_unsupported = False
+        while True:
+            channel, creds = await self._manager.get_session(
+                self._sandbox,
+                self._replica,
+                force_refresh=auth_retried,
+                stale_token=stale_token,
+            )
+            stub = session_pb2_grpc.SessionServiceStub(channel)
+            call_kwargs: dict[str, Any] = {"metadata": (("authorization", f"Bearer {creds.token}"),)}
+            if client_timeout is not None:
+                call_kwargs["timeout"] = client_timeout
+            call = stub.Exec(**call_kwargs)
+            first_status = _watch_first_status(call)
+            client_deadline = (time.monotonic() + client_timeout) if client_timeout is not None else None
+
+            out = bytearray()
+            err = bytearray()
+            exit_code = -1
+            timed_out = False
+            received_any_frame = False
+            received_exit_code = False
+            stdin_error: BaseException | None = None
+
+            async def _send_input(
+                _call: Any = call,
+                _start: Any = start_frame,
+            ) -> None:
+                nonlocal stdin_error
+                try:
+                    await _call.write(_start)
+                    if stdin_bytes is not None:
+                        for offset in range(0, len(stdin_bytes), _STDIN_CHUNK):
+                            if _call.done():
+                                return
+                            await _call.write(
+                                session_pb2.ExecClientFrame(stdin=stdin_bytes[offset : offset + _STDIN_CHUNK])
+                            )
+                    elif stdin_stream is not None:
+                        async for raw_chunk in stdin_stream:
+                            if isinstance(raw_chunk, str) or not isinstance(raw_chunk, (bytes, bytearray, memoryview)):
+                                raise TypeError(f"stdin iterable must yield bytes, not {type(raw_chunk).__name__}")
+                            data = bytes(raw_chunk)
+                            if not data:
+                                continue
+                            for offset in range(0, len(data), _STDIN_CHUNK):
+                                if _call.done():
+                                    return
+                                await _call.write(
+                                    session_pb2.ExecClientFrame(stdin=data[offset : offset + _STDIN_CHUNK])
+                                )
+                    if _call.done():
+                        return
+                    await _call.write(session_pb2.ExecClientFrame(stdin_eof=True))
+                    if _call.done():
+                        return
+                    await _call.done_writing()
+                except asyncio.CancelledError:
+                    raise
+                except (grpc_aio.AioRpcError, asyncio.InvalidStateError):
+                    return
+                except BaseException as exc:
+                    stdin_error = exc
+                    _call.cancel()
+                    return
+
+            writer_task = asyncio.create_task(_send_input())
+            should_retry = False
+            try:
+                while True:
+                    if client_deadline is not None:
+                        remaining = client_deadline - time.monotonic()
+                        if remaining <= 0:
+                            timed_out = True
+                            exit_code = 124
+                            call.cancel()
+                            break
+                        try:
+                            frame = await asyncio.wait_for(call.read(), timeout=remaining)
+                        except asyncio.TimeoutError:
+                            timed_out = True
+                            exit_code = 124
+                            call.cancel()
+                            break
+                    else:
+                        frame = await call.read()
+                    if frame == grpc_aio.EOF:
+                        break
+                    received_any_frame = True
+                    if confirm_timeout_unsupported:
+                        confirm_timeout_unsupported = False
+                        _mark_exec_timeout_unsupported(self._manager, self._sandbox, self._replica)
+                    which = frame.WhichOneof("frame")
+                    if which == "data":
+                        chunk = bytes(frame.data.chunk)
+                        if frame.data.stream == session_pb2.STREAM_STDERR:
+                            if on_stderr is not None:
+                                maybe = on_stderr(chunk)
+                                if inspect.isawaitable(maybe):
+                                    await maybe
+                            else:
+                                err.extend(chunk)
+                        else:
+                            if on_stdout is not None:
+                                maybe = on_stdout(chunk)
+                                if inspect.isawaitable(maybe):
+                                    await maybe
+                            else:
+                                out.extend(chunk)
+                    elif which == "exit_code":
+                        exit_code = int(frame.exit_code)
+                        timed_out = bool(frame.exit_timed_out)
+                        received_exit_code = True
+                        # Exit frame arrived; drop client deadline so a late EOF never overwrites exit code.
+                        client_deadline = None
+            except asyncio.CancelledError:
+                if stdin_error is not None:
+                    raise stdin_error from None
+                call.cancel()
+                raise
+            except grpc_aio.AioRpcError as exc:
+                if stdin_error is not None:
+                    raise stdin_error
+                exc = _unmask_rpc_error(exc, first_status)
+                if received_exit_code or exc.code() == grpc.StatusCode.OK:
+                    pass
+                elif client_deadline is not None and exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
+                    timed_out = True
+                    exit_code = 124
+                else:
+                    if _is_auth_error(exc):
+                        self._manager.invalidate(self._sandbox, self._replica, token=creds.token)
+                        if not auth_retried and not received_any_frame and stdin_stream is None:
+                            stale_token = creds.token
+                            auth_retried = True
+                            should_retry = True
+                        else:
+                            raise _from_rpc(exc) from None
+                    else:
+                        mapped = _from_rpc(exc)
+                        # On older supervisors that reject ExecStart.timeout_seconds with
+                        # `unsupported`, cache the capability refusal and fall back cleanly
+                        # to the exact client-side deadline.
+                        if (
+                            mapped.code == "unsupported"
+                            and not dropped_server_timeout
+                            and not received_any_frame
+                            and "timeout_seconds" in start_kwargs
+                        ):
+                            certain = _timeout_refusal_is_certain(start_kwargs)
+                            if certain:
+                                _mark_exec_timeout_unsupported(self._manager, self._sandbox, self._replica)
+                            if stdin_stream is None:
+                                confirm_timeout_unsupported = not certain
+                                dropped_server_timeout = True
+                                start_kwargs.pop("timeout_seconds", None)
+                                start_frame = session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**start_kwargs))
+                                client_timeout = (
+                                    effective_timeout_float
+                                    if effective_timeout_float is not None and effective_timeout_float > 0
+                                    else None
+                                )
+                                should_retry = True
+                            else:
+                                raise mapped from None
+                        else:
+                            raise mapped from None
+            except BaseException:
+                call.cancel()
+                raise
+            finally:
+                if not writer_task.done():
+                    writer_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await writer_task
+
+            if should_retry:
+                continue
+            if stdin_error is not None:
+                raise stdin_error
+            return ExecResult(
+                exit_code=exit_code,
+                stdout=bytes(out),
+                stderr=bytes(err),
+                timed_out=timed_out,
+            )
+
+    @asynccontextmanager
+    async def exec_tty(
+        self,
+        argv: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        rows: int = 24,
+        cols: int = 80,
+        workdir: str | None = None,
+        cwd: str | None = None,
+        timeout_seconds: int | None = None,
+        timeout: int | float | None = None,
+        secret_names: Sequence[str] | None = None,
+        secrets: Sequence[Secret | str] | None = None,
+    ) -> AsyncIterator[AsyncTTYSession]:
+        """Open an interactive PTY session as an async context manager.
+
+        ``workdir`` / ``cwd`` and ``secrets`` / ``secret_names`` need a sandbox
+        broker recent enough to support them. An older broker ignores them
+        and reports no error: the command runs in the image's default directory
+        and without those secrets.
+        """
+        if rows <= 0 or cols <= 0:
+            raise ValueError("rows and cols must be positive integers")
+        effective_workdir = _resolve_workdir(workdir, cwd)
+        effective_timeout, effective_timeout_float = _resolve_timeout(timeout_seconds, timeout)
+        merged_env, merged_secret_names = _merge_exec_env_and_secrets(env, secret_names, secrets)
+
+        _, grpc_aio = require_grpc()
+        session_pb2, session_pb2_grpc = require_proto()
+        is_unsupported_fn = getattr(self._manager, "is_exec_timeout_unsupported", None)
+        timeout_unsupported = (
+            bool(is_unsupported_fn(self._sandbox, self._replica)) if callable(is_unsupported_fn) else False
+        )
+        start_kwargs: dict[str, Any] = {
+            "argv": list(argv),
+            "tty": True,
+            "env": merged_env,
+            "rows": rows,
+            "cols": cols,
+        }
+        if effective_workdir:
+            start_kwargs["workdir"] = effective_workdir
+        if effective_timeout is not None and effective_timeout > 0 and not timeout_unsupported:
+            start_kwargs["timeout_seconds"] = effective_timeout
+        if merged_secret_names:
+            start_kwargs["secret_names"] = merged_secret_names
+        start_frame = session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**start_kwargs))
+        if effective_timeout_float is not None and effective_timeout_float > 0:
+            client_timeout: float | None = (
+                _client_exec_deadline(effective_timeout_float)
+                if "timeout_seconds" in start_kwargs
+                else effective_timeout_float
+            )
+        else:
+            client_timeout = None
+
+        stale_token: str | None = None
+        auth_retried = False
+        dropped_server_timeout = timeout_unsupported
+        confirm_timeout_unsupported = False
+        session: AsyncTTYSession | None = None
+        while True:
+            channel, creds = await self._manager.get_session(
+                self._sandbox,
+                self._replica,
+                force_refresh=auth_retried,
+                stale_token=stale_token,
+            )
+            stub = session_pb2_grpc.SessionServiceStub(channel)
+            call_kwargs: dict[str, Any] = {"metadata": (("authorization", f"Bearer {creds.token}"),)}
+            if client_timeout is not None:
+                call_kwargs["timeout"] = client_timeout
+            call = stub.Exec(**call_kwargs)
+            first_status = _watch_first_status(call)
+            try:
+                await call.write(start_frame)
+                session = AsyncTTYSession(
+                    call,
+                    first_status=first_status,
+                    manager=self._manager,
+                    sandbox=self._sandbox,
+                    replica=self._replica,
+                    token=creds.token,
+                    client_timeout=client_timeout,
+                    start_kwargs=start_kwargs,
+                    fallback_client_timeout=(
+                        effective_timeout_float
+                        if effective_timeout_float is not None and effective_timeout_float > 0
+                        else None
+                    ),
+                    confirm_timeout_unsupported=confirm_timeout_unsupported,
+                )
+                break
+            except grpc_aio.AioRpcError as exc:
+                exc = _unmask_rpc_error(exc, first_status)
+                with contextlib.suppress(Exception):
+                    call.cancel()
+                if _is_auth_error(exc):
+                    self._manager.invalidate(self._sandbox, self._replica, token=creds.token)
+                    if not auth_retried:
+                        stale_token = creds.token
+                        auth_retried = True
+                        continue
+                    raise _from_rpc(exc) from None
+                mapped = _from_rpc(exc)
+                if mapped.code == "unsupported" and not dropped_server_timeout and "timeout_seconds" in start_kwargs:
+                    if _timeout_refusal_is_certain(start_kwargs):
+                        _mark_exec_timeout_unsupported(self._manager, self._sandbox, self._replica)
+                    else:
+                        confirm_timeout_unsupported = True
+                    dropped_server_timeout = True
+                    start_kwargs.pop("timeout_seconds", None)
+                    start_frame = session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**start_kwargs))
+                    client_timeout = (
+                        effective_timeout_float
+                        if effective_timeout_float is not None and effective_timeout_float > 0
+                        else None
+                    )
+                    continue
+                raise mapped from None
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    call.cancel()
+                raise
+
+        if session is None:
+            raise SandboxStreamError("unauthenticated", "authentication failed after session refresh")
+
+        try:
+            yield session
+        finally:
+            await session.aclose()
+
+    async def cp_to(
+        self,
+        local_path: str | os.PathLike[str],
+        remote_path: str,
+        *,
+        compress: bool = True,
+    ) -> None:
+        """Stream a local file or directory into ``remote_path`` inside the sandbox."""
+        local_str = os.fspath(local_path)
+        abs_local = os.path.abspath(local_str)
+        if os.path.dirname(abs_local) == abs_local:
+            raise ValueError("copy what is under the root, not the root itself")
+
+        # Follow a top-level symlinked source; internal symlinks remain symlinks.
+        src = os.path.realpath(abs_local)
+        st = os.stat(src)
+        if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+            raise ValueError(f"{local_str} is not a file or a directory")
+
+        clean_remote = _validate_remote(remote_path)
+        parent_remote = posixpath.dirname(clean_remote) or "/"
+
+        stripped_local = local_str.rstrip("/" + os.sep) or local_str
+        merge_contents = stripped_local == "." or stripped_local.endswith(("/.", f"{os.sep}."))
+        top_name = "." if merge_contents else os.path.basename(abs_local)
+
+        loop = asyncio.get_running_loop()
+        send_q: asyncio.Queue[bytes | BaseException | None] = asyncio.Queue(maxsize=_QUEUE_DEPTH)
+        stop = threading.Event()
+        stderr = _CopyStderr()
+        writer_err: list[BaseException] = []
+        writer_thread: threading.Thread | None = None
+        writer_started = False
+        bytes_sent = 0
+        probe_buf = bytearray()
+        probed = False
+        probe_err: SandboxStreamError | None = None
+
+        def stop_outgoing() -> None:
+            stop.set()
+            while True:
+                try:
+                    send_q.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+            with contextlib.suppress(asyncio.QueueFull):
+                send_q.put_nowait(None)
+
+        async def stdin_chunks() -> AsyncIterator[bytes]:
+            nonlocal bytes_sent
+            while True:
+                item = await send_q.get()
+                if item is None:
+                    return
+                if isinstance(item, BaseException):
+                    raise item
+                bytes_sent += len(item)
+                yield item
+
+        def on_stdout(chunk: bytes) -> None:
+            nonlocal probed, probe_err, writer_thread, writer_started
+            if probed:
+                return
+            nl = chunk.find(b"\n")
+            if nl >= 0:
+                probe_buf.extend(chunk[:nl])
+                probed = True
+            else:
+                probe_buf.extend(chunk)
+            if len(probe_buf) > _PROBE_MAX:
+                probe_err = SandboxStreamError(
+                    "invalid_argument",
+                    "nothing was copied: the sandbox's sh printed more than the one line it was asked for",
+                )
+                raise _CopyAborted()
+            if not probed:
+                return
+            raw_mode = probe_buf.decode("utf-8", "replace").strip()
+            if ":" in raw_mode:
+                mode, enc = raw_mode.split(":", 1)
+            else:
+                mode, enc = raw_mode, "raw"
+            use_gzip = compress and enc == "gz"
+            if mode == "new":
+                if remote_path.endswith("/"):
+                    probe_err = SandboxStreamError(
+                        "invalid_argument",
+                        f"nothing was copied: {remote_path} is not a directory in the sandbox",
+                    )
+                    raise _CopyAborted()
+                arcname = posixpath.basename(clean_remote)
+            else:
+                arcname = top_name
+
+            def run_writer(target_arcname: str = arcname, gzip_enabled: bool = use_gzip) -> None:
+                qw = _AsyncQueueWriter(send_q, loop, stop)
+                try:
+                    _write_tar(qw, src, target_arcname, compress=gzip_enabled)
+                    qw._put(None)
+                except BrokenPipeError:
+                    pass
+                except BaseException as exc:
+                    writer_err.append(exc)
+                    stop.set()
+
+                    def _deliver_error() -> None:
+                        while True:
+                            try:
+                                send_q.get_nowait()
+                            except asyncio.QueueEmpty:
+                                break
+                        with contextlib.suppress(asyncio.QueueFull):
+                            send_q.put_nowait(exc)
+
+                    with contextlib.suppress(RuntimeError):
+                        loop.call_soon_threadsafe(_deliver_error)
+
+            writer_started = True
+            writer_thread = threading.Thread(target=run_writer, daemon=True)
+            writer_thread.start()
+
+        aborted = False
+        result: ExecResult | None = None
+        exec_err: SandboxStreamError | None = None
+        upload_script = _UPLOAD_SCRIPT_GZ if compress else _UPLOAD_SCRIPT
+        try:
+            result = await self.exec(
+                ["sh", "-c", upload_script, "cp", remote_path, parent_remote],
+                stdin=stdin_chunks(),
+                on_stdout=on_stdout,
+                on_stderr=stderr.write,
+            )
+        except _CopyAborted:
+            aborted = True
+        except SandboxStreamError as exc:
+            exec_err = exc
+        finally:
+            stop_outgoing()
+            if writer_thread is not None:
+                await asyncio.to_thread(writer_thread.join, 10.0)
+
+        if probe_err is not None:
+            raise probe_err
+        if writer_err:
+            raise writer_err[0]
+        if exec_err is not None:
+            if writer_started:
+                prefix = "the copy is incomplete" if bytes_sent > 0 else "nothing was copied"
+                raise _incomplete_error(exec_err, f"{prefix}: {_err_reason(exec_err)}") from exec_err
+            raise exec_err
+        if not aborted and result is not None and result.exit_code != 0:
+            code = result.exit_code
+            if code < 0:
+                raise SandboxStreamError("internal", "the exec stream ended without an exit code")
+            detail = stderr.text()
+            suffix = f": {detail}" if detail else ""
+            if not probed:
+                if _no_tar(code, bool(probe_buf) or stderr.any):
+                    raise SandboxStreamError("invalid_argument", _ERR_NO_TAR)
+                raise SandboxStreamError(
+                    "not_found",
+                    f"nothing was copied: neither {remote_path} nor its parent is a directory "
+                    f"in the sandbox (exit {code}){suffix}",
+                )
+            if code == 127:
+                raise SandboxStreamError("invalid_argument", _ERR_NO_TAR)
+            prefix = "the copy is incomplete" if bytes_sent > 0 else "nothing was copied"
+            raise SandboxStreamError(
+                "invalid_argument",
+                f"{prefix}: tar in the sandbox exited {code}{suffix}",
+            )
+
+    async def cp_from(
+        self,
+        remote_path: str,
+        local_path: str | os.PathLike[str],
+        *,
+        compress: bool = True,
+    ) -> None:
+        """Stream a remote file or directory from ``remote_path`` to ``local_path``."""
+        clean_remote = _validate_remote(remote_path)
+        if clean_remote == "/":
+            raise ValueError("cannot cp_from '/' directly")
+        stripped_remote = remote_path.rstrip("/") or "/"
+        if stripped_remote.endswith("/."):
+            parent, base = clean_remote, "."
+        else:
+            parent = posixpath.dirname(clean_remote) or "/"
+            base = posixpath.basename(clean_remote)
+
+        dest_dir, target_name = _local_target(os.fspath(local_path), base)
+        umask = _process_umask()
+
+        recv_q: queue.Queue[bytes | _StreamEnded | None] = queue.Queue(maxsize=_QUEUE_DEPTH)
+        reader = _QueueReader(recv_q)
+        extract_err: list[BaseException] = []
+        extract_failed = threading.Event()
+        last_member = ""
+
+        def record_member(rel_path: str) -> None:
+            nonlocal last_member
+            last_member = rel_path
+
+        def run_extract() -> None:
+            try:
+                _extract_tar(
+                    reader,
+                    dest_dir,
+                    base,
+                    target_name,
+                    umask=umask,
+                    on_member=record_member,
+                )
+            except _StreamEnded:
+                pass
+            except BaseException as exc:
+                extract_err.append(exc)
+                extract_failed.set()
+            finally:
+                reader.drain()
+
+        extractor = threading.Thread(target=run_extract, daemon=True)
+        extractor.start()
+
+        stderr = _CopyStderr()
+        decoder = _AutoGunzipDecoder()
+        decode_err: SandboxStreamError | None = None
+
+        async def _enqueue(data: bytes) -> None:
+            if not data:
+                return
+            while True:
+                if extract_failed.is_set():
+                    raise _CopyAborted()
+                try:
+                    recv_q.put_nowait(data)
+                    break
+                except queue.Full:
+                    await asyncio.sleep(0.005)
+            if extract_failed.is_set():
+                raise _CopyAborted()
+
+        async def on_stdout(chunk: bytes) -> None:
+            nonlocal decode_err
+            if extract_failed.is_set():
+                raise _CopyAborted()
+            try:
+                decoded = decoder.feed(chunk)
+            except zlib.error as exc:
+                decode_err = SandboxStreamError(
+                    "internal",
+                    f"cp_from {remote_path} incomplete: corrupt gzip stream: {exc}",
+                )
+                raise _CopyAborted() from exc
+            if decoded:
+                await _enqueue(decoded)
+
+        def on_stderr(chunk: bytes) -> None:
+            if extract_failed.is_set():
+                raise _CopyAborted()
+            stderr.write(chunk)
+
+        aborted = False
+        result: ExecResult | None = None
+        exec_err: SandboxStreamError | None = None
+        download_script = _DOWNLOAD_SCRIPT_GZ if compress else _DOWNLOAD_SCRIPT
+        try:
+            result = await self.exec(
+                ["sh", "-c", download_script, "cp", parent, base],
+                on_stdout=on_stdout,
+                on_stderr=on_stderr,
+            )
+            if not aborted and (result is None or result.exit_code == 0):
+                try:
+                    tail = decoder.finish()
+                except zlib.error as exc:
+                    decode_err = SandboxStreamError(
+                        "internal",
+                        f"cp_from {remote_path} incomplete: {exc}",
+                    )
+                else:
+                    if tail and not extract_failed.is_set():
+                        await asyncio.to_thread(recv_q.put, tail)
+        except _CopyAborted:
+            aborted = True
+        except SandboxStreamError as exc:
+            exec_err = exc
+        finally:
+            sentinel: _StreamEnded | None = _StreamEnded() if (exec_err is not None or decode_err is not None) else None
+            await asyncio.to_thread(recv_q.put, sentinel)
+            await asyncio.to_thread(extractor.join)
+
+        stderr.flush()
+
+        def incomplete_msg(reason: str) -> str:
+            if last_member:
+                return f"the copy is incomplete: {reason}; it stopped at {last_member}, which may be partial"
+            return f"nothing was copied: {reason}"
+
+        if aborted and extract_err:
+            raise extract_err[0]
+        if aborted and decode_err is not None:
+            raise decode_err
+        if exec_err is not None:
+            if extract_err:
+                raise extract_err[0]
+            if decoder.wire_bytes == 0 and not stderr.any and not last_member:
+                raise exec_err
+            raise _incomplete_error(exec_err, incomplete_msg(_err_reason(exec_err))) from exec_err
+        if not aborted and result is not None and result.exit_code != 0:
+            code = result.exit_code
+            if code < 0:
+                raise SandboxStreamError("internal", "the exec stream ended without an exit code")
+            detail = stderr.text()
+            suffix = f": {detail}" if detail else ""
+            if _no_tar(code, decoder.wire_bytes > 0 or stderr.any):
+                raise SandboxStreamError("invalid_argument", _ERR_NO_TAR)
+            if not last_member and "no such file" in detail.lower():
+                raise SandboxStreamError(
+                    "not_found",
+                    incomplete_msg(f"tar in the sandbox exited {code}{suffix}"),
+                )
+            raise SandboxStreamError(
+                "invalid_argument",
+                incomplete_msg(f"tar in the sandbox exited {code}{suffix}"),
+            )
+        if not aborted and stderr.dropped:
+            raise SandboxStreamError(
+                "internal",
+                f"cp_from {remote_path} incomplete: the platform dropped part of the stream",
+            )
+        if decode_err is not None:
+            raise decode_err
+        if extract_err:
+            raise extract_err[0]
+        if stderr.gnu:
+            if stderr.totals is None:
+                raise SandboxStreamError(
+                    "internal",
+                    f"cp_from {remote_path} incomplete: tar in the sandbox did not report bytes written",
+                )
+            if stderr.totals != decoder.tar_bytes:
+                raise SandboxStreamError(
+                    "internal",
+                    f"cp_from {remote_path} incomplete: tar in the sandbox wrote {stderr.totals} bytes "
+                    f"and {decoder.tar_bytes} arrived",
+                )
+
+    def spawn(
+        self,
+        argv: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        cwd: str | None = None,
+        timeout_seconds: int | None = None,
+        timeout: int | float | None = None,
+        secret_names: Sequence[str] | None = None,
+        secrets: Sequence[Secret | str] | None = None,
+    ) -> _AsyncProcessSpawnContext:
+        """Spawn a detached live process over ``SessionService.Exec``.
+
+        ``workdir`` / ``cwd`` and ``secrets`` / ``secret_names`` need a sandbox
+        broker recent enough to support them. An older broker ignores them
+        and reports no error: the command runs in the image's default directory
+        and without those secrets.
+        """
+        effective_workdir = _resolve_workdir(workdir, cwd)
+        return _AsyncProcessSpawnContext(
+            AsyncProcess.start(
+                self._manager,
+                self._sandbox,
+                argv,
+                replica=self._replica,
+                env=env,
+                workdir=effective_workdir,
+                timeout_seconds=timeout_seconds,
+                timeout=timeout,
+                secret_names=secret_names,
+                secrets=secrets,
+            )
+        )
+
+    async def logs(
+        self,
+        *,
+        follow: bool = False,
+        since: datetime | None = None,
+    ) -> AsyncIterator[LogChunk]:
+        """Stream sandbox container logs over ``SessionService.Logs``."""
+        _, grpc_aio = require_grpc()
+        session_pb2, session_pb2_grpc = require_proto()
+        req_kwargs: dict[str, Any] = {"follow": bool(follow)}
+        if since is not None:
+            req_kwargs["since"] = (
+                since.replace(tzinfo=timezone.utc) if since.tzinfo is None else since.astimezone(timezone.utc)
+            )
+        req = session_pb2.LogsRequest(**req_kwargs)
+
+        stale_token: str | None = None
+        for attempt in range(2):
+            channel, creds = await self._manager.get_session(
+                self._sandbox,
+                self._replica,
+                force_refresh=(attempt > 0),
+                stale_token=stale_token,
+            )
+            stub = session_pb2_grpc.SessionServiceStub(channel)
+            call = stub.Logs(req, metadata=(("authorization", f"Bearer {creds.token}"),))
+            yielded_any = False
+            try:
+                while True:
+                    chunk_pb = await call.read()
+                    if chunk_pb == grpc_aio.EOF:
+                        return
+                    yielded_any = True
+                    yield _log_chunk_from_pb(chunk_pb)
+            except asyncio.CancelledError:
+                call.cancel()
+                raise
+            except GeneratorExit:
+                call.cancel()
+                return
+            except grpc_aio.AioRpcError as exc:
+                if _is_auth_error(exc):
+                    self._manager.invalidate(self._sandbox, self._replica, token=creds.token)
+                    if attempt == 0 and not yielded_any:
+                        stale_token = creds.token
+                        continue
+                raise _from_rpc(exc) from None
+            finally:
+                with contextlib.suppress(Exception):
+                    call.cancel()
+
+    def port_forward(
+        self,
+        remote_port: int,
+        *,
+        local_host: str = "127.0.0.1",
+        local_port: int = 0,
+    ) -> AsyncPortForward:
+        """Return an ``AsyncPortForward`` context manager forwarding ``remote_port``."""
+        return AsyncPortForward(
+            self._manager,
+            self._sandbox,
+            remote_port,
+            replica=self._replica,
+            local_host=local_host,
+            local_port=local_port,
+        )
+
+
+__all__ = [
+    "AsyncPortForward",
+    "AsyncSandboxStream",
+    "AsyncTTYSession",
+    "CommandResult",
+    "ExecResult",
+    "LogChunk",
+    "OutputCallback",
+]

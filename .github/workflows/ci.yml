@@ -23,7 +23,7 @@ jobs:
         run: |
           curl -sSL https://install.python-poetry.org | python - -y --version 1.5.1
       - name: Install dependencies
-        run: poetry install
+        run: poetry install --extras sandbox
       - name: Compile
         run: poetry run mypy .
   test:
@@ -39,13 +39,29 @@ jobs:
         run: |
           curl -sSL https://install.python-poetry.org | python - -y --version 1.5.1
       - name: Install dependencies
-        run: poetry install
+        run: poetry install --extras sandbox
+      # The sandbox rename tests run their shell scripts under `busybox sh` as well as the
+      # runner's sh, and skip that case when busybox is missing, as it is on the runner image.
+      # Ubuntu's busybox is built without "prefer applets", so `busybox sh` alone runs GNU
+      # `mv`; the tests put a directory of busybox applet links first on PATH
+      # (tests/custom/_sandbox_shells.py). The check below shows the difference.
+      - name: Install busybox
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends busybox
+          applets="$(mktemp -d)"
+          for applet in $(busybox --list); do ln -s "$(command -v busybox)" "$applets/$applet"; done
+          echo "busybox sh, runner PATH: $(busybox sh -c 'mv --version 2>&1 | head -n 1')"
+          echo "busybox sh, applets first: $(PATH="$applets:$PATH" busybox sh -c 'mv --help 2>&1 | head -n 1')"
+          PATH="$applets:$PATH" busybox sh -c 'mv --help 2>&1' | grep -q BusyBox
+          rm -rf "$applets"
 
+      # -rA lists every test's outcome, so the log shows which ran and which skipped.
       - name: Test
-        run: poetry run pytest -rP -n auto .
+        run: poetry run pytest -rA -n auto .
 
       - name: Install aiohttp extra
-        run: poetry install --extras aiohttp
+        run: poetry install --extras "aiohttp sandbox"
 
       - name: Test (aiohttp)
         run: poetry run pytest -rP -n auto -m aiohttp .

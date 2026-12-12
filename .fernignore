@@ -23,6 +23,8 @@ src/hedra/version.py
 # Hand-written client wrapper: reads HEDRA_API_KEY at construction time.
 # BaseHedra/AsyncBaseHedra (base_client.py) regenerate normally.
 src/hedra/client.py
+# Built-in async gRPC SessionService streaming client for sandboxes.
+src/hedra/sandbox_stream/
 
 # NOTE: src/hedra/core/http_client.py is deliberately NOT listed here.
 # It used to be, to hold a one-line fix for `retry-after-ms` parsing (upstream Fern
