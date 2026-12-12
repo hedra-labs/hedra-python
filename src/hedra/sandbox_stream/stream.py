@@ -58,9 +58,10 @@ _PORT_CHUNK = 32 << 10
 _STDERR_MAX = 64 << 10
 _PROBE_MAX = 4 << 10
 _QUEUE_DEPTH = 16
-# Count bytes, not frames. A few KiB of line-sized frames must not stall the
-# exit status behind an unread queue. Allow one extra frame to cross the limit.
+# Allow one frame to cross the budget. Include an estimate for the bytes
+# object and its queue slot so tiny frames cannot exhaust memory first.
 _TTY_READ_AHEAD_BYTES = 16 << 20
+_TTY_CHUNK_OVERHEAD = 64
 
 # Tar streaming helper scripts for cp_to / cp_from.
 _UPLOAD_SCRIPT = 'if [ -d "$1" ]; then cd -- "$1" && echo dir; else cd -- "$2" && echo new; fi && exec tar -xf -'
@@ -293,9 +294,9 @@ class AsyncTTYSession:
         self._any_input_sent: bool = False
         self._closed: bool = False
         self._write_lock = asyncio.Lock()
-        # Frames are read ahead of ``read_output`` (as AsyncProcess's pump does), so the exit frame and
-        # the output before it are already in hand when a later stdin write fails because the
-        # process exited; grpc.aio would otherwise replace the call's status and lose them.
+        # Read ahead while the queue has room. Once full, the pump cannot see the
+        # exit frame until a reader drains output. A late stdin write can then
+        # cause grpc.aio to discard the unread tail, including the exit status.
         self._output_q: asyncio.Queue[bytes | None] = asyncio.Queue()
         self._buffered_bytes = 0
         self._output_drained = asyncio.Event()
@@ -434,9 +435,11 @@ class AsyncTTYSession:
     async def read_output(self) -> AsyncIterator[bytes]:
         """Yield live output chunks from the PTY until the process exits.
 
-        Output is read ahead in the background from the start, so it is kept (with
-        ``exit_code``) even if the process exits before this is called. Raises the
-        session's error, if it ended with one, after the output before it.
+        The background reader buffers up to a 16 MiB budget including estimated
+        per-chunk overhead. When full, it waits for you to consume output. Until
+        then ``exit_code`` can stay unknown after exit, a late stdin write may
+        raise ``exit_status_lost``, and the client timeout still runs. Any session
+        error is raised after the buffered output has been yielded.
         """
         while True:
             chunk = await self._output_q.get()
@@ -444,7 +447,7 @@ class AsyncTTYSession:
                 # Leave the end marker for any other reader of this session.
                 self._end_output()
                 break
-            self._buffered_bytes -= len(chunk)
+            self._buffered_bytes -= len(chunk) + _TTY_CHUNK_OVERHEAD
             if self._buffered_bytes < _TTY_READ_AHEAD_BYTES:
                 self._output_drained.set()
             yield chunk
@@ -510,7 +513,7 @@ class AsyncTTYSession:
                     if which == "data":
                         chunk = bytes(frame.data.chunk)
                         if chunk:
-                            self._buffered_bytes += len(chunk)
+                            self._buffered_bytes += len(chunk) + _TTY_CHUNK_OVERHEAD
                             self._output_q.put_nowait(chunk)
                     elif which == "exit_code":
                         self._exit_code = int(frame.exit_code)

@@ -2257,21 +2257,24 @@ async def test_unread_tty_backpressure_and_close(
     scripted: tuple[list[_ScriptedCall], list[str], Callable[[], AsyncSandboxSessionManager]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("hedra.sandbox_stream.stream._TTY_READ_AHEAD_BYTES", 10)
+    # Five two-byte frames fill the budget including their queue overhead.
+    budget = 5 * (2 + 64)
+    monkeypatch.setattr("hedra.sandbox_stream.stream._TTY_READ_AHEAD_BYTES", budget)
     calls, _dropped, new_manager = scripted
     manager = new_manager()
     flood = _FloodCall(None)
     calls.append(flood)
     try:
         tty = await _start(AsyncSandboxStream(manager, "sb_flood"), "tty")
-        await _until(lambda: tty._buffered_bytes == 10)
+        await _until(lambda: tty._buffered_bytes == budget)
         assert flood.reads == 5
         assert await anext(tty.read_output()) == b"1,"
-        await _until(lambda: tty._buffered_bytes == 10)
+        await _until(lambda: tty._buffered_bytes == budget)
         assert flood.reads == 6
         await asyncio.wait_for(tty.aclose(), timeout=5.0)
         assert tty._pump_task.done()
         assert await asyncio.wait_for(_collect(tty), timeout=5.0) == _numbered(6)[1:]
+        assert tty._buffered_bytes == 0
     finally:
         await manager.aclose()
 
@@ -2280,7 +2283,9 @@ async def test_unread_tty_deadline_still_fires_under_backpressure(
     scripted: tuple[list[_ScriptedCall], list[str], Callable[[], AsyncSandboxSessionManager]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("hedra.sandbox_stream.stream._TTY_READ_AHEAD_BYTES", 10)
+    # Five two-byte frames fill the budget including their queue overhead.
+    budget = 5 * (2 + 64)
+    monkeypatch.setattr("hedra.sandbox_stream.stream._TTY_READ_AHEAD_BYTES", budget)
     calls, _dropped, new_manager = scripted
     manager = new_manager()
     calls.append(_FloodCall(None))
@@ -2306,6 +2311,27 @@ async def test_tty_records_exit_before_slow_readers_drain_many_short_frames(
         assert tty.exit_code == 7
         readers = await asyncio.wait_for(asyncio.gather(_collect(tty), _collect(tty)), 5.0)
         assert sorted(readers[0] + readers[1]) == sorted(_numbered(200))
+        await tty.aclose()
+    finally:
+        await manager.aclose()
+
+
+async def test_two_waiting_tty_readers_both_finish_after_exit(
+    scripted: tuple[list[_ScriptedCall], list[str], Callable[[], AsyncSandboxSessionManager]],
+) -> None:
+    calls, _dropped, new_manager = scripted
+    manager = new_manager()
+    call = _LateExitCall()
+    calls.append(call)
+    try:
+        tty = await _start(AsyncSandboxStream(manager, "sb_readers"), "tty")
+        readers = [asyncio.create_task(_collect(tty)) for _ in range(2)]
+        await _until(lambda: len(call.pending) == 1 and tty._output_q.empty())
+        assert not any(reader.done() for reader in readers)
+        call.write_failed.set()
+        left, right = await asyncio.wait_for(asyncio.gather(*readers), 5.0)
+        assert left + right == [b"out"]
+        assert tty.exit_code == 7
         await tty.aclose()
     finally:
         await manager.aclose()
@@ -2574,6 +2600,8 @@ def test_dockerignore_patterns_buildkit_refuses_raise_and_the_rest_are_kept(tmp_
     # Verdicts of moby/patternmatcher v0.6.1 (Go 1.27) for these cleaned patterns.
     refused = ["x/[", "w[a/", "q[]]z", "*.py[", "a*[", "[a-]", "a\\", "[^]", "logs/*.[ch", "a\\q", "a*{2}", "**/*["]
     accepted = ["x/[a-z]", "k[a-z/]y", "[!x]", "a]b", "[\\]]", "a\\[b", "a{2}", "x|y", "!keep"]
+    accepted.extend([r"*[\x{10FFFF}]", r"*[\x{000010ffff}]", r"*[\x{0}]"])
+    refused.extend([r"*[\x{110000}]", r"*[\x{0000110000}]", r"*[\x{}]"])
     for pattern in refused:
         assert not _buildkit_accepts_pattern(pattern), pattern
     for pattern in accepted:
@@ -2582,7 +2610,7 @@ def test_dockerignore_patterns_buildkit_refuses_raise_and_the_rest_are_kept(tmp_
     ctx = tmp_path / "ctx"
     ctx.mkdir()
     (ctx / "Dockerfile").write_text("FROM scratch\n")
-    for line in ["!", "! ", "!/", "!//", "./!", "! /"]:
+    for line in ["!", "! ", "!/", "!//", "./!", "! /", "/!"]:
         (ctx / ".dockerignore").write_text(f"{line}\n")
         with pytest.raises(ValueError, match="illegal exclusion pattern"):
             _pack_build_context(str(ctx))
@@ -2592,7 +2620,7 @@ def test_dockerignore_patterns_buildkit_refuses_raise_and_the_rest_are_kept(tmp_
             _pack_build_context(str(ctx))
         assert "syntax error in pattern" in str(err.value) and repr(line.strip()) in str(err.value)
 
-    (ctx / ".dockerignore").write_text("\n".join(accepted) + "\n# x/[ in a comment is fine\n")
+    (ctx / ".dockerignore").write_text("\n".join([*accepted, "!./"]) + "\n# x/[ in a comment is fine\n")
     _pack_build_context(str(ctx))
 
 
