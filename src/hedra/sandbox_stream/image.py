@@ -395,7 +395,10 @@ def _re2_escape_end(regex: str, i: int, *, in_class: bool) -> int | None:
         if j < n and regex[j] == "{":
             close = regex.find("}", j)
             digits = regex[j + 1 : close] if close > j else ""
-            return close + 1 if digits and all(d in "0123456789abcdefABCDEF" for d in digits) else None
+            if not digits or not all(d in "0123456789abcdefABCDEF" for d in digits):
+                return None
+            significant = digits.lstrip("0") or "0"
+            return close + 1 if len(significant) <= 6 and int(significant, 16) <= 0x10FFFF else None
         hexes = regex[j : j + 2]
         return j + 2 if len(hexes) == 2 and all(d in "0123456789abcdefABCDEF" for d in hexes) else None
     return None
@@ -543,10 +546,14 @@ def _parse_ignore_patterns(patterns: Sequence[str], *, dockerignore: str | None 
         if raw_line.startswith("#"):
             continue
         line = raw_line.strip()
+        if dockerignore is not None and posixpath.normpath(line).lstrip("/") == "!":
+            raise ValueError(f"{dockerignore}: illegal exclusion pattern {line!r}")
         if not line:
             continue
         negated = line.startswith("!")
         pattern = line[1:].strip() if negated else line
+        if dockerignore is not None and negated and not posixpath.normpath(pattern or "/").lstrip("/"):
+            raise ValueError(f"{dockerignore}: illegal exclusion pattern {line!r}")
         if not pattern:
             continue
         # BuildKit cleans the pattern before it strips the leading "/", so "/../x" means "x".
@@ -719,7 +726,9 @@ def _dockerignore_pattern_matches(rel_posix: str, pattern: str) -> bool:
 
     Patterns are anchored to the build context root, ``*``/``?`` do not cross ``/``,
     ``**`` spans zero or more directories, and matching an ancestor directory
-    also excludes its descendants.
+    also excludes its descendants. Matching uses shell globs. Go regexp
+    constructs such as repetitions, alternation, anchors, POSIX classes
+    and letter escapes may select different files than BuildKit.
     """
     regex = _compile_dockerignore_pattern(pattern)
     if regex.match(rel_posix):

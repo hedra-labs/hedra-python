@@ -79,7 +79,7 @@ from hedra.sandbox_stream._proto import session_pb2, session_pb2_grpc, status_pb
 from hedra.sandbox_stream.errors import _CORE_WRITE_FAILURE_DETAILS, _add_note, _from_rpc, _from_rpc_parts
 from hedra.sandbox_stream.filesystem import _RENAME_SCRIPT, _rename_error_code
 from hedra.sandbox_stream.image import _buildkit_accepts_pattern, _dockerignore_pattern_matches, _pack_build_context
-from hedra.sandbox_stream.stream import _TTY_OUTPUT_DEPTH, _extract_tar
+from hedra.sandbox_stream.stream import _extract_tar
 
 
 def _client(handler: Callable[..., Any], *, max_retries: int = 0) -> AsyncHedra:
@@ -1636,7 +1636,10 @@ class _ExitBeforeInputBroker(session_pb2_grpc.SessionServiceServicer):
 
     async def Exec(self, request_iterator: Any, context: Any) -> AsyncIterator[Any]:
         await request_iterator.__anext__()
-        yield session_pb2.ExecServerFrame(data=session_pb2.ExecData(stream=session_pb2.STREAM_STDOUT, chunk=b"bye"))
+        for _ in range(100):
+            yield session_pb2.ExecServerFrame(
+                data=session_pb2.ExecData(stream=session_pb2.STREAM_STDOUT, chunk=b"x" * 1024)
+            )
         yield session_pb2.ExecServerFrame(exit_code=7)
 
 
@@ -1659,7 +1662,7 @@ async def test_n2_stdin_tty_keeps_output_and_exit_code_when_stdin_follows_the_ex
                 with pytest.raises(SandboxStreamError) as err:
                     await tty.send_stdin(b"too late")
                 assert err.value.code == "failed_precondition", err.value
-                assert b"".join([c async for c in tty.read_output()]) == b"bye"
+                assert b"".join([c async for c in tty.read_output()]) == b"x" * (100 * 1024)
                 assert tty.exit_code == 7
     finally:
         await manager.aclose()
@@ -2142,6 +2145,9 @@ class _LateExitCall(_ScriptedCall):
             session_pb2.ExecServerFrame(exit_code=7),
         ]
 
+    def done(self) -> bool:
+        return self.write_failed.is_set()
+
     async def write(self, frame: Any) -> None:
         self.frames.append(frame)
         if len(self.frames) > 1:
@@ -2160,12 +2166,18 @@ class _LateExitCall(_ScriptedCall):
 
 
 @pytest.mark.parametrize("kind", ["spawn", "tty"])
+@pytest.mark.parametrize("invalid_state", [False, True])
 async def test_n5_exitwrite_a_write_waits_for_an_exit_frame_the_pump_has_not_read_yet(
-    scripted: tuple[list[_ScriptedCall], list[str], Callable[[], AsyncSandboxSessionManager]], kind: str
+    scripted: tuple[list[_ScriptedCall], list[str], Callable[[], AsyncSandboxSessionManager]],
+    kind: str,
+    invalid_state: bool,
 ) -> None:
     calls, _dropped, new_manager = scripted
     manager = new_manager()
-    calls.append(_LateExitCall())
+    call = _LateExitCall()
+    if invalid_state:
+        call.write_error = asyncio.InvalidStateError("RPC already finished")
+    calls.append(call)
     try:
         handle = await _start(AsyncSandboxStream(manager, f"sb_late_exit_{kind}"), kind)
         with pytest.raises(SandboxStreamError) as err:
@@ -2241,56 +2253,59 @@ def _numbered(count: int) -> list[bytes]:
     return [b"%d," % n for n in range(1, count + 1)]
 
 
-async def test_n6_queue_an_unread_tty_stops_reading_once_its_read_ahead_is_full(
+async def test_unread_tty_backpressure_and_close(
     scripted: tuple[list[_ScriptedCall], list[str], Callable[[], AsyncSandboxSessionManager]],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("hedra.sandbox_stream.stream._TTY_READ_AHEAD_BYTES", 10)
     calls, _dropped, new_manager = scripted
     manager = new_manager()
     flood = _FloodCall(None)
     calls.append(flood)
     try:
         tty = await _start(AsyncSandboxStream(manager, "sb_flood"), "tty")
-        await asyncio.sleep(0.3)
-        assert flood.reads <= _TTY_OUTPUT_DEPTH + 1, f"read {flood.reads} frames with nobody reading"
-
-        got: list[bytes] = []
-        async for chunk in tty.read_output():
-            got.append(chunk)
-            if len(got) == 10:
-                break
-        assert got == _numbered(10)
-        await _until(lambda: flood.reads >= _TTY_OUTPUT_DEPTH + 10)
-        await asyncio.sleep(0.1)
-        assert flood.reads <= _TTY_OUTPUT_DEPTH + 11, "the read-ahead must resume only as far as it was drained"
-
-        # aclose() while the pump waits on the full queue: it stops, and readers end.
+        await _until(lambda: tty._buffered_bytes == 10)
+        assert flood.reads == 5
+        assert await anext(tty.read_output()) == b"1,"
+        await _until(lambda: tty._buffered_bytes == 10)
+        assert flood.reads == 6
         await asyncio.wait_for(tty.aclose(), timeout=5.0)
         assert tty._pump_task.done()
-        rest = await asyncio.wait_for(_collect(tty), timeout=5.0)
-        assert len(rest) <= _TTY_OUTPUT_DEPTH
+        assert await asyncio.wait_for(_collect(tty), timeout=5.0) == _numbered(6)[1:]
     finally:
         await manager.aclose()
 
 
-@pytest.mark.parametrize("chunks", [_TTY_OUTPUT_DEPTH, 3 * _TTY_OUTPUT_DEPTH + 5])
-async def test_n6_queue_all_output_and_the_exit_code_arrive_through_a_full_read_ahead(
-    scripted: tuple[list[_ScriptedCall], list[str], Callable[[], AsyncSandboxSessionManager]], chunks: int
+async def test_unread_tty_deadline_still_fires_under_backpressure(
+    scripted: tuple[list[_ScriptedCall], list[str], Callable[[], AsyncSandboxSessionManager]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("hedra.sandbox_stream.stream._TTY_READ_AHEAD_BYTES", 10)
+    calls, _dropped, new_manager = scripted
+    manager = new_manager()
+    calls.append(_FloodCall(None))
+    try:
+        tty = await _start(AsyncSandboxStream(manager, "sb_timeout"), "tty", timeout=1)
+        await asyncio.wait_for(tty._pump_task, 5.0)
+        assert tty.exit_code == 124
+        assert await _collect(tty) == _numbered(5)
+        await tty.aclose()
+    finally:
+        await manager.aclose()
+
+
+async def test_tty_records_exit_before_slow_readers_drain_many_short_frames(
+    scripted: tuple[list[_ScriptedCall], list[str], Callable[[], AsyncSandboxSessionManager]],
 ) -> None:
     calls, _dropped, new_manager = scripted
     manager = new_manager()
-    calls.append(_FloodCall(chunks))
+    calls.append(_FloodCall(200))
     try:
-        tty = await _start(AsyncSandboxStream(manager, f"sb_full_{chunks}"), "tty")
-        if chunks == _TTY_OUTPUT_DEPTH:
-            # The output exactly fills the queue, so the end marker finds no room: the exit frame is
-            # still recorded and readers still stop after the last chunk.
-            await _until(lambda: tty.exit_code == 7)
-            await asyncio.sleep(0.05)
-            assert tty._pump_task.done() and tty._output_q.full()
-        assert await asyncio.wait_for(_collect(tty), timeout=10.0) == _numbered(chunks)
+        tty = await _start(AsyncSandboxStream(manager, "sb_full"), "tty", timeout=5)
+        await asyncio.wait_for(tty._pump_task, 3.0)
         assert tty.exit_code == 7
-        # A second read_output() ends at once, as the first did.
-        assert await asyncio.wait_for(_collect(tty), timeout=5.0) == []
+        readers = await asyncio.wait_for(asyncio.gather(_collect(tty), _collect(tty)), 5.0)
+        assert sorted(readers[0] + readers[1]) == sorted(_numbered(200))
         await tty.aclose()
     finally:
         await manager.aclose()
@@ -2419,6 +2434,38 @@ async def test_n6_fswrite_an_append_that_may_have_written_data_is_not_retried(
         await manager.aclose()
 
 
+class _DelayedStatusCall(_ScriptedCall):
+    def __init__(self, *, hang: bool) -> None:
+        super().__init__(write_error=asyncio.InvalidStateError("RPC already finished"))
+        self.hang = hang
+        self.polls = 0
+
+    async def code(self) -> Any:
+        self.polls += 1
+        if self.hang:
+            await asyncio.Event().wait()
+        return None if self.polls == 1 else grpc.StatusCode.PERMISSION_DENIED
+
+
+@pytest.mark.parametrize("hang", [False, True])
+async def test_fswrite_waits_for_late_refusal_but_bounds_status_read(
+    scripted: tuple[list[_ScriptedCall], list[str], Callable[[], AsyncSandboxSessionManager]],
+    hang: bool,
+) -> None:
+    calls, _dropped, new_manager = scripted
+    manager = new_manager()
+    call = _DelayedStatusCall(hang=hang)
+    calls.append(call)
+    try:
+        fs = AsyncSandboxStream(manager, "sb_status").fs
+        with pytest.raises(SandboxStreamError) as err:
+            await asyncio.wait_for(fs.write_bytes("/data/p.bin", b"payload"), 5)
+        assert err.value.code == ("internal" if hang else "permission_denied")
+        assert call.polls == (1 if hang else 2)
+    finally:
+        await manager.aclose()
+
+
 @pytest.mark.parametrize("status", ["none", "ok"])
 async def test_n6_fswrite_no_status_or_ok_after_a_failed_write_is_reported_as_partly_written(
     scripted: tuple[list[_ScriptedCall], list[str], Callable[[], AsyncSandboxSessionManager]], status: str
@@ -2535,7 +2582,11 @@ def test_dockerignore_patterns_buildkit_refuses_raise_and_the_rest_are_kept(tmp_
     ctx = tmp_path / "ctx"
     ctx.mkdir()
     (ctx / "Dockerfile").write_text("FROM scratch\n")
-    for line in ["x/[", "!w[a/", "  q[]]z  "]:
+    for line in ["!", "! ", "!/", "!//", "./!", "! /"]:
+        (ctx / ".dockerignore").write_text(f"{line}\n")
+        with pytest.raises(ValueError, match="illegal exclusion pattern"):
+            _pack_build_context(str(ctx))
+    for line in ["x/[", "!w[a/", "  q[]]z  ", r"*[\x{110000}]", r"*[\x{FFFFFFFFFFFFFFFFFFFF}]"]:
         (ctx / ".dockerignore").write_text(f"node_modules\n{line}\n")
         with pytest.raises(ValueError) as err:
             _pack_build_context(str(ctx))

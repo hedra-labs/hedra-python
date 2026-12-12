@@ -58,9 +58,9 @@ _PORT_CHUNK = 32 << 10
 _STDERR_MAX = 64 << 10
 _PROBE_MAX = 4 << 10
 _QUEUE_DEPTH = 16
-# Output chunks a TTY reads ahead of `read_output`. Once full, the read pump stops reading, so
-# gRPC flow control holds the producer back rather than the client buffering without bound.
-_TTY_OUTPUT_DEPTH = 64
+# Count bytes, not frames. A few KiB of line-sized frames must not stall the
+# exit status behind an unread queue. Allow one extra frame to cross the limit.
+_TTY_READ_AHEAD_BYTES = 16 << 20
 
 # Tar streaming helper scripts for cp_to / cp_from.
 _UPLOAD_SCRIPT = 'if [ -d "$1" ]; then cd -- "$1" && echo dir; else cd -- "$2" && echo new; fi && exec tar -xf -'
@@ -296,11 +296,9 @@ class AsyncTTYSession:
         # Frames are read ahead of ``read_output`` (as AsyncProcess's pump does), so the exit frame and
         # the output before it are already in hand when a later stdin write fails because the
         # process exited; grpc.aio would otherwise replace the call's status and lose them.
-        # The queue is bounded for backpressure; the exit frame is never queued, so it is recorded
-        # as soon as the pump reads it. `_output_ended` ends readers when a full queue had no room
-        # for the end marker.
-        self._output_q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=_TTY_OUTPUT_DEPTH)
-        self._output_ended: bool = False
+        self._output_q: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self._buffered_bytes = 0
+        self._output_drained = asyncio.Event()
         self._error: SandboxStreamError | None = None
         self._pump_task: asyncio.Task[None] = asyncio.create_task(self._pump())
 
@@ -441,27 +439,28 @@ class AsyncTTYSession:
         session's error, if it ended with one, after the output before it.
         """
         while True:
-            if self._output_ended and self._output_q.empty():
-                break
             chunk = await self._output_q.get()
             if chunk is None:
                 # Leave the end marker for any other reader of this session.
                 self._end_output()
                 break
+            self._buffered_bytes -= len(chunk)
+            if self._buffered_bytes < _TTY_READ_AHEAD_BYTES:
+                self._output_drained.set()
             yield chunk
         if self._error is not None:
             raise self._error
 
     def _end_output(self) -> None:
-        """Mark the output finished and wake any reader waiting on the queue.
+        """Leave a sentinel for the next reader, including after early close."""
+        self._output_q.put_nowait(None)
 
-        Safe to call more than once: readers stop at the first marker and put it back.
-        A full queue has no reader waiting on it, and readers see ``_output_ended``
-        once they drain it.
-        """
-        self._output_ended = True
-        with contextlib.suppress(asyncio.QueueFull):
-            self._output_q.put_nowait(None)
+    async def _next_tty_frame(self) -> Any:
+        # Include backpressure in the same deadline as the transport read.
+        while self._buffered_bytes >= _TTY_READ_AHEAD_BYTES:
+            self._output_drained.clear()
+            await self._output_drained.wait()
+        return await self._call.read()
 
     async def _pump(self) -> None:
         try:
@@ -492,7 +491,7 @@ class AsyncTTYSession:
                                 self._call.cancel()
                             return
                         try:
-                            frame = await asyncio.wait_for(self._call.read(), timeout=remaining)
+                            frame = await asyncio.wait_for(self._next_tty_frame(), timeout=remaining)
                         except asyncio.TimeoutError:
                             self._timed_out = True
                             self._exit_code = 124
@@ -500,7 +499,7 @@ class AsyncTTYSession:
                                 self._call.cancel()
                             return
                     else:
-                        frame = await self._call.read()
+                        frame = await self._next_tty_frame()
                     if frame == grpc_aio.EOF:
                         return
                     self._received_any_frame = True
@@ -511,7 +510,8 @@ class AsyncTTYSession:
                     if which == "data":
                         chunk = bytes(frame.data.chunk)
                         if chunk:
-                            await self._output_q.put(chunk)
+                            self._buffered_bytes += len(chunk)
+                            self._output_q.put_nowait(chunk)
                     elif which == "exit_code":
                         self._exit_code = int(frame.exit_code)
                         self._timed_out = bool(frame.exit_timed_out)
