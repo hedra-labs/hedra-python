@@ -2195,6 +2195,60 @@ async def test_n5_exitwrite_a_write_waits_for_an_exit_frame_the_pump_has_not_rea
         await manager.aclose()
 
 
+@pytest.mark.parametrize("done", ["missing", "raises", "running", "finished"])
+async def test_invalid_state_waits_for_the_exit_pump_only_on_a_finished_call(
+    monkeypatch: pytest.MonkeyPatch, done: str
+) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from hedra.sandbox_stream import process
+
+    call = Mock(spec=[])
+    if done != "missing":
+        call.done = Mock(return_value=done == "finished", side_effect=RuntimeError() if done == "raises" else None)
+    pump = Mock()
+    pump.done.return_value = False
+    wait = AsyncMock()
+    monkeypatch.setattr(process.asyncio, "wait", wait)
+    await process._await_exit_frame(pump, call, asyncio.InvalidStateError())
+    if done == "finished":
+        wait.assert_awaited_once_with({pump}, timeout=process._EXIT_FRAME_GRACE_SECONDS)
+    else:
+        wait.assert_not_awaited()
+
+
+async def test_fs_write_retries_an_unavailable_status_until_the_broker_answers() -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from hedra.sandbox_stream.filesystem import AsyncSandboxFilesystem
+
+    call = Mock()
+    call.code = AsyncMock(side_effect=[None, grpc.StatusCode.PERMISSION_DENIED])
+    call.details = AsyncMock(side_effect=["", "policy"])
+    call.trailing_metadata = AsyncMock(return_value=())
+    result = await AsyncSandboxFilesystem._settled_write_status(call, asyncio.InvalidStateError(), None)
+    assert result == (grpc.StatusCode.PERMISSION_DENIED, "policy", ())
+    assert call.code.await_count == 2
+
+
+async def test_fs_write_status_read_cancels_a_stuck_broker_at_its_deadline() -> None:
+    from hedra.sandbox_stream.filesystem import AsyncSandboxFilesystem
+
+    cancelled = asyncio.Event()
+
+    class Call:
+        async def code(self) -> None:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+    # The outer bound also makes a regression that drops the inner timeout fail promptly.
+    result = await asyncio.wait_for(AsyncSandboxFilesystem._read_call_status(Call(), 0.02), timeout=2)
+    assert result == (None, "", None)
+    assert cancelled.is_set()
+
+
 async def _collect(tty: Any) -> list[bytes]:
     return [chunk async for chunk in tty.read_output()]
 
@@ -2517,15 +2571,15 @@ async def test_n6_fswrite_no_status_or_ok_after_a_failed_write_is_reported_as_pa
 
 
 def _slow_mv(bin_dir: Path, mark: Path, step: str, real_mv: list[str]) -> str:
-    """An ``mv`` whose first call for ``step`` (the staging or the final move) stalls for 1 s, then moves."""
+    """An ``mv`` whose first call for ``step`` (the staging or final move) stalls before completing or failing."""
     bin_dir.mkdir()
-    match = "*:*.hedra-rename-*" if step == "staging" else "*.hedra-rename-*:*"
+    match = "*:*.hedra-rename-*" if step != "final" else "*.hedra-rename-*:*"
     script = bin_dir / "mv"
     script.write_text(
         "#!/bin/sh\n"
         f'if [ ! -e "$MARK" ]; then case "$3:$4" in {match}) : > "$MARK"; : > "$MARK.ready"; sleep 1 ;; esac; fi\n'
-        f'{" ".join(real_mv)} "$@"; rc=$?\n'
-        'if [ -e "$MARK.ready" ]; then : > "$MARK.done"; fi\n'
+        + ("rc=1\n" if step == "not-moved" else f'{" ".join(real_mv)} "$@"; rc=$?\n')
+        + 'if [ -e "$MARK.ready" ]; then : > "$MARK.done"; fi\n'
         "exit $rc\n"
     )
     script.chmod(0o755)
@@ -2543,7 +2597,7 @@ def _slow_mv(bin_dir: Path, mark: Path, step: str, real_mv: list[str]) -> str:
         ),
     ],
 )
-@pytest.mark.parametrize("step", ["staging", "final"])
+@pytest.mark.parametrize("step", ["not-moved", "staging", "final"])
 def test_n6_trap_sigterm_during_either_step_restores_both_paths_or_completes(
     tmp_path: Path, shell: list[str], step: str
 ) -> None:
@@ -2576,7 +2630,7 @@ def test_n6_trap_sigterm_during_either_step_restores_both_paths_or_completes(
     while not (tmp_path / "mark.done").exists():
         assert time.monotonic() < deadline + 10.0, "the slowed mv never finished"
         time.sleep(0.01)
-    if step == "staging":
+    if step != "final":
         assert rc == 1
         _assert_both_paths_back(work, src, link, real)
     else:
