@@ -2793,3 +2793,19 @@ async def test_a_write_after_the_exit_frame_is_refused_even_if_the_call_accepts_
         await _close(handle, kind)
     finally:
         await manager.aclose()
+
+
+async def test_two_tty_readers_share_output_and_both_observe_eof(
+    scripted: tuple[list[_ScriptedCall], list[str], Callable[[], AsyncSandboxSessionManager]],
+) -> None:
+    calls, _dropped, new_manager = scripted
+    manager = new_manager()
+    calls.append(_FloodCall(32))
+    try:
+        tty = await _start(AsyncSandboxStream(manager, "sb_two_readers"), "tty")
+        left, right = await asyncio.wait_for(asyncio.gather(_collect(tty), _collect(tty)), timeout=5.0)
+        assert sorted(left + right) == sorted(_numbered(32))
+        assert tty.exit_code == 7
+        assert tty._buffered_bytes == 0
+    finally:
+        await manager.aclose()
