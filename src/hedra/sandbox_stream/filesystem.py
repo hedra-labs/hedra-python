@@ -171,6 +171,7 @@ class AsyncSandboxFile:
         # Write state
         self._write_buf = bytearray()
         self._flushed_once = False
+        self._flush_failed = False
         self._flush_lock = asyncio.Lock()
         self._append_error: BaseException | None = None
 
@@ -272,6 +273,7 @@ class AsyncSandboxFile:
                     append=use_append,
                 )
             except BaseException as exc:
+                self._flush_failed = True
                 if use_append and getattr(exc, "_hedra_write_sent_data", True):
                     # An interrupted or failed append after data started sending may have written
                     # part of payload on the broker; never silently succeed or blindly re-append.
@@ -287,6 +289,7 @@ class AsyncSandboxFile:
                 raise
             del self._write_buf[: len(payload)]
             self._flushed_once = True
+            self._flush_failed = False
 
     async def aclose(self) -> None:
         """Flush pending writes (if any) and close the file handle."""
@@ -309,7 +312,9 @@ class AsyncSandboxFile:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        if exc_type is not None:
+        if exc_type is not None and (
+            self._flush_failed or self._append_error is not None or not issubclass(exc_type, Exception)
+        ):
             self._closed = True
             return
         await self.aclose()

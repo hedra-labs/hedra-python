@@ -1075,11 +1075,13 @@ def test_extract_tar_inode_check_does_not_unlink_replacement_file(
 
     dest = tmp_path / "out"
     dest.mkdir()
-    target = dest / "data.bin"
+    target = dest / "pkg" / "data.bin"
 
     def replace_and_fail(_fsrc: Any, _fdst: Any, _length: int = 0) -> None:
-        # Simulate a retry atomically replacing target with a brand-new inode while old copy fails
-        tmp_new = dest / "data.bin.new"
+        # _extract_tar has already created dest/pkg/data.bin; simulate a retry atomically
+        # replacing that exact path with a brand-new inode while the old copy fails.
+        assert target.exists()
+        tmp_new = target.parent / "data.bin.new"
         tmp_new.write_bytes(b"fresh-retry-content")
         os.replace(tmp_new, target)
         raise OSError("simulated stream failure")
@@ -1648,3 +1650,277 @@ async def test_b14_write_error_cancelled_after_timeout_and_dotenv_trailing_chars
     with pytest.raises(ValueError) as trail_err:
         Secret.from_dotenv(bad_trail)
     assert "top-secret-val" not in str(trail_err.value)
+
+
+# ------------------------------------------------------------------ 20. P10-cpjoinr: double-cancel stops extractor before utime and buffered next members
+
+
+async def test_p10_cpjoinr_double_cancel_stops_extractor_before_next_member_and_utime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hedra.sandbox_stream import stream as stream_mod
+
+    # Build a 2-member tar small enough that both members sit in tarfile / _QueueReader buffers together.
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w|") as tf:
+        for name, data in (("pkg/a.txt", b"v1-a"), ("pkg/b.txt", b"v1-b")):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    full_tar = tar_buf.getvalue()
+
+    async def mint(_sb: str, _rep: int) -> SessionCredentials:
+        return SessionCredentials(
+            token="tok-cpjoinr",
+            broker_url="127.0.0.1:1",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+    manager = AsyncSandboxSessionManager(mint, insecure=True)
+    stream = AsyncSandboxStream(manager, "sb_cpjoinr")
+
+    entered_first_copy = threading.Event()
+    release_first_copy = threading.Event()
+    extractor_done = threading.Event()
+    utime_calls: list[str] = []
+    orig_copy = stream_mod.shutil.copyfileobj
+    orig_utime = stream_mod.os.utime
+    orig_extract_tar = stream_mod._extract_tar
+
+    def slow_copy(fsrc: Any, fdst: Any, length: int = 0) -> None:
+        entered_first_copy.set()
+        release_first_copy.wait(timeout=5.0)
+        orig_copy(fsrc, fdst, length)
+
+    def tracked_utime(path: Any, times: Any = None, **kwargs: Any) -> None:
+        utime_calls.append(os.fspath(path))
+        orig_utime(path, times, **kwargs)
+
+    def tracked_extract_tar(*args: Any, **kwargs: Any) -> None:
+        try:
+            orig_extract_tar(*args, **kwargs)
+        finally:
+            extractor_done.set()
+
+    monkeypatch.setattr(stream_mod.shutil, "copyfileobj", slow_copy)
+    monkeypatch.setattr(stream_mod.os, "utime", tracked_utime)
+    monkeypatch.setattr(stream_mod, "_extract_tar", tracked_extract_tar)
+
+    async def fake_exec(
+        argv: Any,
+        *,
+        on_stdout: Any = None,
+        on_stderr: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        assert on_stdout is not None
+        await on_stdout(full_tar)
+        await asyncio.sleep(60.0)
+
+    stream.exec = fake_exec  # type: ignore[method-assign]
+    dest = tmp_path / "dest"
+    cp_task = asyncio.create_task(stream.cp_from("/pkg", dest, compress=False))
+
+    for _ in range(100):
+        if entered_first_copy.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert entered_first_copy.is_set()
+
+    # First cancel enters cp_from's finally -> sets cancel_extract -> awaits to_thread(extractor.join)
+    cp_task.cancel()
+    await asyncio.sleep(0.05)
+    assert not cp_task.done()
+
+    # Second cancel abandons await asyncio.to_thread(extractor.join) while extractor thread is still alive
+    cp_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(cp_task, timeout=5.0)
+    assert not extractor_done.is_set()
+
+    # Simulate a successful retry writing v2 to dest/b.txt before the abandoned extractor resumes
+    retry_b = dest / "b.txt"
+    retry_b.write_bytes(b"v2-retry")
+
+    release_first_copy.set()
+    assert await asyncio.to_thread(extractor_done.wait, 5.0)
+
+    # Abandoned extractor must have stopped before os.utime on a.txt and before extracting buffered b.txt!
+    assert retry_b.read_bytes() == b"v2-retry"
+    assert not any(p.endswith("a.txt") for p in utime_calls)
+
+
+# ------------------------------------------------------------------ 21. P11-b8: flush on normal body exception, skip on failed flush or CancelledError
+
+
+async def test_p11_b8_file_flushes_on_normal_exception_and_skips_on_failed_flush_or_cancel(
+    tmp_path: Path,
+) -> None:
+    from hedra.sandbox_stream.sync import SyncSandboxFile
+
+    servicer = _StrictFsWriteBroker(tmp_path)
+    server = grpc.aio.server()
+    session_pb2_grpc.add_SessionServiceServicer_to_server(servicer, server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+    addr = f"127.0.0.1:{port}"
+
+    async def mint(_sb: str, _rep: int) -> SessionCredentials:
+        return SessionCredentials(
+            token="tok-p11b8",
+            broker_url=addr,
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+    manager = AsyncSandboxSessionManager(mint, insecure=True)
+    real_fs = AsyncSandboxFilesystem(manager, "sb_p11b8")
+    runner = _SyncLoopRunner()
+    try:
+        # 1. Async: normal body exception (no prior failed flush) flushes buffered writes like open()
+        await real_fs.write_bytes("/x.bin", b"OLD")
+        with pytest.raises(RuntimeError, match="body boom"):
+            async with real_fs.open("/x.bin", "wb") as f:
+                await f.write(b"NEW")
+                raise RuntimeError("body boom")
+        assert (tmp_path / "x.bin").read_bytes() == b"NEW"
+
+        # 2. Async: mid-loop flush + trailing write + normal exception flushes trailing write ("ONETWO")
+        with pytest.raises(RuntimeError, match="late boom"):
+            async with real_fs.open("/y.bin", "wb") as f2:
+                await f2.write(b"ONE")
+                await f2.flush()
+                await f2.write(b"TWO")
+                raise RuntimeError("late boom")
+        assert (tmp_path / "y.bin").read_bytes() == b"ONETWO"
+
+        # 3. Sync: SyncSandboxFile.__exit__ also flushes on normal exception (no prior failed flush)
+        await real_fs.write_bytes("/z.bin", b"OLD")
+
+        def run_sync_exc() -> None:
+            sync_mgr = AsyncSandboxSessionManager(mint, insecure=True)
+            sync_real_fs = AsyncSandboxFilesystem(sync_mgr, "sb_p11b8_sync")
+            try:
+                inner = runner.run(sync_real_fs.open("/z.bin", "wb").__aenter__())
+                with pytest.raises(RuntimeError, match="sync boom"):
+                    with SyncSandboxFile(runner, inner) as sf:
+                        sf.write(b"SYNC_NEW")
+                        raise RuntimeError("sync boom")
+            finally:
+                runner.run(sync_mgr.aclose())
+
+        await asyncio.to_thread(run_sync_exc)
+        assert (tmp_path / "z.bin").read_bytes() == b"SYNC_NEW"
+
+        # 4. Async: CancelledError (BaseException, not Exception) skips flush
+        await real_fs.write_bytes("/cancel.bin", b"KEEP")
+        with pytest.raises(asyncio.CancelledError):
+            async with real_fs.open("/cancel.bin", "wb") as fc:
+                await fc.write(b"UNCOMMITTED")
+                raise asyncio.CancelledError()
+        assert (tmp_path / "cancel.bin").read_bytes() == b"KEEP"
+        assert fc.closed is True
+    finally:
+        await asyncio.to_thread(runner.close)
+        await manager.aclose()
+        await server.stop(grace=0)
+
+
+# ------------------------------------------------------------------ 22. P11-b13: dropping/closing Hedra(sandbox_async_client=a) preserves active streams on a
+
+
+class _SlowStreamExecBroker(session_pb2_grpc.SessionServiceServicer):
+    async def Exec(self, request_iterator: Any, context: Any) -> Any:
+        async for frame in request_iterator:
+            if frame.WhichOneof("frame") == "start":
+                break
+        for i in range(10):
+            yield session_pb2.ExecServerFrame(
+                data=session_pb2.ExecData(stream=session_pb2.STREAM_STDOUT, chunk=f"c{i}\n".encode())
+            )
+            await asyncio.sleep(0.02)
+        yield session_pb2.ExecServerFrame(exit_code=0)
+
+
+async def test_p11_b13_external_sandbox_async_client_streams_survive_sync_wrapper_gc_and_close() -> None:
+    server = grpc.aio.server()
+    session_pb2_grpc.add_SessionServiceServicer_to_server(_SlowStreamExecBroker(), server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+    addr = f"127.0.0.1:{port}"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/sandboxes/sb_ext_live/session"):
+            return httpx.Response(
+                200,
+                json={
+                    "token": "tok-ext-live",
+                    "broker_url": addr,
+                    "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
+                },
+            )
+        if request.url.path.endswith("/sandboxes/sb_ext_live"):
+            return httpx.Response(200, json={"id": "sb_ext_live", "status": "active"})
+        return httpx.Response(404, json={"error": {"code": "not_found", "message": "not found"}})
+
+    ext_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    ext_async = AsyncHedra(
+        api_key="sk_ext_live",
+        base_url="https://api.hedra.test/v3",
+        httpx_client=ext_http,
+        sandbox_broker_insecure=True,
+    )
+    sb_async = AsyncSandbox(ext_async, {"id": "sb_ext_live", "status": "active"})
+    try:
+        chunks: list[bytes] = []
+        got_two = asyncio.Event()
+
+        def on_stdout(chunk: bytes) -> None:
+            chunks.append(chunk)
+            if len(chunks) >= 2:
+                got_two.set()
+
+        exec_task = asyncio.create_task(sb_async.exec(["stream10"], on_stdout=on_stdout))
+        await asyncio.wait_for(got_two.wait(), timeout=5.0)
+
+        # Create sync wrapper over ext_async, warm its runner thread with a sync call, then GC it!
+        def warm_and_gc_wrapper() -> threading.Thread:
+            h = Hedra(
+                api_key="sk_ext_live",
+                base_url="https://api.hedra.test/v3",
+                sandbox_async_client=ext_async,
+            )
+            runner, _ = h._get_sandbox_sync_bridge()
+            assert runner.run(asyncio.sleep(0, result="warm")) == "warm"
+            bg = runner._thread
+            assert bg is not None and bg.is_alive()
+            del h
+            gc.collect()
+            bg.join(timeout=5.0)
+            return bg
+
+        bg_thread = await asyncio.to_thread(warm_and_gc_wrapper)
+        assert not bg_thread.is_alive(), "sync wrapper background thread leaked after GC"
+
+        # Also test explicit close_sandbox_streams() on a second wrapper while exec_task is still running
+        def warm_and_close_wrapper() -> None:
+            h2 = Hedra(
+                api_key="sk_ext_live",
+                base_url="https://api.hedra.test/v3",
+                sandbox_async_client=ext_async,
+            )
+            runner2, _ = h2._get_sandbox_sync_bridge()
+            assert runner2.run(asyncio.sleep(0, result="warm2")) == "warm2"
+            h2.close_sandbox_streams()
+
+        await asyncio.to_thread(warm_and_close_wrapper)
+
+        # Caller's active async exec on ext_async MUST finish all 10 chunks undisturbed!
+        res = await asyncio.wait_for(exec_task, timeout=5.0)
+        assert res.exit_code == 0
+        assert len(chunks) == 10
+        assert ext_async._sandbox_session_manager is not None
+        assert not ext_http.is_closed
+    finally:
+        await ext_async.aclose_sandbox_streams()
+        await ext_http.aclose()
+        await server.stop(grace=0)

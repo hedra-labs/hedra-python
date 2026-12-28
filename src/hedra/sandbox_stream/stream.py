@@ -1369,6 +1369,7 @@ def _extract_tar(
     *,
     umask: int,
     on_member: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> None:
     dest_root = os.path.abspath(dest_dir)
     pending_dirs: list[tuple[str, int, float]] = []
@@ -1377,9 +1378,14 @@ def _extract_tar(
     pending_links: dict[str, str] = {}
     open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
 
+    def _check_cancelled() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise _StreamEnded()
+
     try:
         with tarfile.open(fileobj=cast(IO[bytes], reader), mode="r|*") as archive:
             for member in archive:
+                _check_cancelled()
                 local = _local_name(member.name, base, name)
                 if local == name and not (member.isfile() or member.isdir()):
                     raise SandboxStreamError(
@@ -1413,6 +1419,7 @@ def _extract_tar(
                             if cur_stat.st_dev == fd_stat.st_dev and cur_stat.st_ino == fd_stat.st_ino:
                                 os.unlink(target)
                         raise
+                    _check_cancelled()
                     os.utime(target, (mtime, mtime))
                 elif member.issym():
                     pending_links[target] = member.linkname
@@ -1454,11 +1461,14 @@ def _extract_tar(
     except tarfile.TarError as exc:
         raise SandboxStreamError("internal", f"corrupt tar stream: {exc}") from exc
 
+    _check_cancelled()
     for link_target, linkname in pending_links.items():
+        _check_cancelled()
         _replace_non_dir(link_target)
         os.symlink(linkname, link_target)
 
     for dir_path, dir_mode, dir_mtime in reversed(pending_dirs):
+        _check_cancelled()
         os.chmod(dir_path, dir_mode)
         os.utime(dir_path, (dir_mtime, dir_mtime))
 
@@ -2086,6 +2096,7 @@ class AsyncSandboxStream:
         reader = _QueueReader(recv_q)
         extract_err: list[BaseException] = []
         extract_failed = threading.Event()
+        cancel_extract = threading.Event()
         last_member = ""
 
         def record_member(rel_path: str) -> None:
@@ -2101,6 +2112,7 @@ class AsyncSandboxStream:
                     target_name,
                     umask=umask,
                     on_member=record_member,
+                    cancel_event=cancel_extract,
                 )
             except _StreamEnded:
                 pass
@@ -2184,6 +2196,10 @@ class AsyncSandboxStream:
                 await asyncio.to_thread(recv_q.put, None)
                 await asyncio.to_thread(extractor.join)
             else:
+                # Signal cancellation before draining so even if a second cancel abandons
+                # extractor.join(), the extractor thread stops before os.utime or any
+                # buffered next member / pending symlink.
+                cancel_extract.set()
                 # Drain any queued chunks so the extractor aborts immediately instead of
                 # finalizing pending symlinks/dirs or blocking on a full queue.
                 while True:

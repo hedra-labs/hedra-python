@@ -225,6 +225,15 @@ def _parse_session_credentials(payload: typing.Any) -> "SessionCredentials":
 
 
 class Hedra(BaseHedra):
+    """Synchronous Hedra SDK client with built-in sandbox streaming support.
+
+    When passing ``sandbox_async_client``, that ``AsyncHedra`` instance remains
+    caller-owned (and should be dedicated to this wrapper rather than shared
+    across event loops): closing or garbage-collecting the ``Hedra`` wrapper
+    stops its background sync thread without closing the external client's
+    sandbox streams or ``httpx.AsyncClient``.
+    """
+
     def __init__(
         self,
         *,
@@ -315,8 +324,8 @@ class Hedra(BaseHedra):
                 )
 
             async def _cleanup() -> None:
-                await async_client.aclose_sandbox_streams()
                 if owns_async:
+                    await async_client.aclose_sandbox_streams()
                     with contextlib.suppress(Exception):
                         await async_client._client_wrapper.httpx_client.httpx_client.aclose()
 
@@ -428,12 +437,15 @@ class Hedra(BaseHedra):
         )
 
     def close_sandbox_streams(self) -> None:
-        """Close all sandbox gRPC channels and stop the background sync event loop.
+        """Close owned sandbox gRPC channels and stop the background sync event loop.
 
-        No-op on the shared process-wide default client (created when no explicit
-        ``client`` is passed to ``SyncSandbox`` / ``Volume`` / ``Secret``), so
-        closing one handle never disrupts other threads; that shared client is
-        cleaned up at process exit.
+        When an external ``sandbox_async_client`` was passed to ``Hedra(...)``,
+        this stops the background sync thread without closing the external
+        client's sandbox streams or ``httpx.AsyncClient`` (the caller owns its
+        lifecycle). No-op on the shared process-wide default client (created
+        when no explicit ``client`` is passed to ``SyncSandbox`` / ``Volume`` /
+        ``Secret``), so closing one handle never disrupts other threads; that
+        shared client is cleaned up at process exit.
         """
         if getattr(self, "_is_shared_default_sync_client", False):
             return
