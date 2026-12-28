@@ -14,17 +14,19 @@ import posixpath
 import queue
 import re
 import shutil
+import socket
 import stat
+import struct
 import tarfile
 import threading
 import time
 import zlib
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from types import TracebackType
-from typing import IO, TYPE_CHECKING, Any, NoReturn, cast
+from typing import IO, Any, NoReturn, cast
 
 from ._grpc import require_grpc, require_proto
 from .errors import (
@@ -49,9 +51,6 @@ from .process import (
 )
 from .secret import Secret, _merge_exec_env_and_secrets
 from .session import AsyncSandboxSessionManager, _is_auth_error
-
-if TYPE_CHECKING:
-    import grpc.aio  # type: ignore[import-untyped]
 
 _STDIN_CHUNK = 32 << 10
 _PORT_CHUNK = 32 << 10
@@ -626,6 +625,15 @@ class AsyncTTYSession:
         self._end_output()
 
 
+@dataclass
+class _PortForwardAttemptState:
+    chunks: list[bytes] = field(default_factory=list)
+    buffered_bytes: int = 0
+    local_eof: bool = False
+    replay_overflow: bool = False
+    remote_transferred: bool = False
+
+
 class AsyncPortForward:
     """Async context manager forwarding a local TCP port to a sandbox port via gRPC."""
 
@@ -704,14 +712,11 @@ class AsyncPortForward:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
-        _, grpc_aio = require_grpc()
+        grpc, grpc_aio = require_grpc()
         session_pb2, session_pb2_grpc = require_proto()
         call: Any = None
         abort_transport = False
-        attempt0_chunks: list[bytes] = []
-        attempt0_buffered_bytes = 0
-        attempt0_local_eof = False
-        attempt0_replay_overflow = False
+        state = _PortForwardAttemptState()
         try:
             stale_token: str | None = None
             for attempt in range(2):
@@ -724,42 +729,36 @@ class AsyncPortForward:
                 stub = session_pb2_grpc.SessionServiceStub(channel)
                 call = stub.PortForward(metadata=(("authorization", f"Bearer {creds.token}"),))
                 first_status = _watch_first_status(call)
-                remote_transferred = False
+                state.remote_transferred = False
                 try:
                     await call.write(session_pb2.PortClientFrame(open=self._remote_port))
-                    if attempt > 0 and attempt0_chunks:
-                        for chunk in attempt0_chunks:
+                    if attempt > 0 and state.chunks:
+                        for chunk in state.chunks:
                             await call.write(session_pb2.PortClientFrame(data=chunk))
-                        attempt0_chunks.clear()
-                    if attempt > 0 and attempt0_local_eof:
+                        state.chunks.clear()
+                    if attempt > 0 and state.local_eof:
                         await call.write(session_pb2.PortClientFrame(eof=True))
                         await call.done_writing()
 
-                    (
-                        remote_transferred,
-                        attempt0_buffered_bytes,
-                        attempt0_local_eof,
-                        attempt0_replay_overflow,
-                    ) = await self._pump_bidirectional(
+                    await self._pump_bidirectional(
                         reader,
                         writer,
                         call,
                         first_status=first_status,
                         attempt=attempt,
-                        attempt0_chunks=attempt0_chunks,
-                        attempt0_buffered_bytes=attempt0_buffered_bytes,
-                        attempt0_local_eof=attempt0_local_eof,
-                        attempt0_replay_overflow=attempt0_replay_overflow,
+                        state=state,
                     )
                     return
                 except grpc_aio.AioRpcError as exc:
                     exc = _unmask_rpc_error(exc, first_status)
+                    if exc.code() == grpc.StatusCode.OK:
+                        return
                     if _is_auth_error(exc):
                         self._manager.invalidate(self._sandbox, self._replica, token=creds.token)
                     if (
                         attempt == 0
-                        and not remote_transferred
-                        and not attempt0_replay_overflow
+                        and not state.remote_transferred
+                        and not state.replay_overflow
                         and _is_auth_error(exc)
                     ):
                         stale_token = creds.token
@@ -784,6 +783,10 @@ class AsyncPortForward:
                 with contextlib.suppress(Exception):
                     call.cancel()
             if abort_transport:
+                sock = writer.get_extra_info("socket")
+                if sock is not None:
+                    with contextlib.suppress(OSError):
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
                 transport = getattr(writer, "transport", None)
                 abort_fn = getattr(transport, "abort", None)
                 if callable(abort_fn):
@@ -805,36 +808,31 @@ class AsyncPortForward:
         *,
         first_status: _FirstRpcStatus,
         attempt: int,
-        attempt0_chunks: list[bytes],
-        attempt0_buffered_bytes: int,
-        attempt0_local_eof: bool,
-        attempt0_replay_overflow: bool,
-    ) -> tuple[bool, int, bool, bool]:
-        _, grpc_aio = require_grpc()
+        state: _PortForwardAttemptState,
+    ) -> None:
+        grpc, grpc_aio = require_grpc()
         session_pb2, _ = require_proto()
-        remote_transferred = False
-        grpc_error: grpc.aio.AioRpcError | None = None
+        grpc_error: Any = None
 
         async def tcp_to_grpc() -> None:
-            nonlocal attempt0_buffered_bytes, attempt0_local_eof, attempt0_replay_overflow
-            if attempt > 0 and attempt0_local_eof:
+            if attempt > 0 and state.local_eof:
                 return
             try:
                 while True:
                     chunk = await reader.read(_PORT_CHUNK)
                     if not chunk:
-                        if attempt == 0 and not remote_transferred:
-                            attempt0_local_eof = True
+                        if attempt == 0 and not state.remote_transferred:
+                            state.local_eof = True
                         await call.write(session_pb2.PortClientFrame(eof=True))
                         await call.done_writing()
                         return
-                    if attempt == 0 and not remote_transferred and not attempt0_replay_overflow:
-                        if attempt0_buffered_bytes + len(chunk) <= _PORT_AUTH_REPLAY_MAX:
-                            attempt0_chunks.append(chunk)
-                            attempt0_buffered_bytes += len(chunk)
+                    if attempt == 0 and not state.remote_transferred and not state.replay_overflow:
+                        if state.buffered_bytes + len(chunk) <= _PORT_AUTH_REPLAY_MAX:
+                            state.chunks.append(chunk)
+                            state.buffered_bytes += len(chunk)
                         else:
-                            attempt0_replay_overflow = True
-                            attempt0_chunks.clear()
+                            state.replay_overflow = True
+                            state.chunks.clear()
                     await call.write(session_pb2.PortClientFrame(data=chunk))
             except asyncio.CancelledError:
                 raise
@@ -842,7 +840,7 @@ class AsyncPortForward:
                 return
 
         async def grpc_to_tcp() -> None:
-            nonlocal remote_transferred, grpc_error
+            nonlocal grpc_error
             try:
                 while True:
                     frame = await call.read()
@@ -850,23 +848,25 @@ class AsyncPortForward:
                         break
                     which = frame.WhichOneof("frame")
                     if which == "data" and frame.data:
-                        remote_transferred = True
-                        if attempt0_chunks:
-                            attempt0_chunks.clear()
+                        state.remote_transferred = True
+                        if state.chunks:
+                            state.chunks.clear()
                         writer.write(bytes(frame.data))
                         await writer.drain()
                     elif which == "eof":
-                        remote_transferred = True
+                        state.remote_transferred = True
                         break
             except asyncio.CancelledError:
                 raise
             except grpc_aio.AioRpcError as exc:
-                grpc_error = _unmask_rpc_error(exc, first_status)
+                unmasked = _unmask_rpc_error(exc, first_status)
+                if unmasked.code() != grpc.StatusCode.OK:
+                    grpc_error = unmasked
             except OSError:
                 return
             finally:
-                # Only send clean TCP FIN on clean remote EOF; broker errors abort the transport
-                # so the local client sees a reset rather than mistaking truncated data for EOF.
+                # Only send clean TCP FIN on clean remote EOF; broker errors abort with RST
+                # so the local client sees ConnectionResetError rather than mistaking truncated data for EOF.
                 if grpc_error is None and writer.can_write_eof() and not writer.is_closing():
                     with contextlib.suppress(OSError, RuntimeError):
                         writer.write_eof()
@@ -886,7 +886,6 @@ class AsyncPortForward:
 
         if grpc_error is not None:
             raise grpc_error
-        return remote_transferred, attempt0_buffered_bytes, attempt0_local_eof, attempt0_replay_overflow
 
     async def aclose(self) -> None:
         """Stop accepting new connections and cancel all active forwarded streams."""
@@ -1404,12 +1403,15 @@ def _extract_tar(
                     if extracted is None:
                         raise SandboxStreamError("internal", f"missing data for {member.name!r}")
                     fd = os.open(target, open_flags, member.mode & 0o777)
+                    fd_stat = os.fstat(fd)
                     try:
                         with os.fdopen(fd, "wb") as sink:
                             shutil.copyfileobj(extracted, sink, _STDIN_CHUNK)
                     except BaseException:
                         with contextlib.suppress(OSError):
-                            os.unlink(target)
+                            cur_stat = os.lstat(target)
+                            if cur_stat.st_dev == fd_stat.st_dev and cur_stat.st_ino == fd_stat.st_ino:
+                                os.unlink(target)
                         raise
                     os.utime(target, (mtime, mtime))
                 elif member.issym():
@@ -2196,7 +2198,7 @@ class AsyncSandboxStream:
                         recv_q.get_nowait()
                     with contextlib.suppress(queue.Full):
                         recv_q.put_nowait(_StreamEnded())
-                extractor.join(timeout=5.0)
+                await asyncio.to_thread(extractor.join)
 
         stderr.flush()
 

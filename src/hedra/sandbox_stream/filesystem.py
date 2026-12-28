@@ -12,12 +12,13 @@ from collections.abc import AsyncIterator, Coroutine, Generator, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import TracebackType
-from typing import Any
+from typing import Any, NoReturn
 
 from ._grpc import require_grpc, require_proto
 from .errors import (
     _CORE_WRITE_FAILURE_DETAILS,
     SandboxStreamError,
+    SandboxUnreachableError,
     _from_rpc,
     _from_rpc_parts,
     _unmask_status,
@@ -170,8 +171,20 @@ class AsyncSandboxFile:
         # Write state
         self._write_buf = bytearray()
         self._flushed_once = False
-        self._last_flush_failed = False
+        self._flush_lock = asyncio.Lock()
         self._append_error: BaseException | None = None
+
+    def _raise_append_error(self) -> NoReturn:
+        cause = self._append_error
+        assert cause is not None
+        if isinstance(cause, SandboxUnreachableError):
+            raise SandboxUnreachableError(cause.message, dict(cause.details)) from cause
+        if isinstance(cause, SandboxStreamError):
+            raise SandboxStreamError(cause.code, cause.message, dict(cause.details)) from cause
+        raise SandboxStreamError(
+            "internal",
+            f"previous append flush to {self._path!r} failed: {cause}",
+        ) from cause
 
     @property
     def path(self) -> str:
@@ -225,58 +238,55 @@ class AsyncSandboxFile:
         if not self._writable:
             raise OSError(f"file {self._path!r} is not open for writing (mode={self._mode!r})")
         if self._append_error is not None:
-            raise self._append_error
+            self._raise_append_error()
 
         if self._binary:
             if isinstance(data, str) or not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError(f"a bytes-like object is required, not {type(data).__name__}")
             raw = bytes(data)
             self._write_buf.extend(raw)
-            self._last_flush_failed = False
             return len(raw)
 
         if not isinstance(data, str):
             raise TypeError(f"write() argument must be str, not {type(data).__name__}")
         self._write_buf.extend(data.encode(self._encoding))
-        self._last_flush_failed = False
         return len(data)
 
     async def flush(self) -> None:
         """Flush buffered write data to the sandbox via ``FsWrite``."""
-        self._ensure_open()
-        if not self._writable:
-            return
-        if self._append_error is not None:
-            raise self._append_error
-        if not self._write_buf and (self._flushed_once or self._append):
-            return
-        payload = bytes(self._write_buf)
-        use_append = self._append or self._flushed_once
-        try:
-            await self._fs.write_bytes(
-                self._path,
-                payload,
-                create_parents=self._create_parents,
-                append=use_append,
-            )
-        except BaseException as exc:
-            self._last_flush_failed = True
-            if use_append:
-                # An interrupted or failed append may have written part of payload on the broker;
-                # never silently succeed or blindly re-append the same bytes on a later flush/aclose.
-                del self._write_buf[: len(payload)]
-                self._append_error = (
-                    exc
-                    if isinstance(exc, Exception)
-                    else SandboxStreamError(
-                        "cancelled",
-                        f"append flush to {self._path!r} was interrupted; partial data may have been written",
-                    )
+        async with self._flush_lock:
+            self._ensure_open()
+            if not self._writable:
+                return
+            if self._append_error is not None:
+                self._raise_append_error()
+            if not self._write_buf and (self._flushed_once or self._append):
+                return
+            payload = bytes(self._write_buf)
+            use_append = self._append or self._flushed_once
+            try:
+                await self._fs.write_bytes(
+                    self._path,
+                    payload,
+                    create_parents=self._create_parents,
+                    append=use_append,
                 )
-            raise
-        del self._write_buf[: len(payload)]
-        self._flushed_once = True
-        self._last_flush_failed = False
+            except BaseException as exc:
+                if use_append and getattr(exc, "_hedra_write_sent_data", True):
+                    # An interrupted or failed append after data started sending may have written
+                    # part of payload on the broker; never silently succeed or blindly re-append.
+                    del self._write_buf[: len(payload)]
+                    self._append_error = (
+                        exc
+                        if isinstance(exc, Exception)
+                        else SandboxStreamError(
+                            "cancelled",
+                            f"append flush to {self._path!r} was interrupted; partial data may have been written",
+                        )
+                    )
+                raise
+            del self._write_buf[: len(payload)]
+            self._flushed_once = True
 
     async def aclose(self) -> None:
         """Flush pending writes (if any) and close the file handle."""
@@ -285,7 +295,7 @@ class AsyncSandboxFile:
         try:
             if self._writable:
                 if self._append_error is not None:
-                    raise self._append_error
+                    self._raise_append_error()
                 await self.flush()
         finally:
             self._closed = True
@@ -299,7 +309,7 @@ class AsyncSandboxFile:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        if exc_type is not None and (self._last_flush_failed or self._append_error is not None):
+        if exc_type is not None:
             self._closed = True
             return
         await self.aclose()
@@ -552,7 +562,12 @@ class AsyncSandboxFilesystem:
         grpc, _ = require_grpc()
         stale_token: str | None = None
         for attempt in range(2):
-            stub, metadata, token = await self._get_stub(force_refresh=(attempt > 0), stale_token=stale_token)
+            try:
+                stub, metadata, token = await self._get_stub(force_refresh=(attempt > 0), stale_token=stale_token)
+            except BaseException as exc:
+                with contextlib.suppress(Exception):
+                    setattr(exc, "_hedra_write_sent_data", False)
+                raise
             call = stub.FsWrite(metadata=metadata)
             first_status = _watch_first_status(call)
             sent_data = False
@@ -574,8 +589,10 @@ class AsyncSandboxFilesystem:
                     size=int(resp.bytes_written),
                     mode=mode or 0o644,
                 )
-            except asyncio.CancelledError:
+            except asyncio.CancelledError as exc:
                 call.cancel()
+                with contextlib.suppress(Exception):
+                    setattr(exc, "_hedra_write_sent_data", sent_data)
                 raise
             except (grpc_aio.AioRpcError, asyncio.InvalidStateError) as exc:
                 # The broker can answer before the upload is done; its status may then be hidden behind
@@ -586,24 +603,32 @@ class AsyncSandboxFilesystem:
                     stale_token = token
                     if append and sent_data:
                         # Sending again from the start would append any bytes the broker already wrote twice.
-                        raise SandboxStreamError(
+                        err = SandboxStreamError(
                             "unauthenticated",
                             f"the session expired during the append to {clean}; it was not retried "
                             "because part of the data may already be appended",
-                        ) from None
+                        )
+                        setattr(err, "_hedra_write_sent_data", True)
+                        raise err from None
                     continue
                 if (
                     code is None
                     or code == grpc.StatusCode.OK
                     or (code == grpc.StatusCode.INTERNAL and details == _CORE_WRITE_FAILURE_DETAILS)
                 ):
-                    raise SandboxStreamError(
+                    err = SandboxStreamError(
                         "internal",
                         f"the sandbox ended the write to {clean} before all data was sent; "
                         "the file may be partly written",
-                    ) from None
-                raise _from_rpc_parts(code, details, trailing) from None
-        raise SandboxStreamError("unauthenticated", "authentication failed after session refresh")
+                    )
+                    setattr(err, "_hedra_write_sent_data", sent_data)
+                    raise err from None
+                mapped = _from_rpc_parts(code, details, trailing)
+                setattr(mapped, "_hedra_write_sent_data", sent_data)
+                raise mapped from None
+        unauth_err = SandboxStreamError("unauthenticated", "authentication failed after session refresh")
+        setattr(unauth_err, "_hedra_write_sent_data", False)
+        raise unauth_err
 
     async def write_text(
         self,

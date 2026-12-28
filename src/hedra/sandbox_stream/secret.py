@@ -192,7 +192,23 @@ class Secret:
 
     @classmethod
     def from_dotenv(cls, path: str | os.PathLike[str] = ".env") -> Secret:
-        """Parse a ``.env`` file into a redacted ``Secret`` bundle."""
+        """Parse a ``.env`` file into a redacted ``Secret`` bundle.
+
+        Supported line grammar (one ``KEY=VALUE`` per line; multi-line values
+        are not supported):
+
+        - Blank lines and ``#`` comment lines are ignored; optional leading
+          ``export `` / ``export\\t`` is stripped.
+        - Double-quoted values (``"..."``) decode ``\\n``, ``\\r``, ``\\t``,
+          ``\\"``, and ``\\\\`` in a single left-to-right pass, and allow only
+          whitespace or a ``#`` comment after the closing quote.
+        - Single-quoted values (``'...'``) are literal (no escape processing or
+          embedded single quotes), and allow only whitespace or a ``#`` comment
+          after the closing quote.
+        - Unquoted values strip trailing inline `` #`` comments.
+        - Unterminated quotes or unexpected characters after a closing quote
+          raise ``ValueError`` without echoing the secret value.
+        """
         text = Path(path).read_text(encoding="utf-8")
         parsed: dict[str, str] = {}
         for line in text.splitlines():

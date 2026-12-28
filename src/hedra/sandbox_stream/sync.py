@@ -189,11 +189,11 @@ class _SyncLoopRunner:
                 daemon=True,
             )
             self._thread = thread
+            ready = self._ready
             thread.start()
-            # _thread_main never acquires self._lock, so waiting under the lock guarantees
-            # loop.is_running() is True before any concurrent close() can observe self._loop.
-            self._ready.wait()
-            return loop
+
+        ready.wait()
+        return loop
 
     # ------------------------------------------------------------ handle retention
 
@@ -232,7 +232,7 @@ class _SyncLoopRunner:
         if self._closed:
             return None
         self._closed = True
-        state = (self._loop, self._thread, self._on_close, self._post_close)
+        state = (self._loop, self._thread, self._ready, self._on_close, self._post_close)
         self._loop = None
         self._thread = None
         self._on_close = None
@@ -357,6 +357,7 @@ class _SyncLoopRunner:
         self,
         loop: asyncio.AbstractEventLoop | None,
         thread: threading.Thread | None,
+        ready: threading.Event | None,
         on_close: Callable[[], Coroutine[Any, Any, None]] | None,
         post_close: Callable[[], None] | None,
     ) -> None:
@@ -365,6 +366,11 @@ class _SyncLoopRunner:
                 with contextlib.suppress(Exception):
                     post_close()
             return
+
+        # Wait until _thread_main has entered loop.run_forever() so a close() racing startup
+        # never skips _drain_loop / on_close / loop.stop and leaks the thread.
+        if ready is not None and thread is not threading.current_thread():
+            ready.wait(timeout=5.0)
 
         if loop.is_running():
             per_task_timeout = _effective_close_drain_timeout_seconds()
@@ -598,7 +604,7 @@ class SyncSandboxFile:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        self.close()
+        self._runner.run(self._inner.__aexit__(exc_type, exc_val, exc_tb))
 
 
 class SyncSandboxFilesystem:
@@ -844,6 +850,8 @@ class SyncTTYSession:
 
     def wait(self) -> int:
         """Drain remaining PTY output until the command exits and return ``exit_code``."""
+        if self._closed:
+            return -1 if self._exit_code is None else self._exit_code
         for _ in self.read():
             pass
         code = self.exit_code

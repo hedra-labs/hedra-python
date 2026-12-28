@@ -6,8 +6,11 @@ import asyncio
 import gc
 import io
 import json
+import os
 import tarfile
 import threading
+import traceback
+import warnings
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -252,9 +255,9 @@ async def test_logs_requests_read_only_scope_and_preserves_paused_compute() -> N
 
         logs_task = asyncio.create_task(run_logs())
         await asyncio.sleep(0.02)
-        exec_res = await sb.exec(["echo", "hi"])
+        exec_res = await asyncio.wait_for(sb.exec(["echo", "hi"]), timeout=5.0)
         ro_gate.set()
-        logs_out = await logs_task
+        logs_out = await asyncio.wait_for(logs_task, timeout=5.0)
 
         assert logs_out == "hello log\n"
         assert exec_res.stdout == "exec-ok\n"
@@ -508,32 +511,18 @@ async def test_port_forward_client_first_auth_retries_and_mid_transfer_error_abo
         assert mint_count == 2
         assert servicer.calls == 2
 
-        # 2. Mid-transfer broker UNAVAILABLE aborts local transport instead of clean write_eof()
+        # 2. Mid-transfer broker UNAVAILABLE aborts local transport with RST (SO_LINGER 1,0)
         servicer.mode = "mid_transfer_error"
-        aborted = False
-        orig_bridge = stream.port_forward(8080)
-        async with orig_bridge as pf:
+        async with stream.port_forward(8080) as pf:
             host, lport = pf.address
             reader, writer = await asyncio.open_connection(host, lport)
-            first_chunk = await asyncio.wait_for(reader.read(12), timeout=5.0)
-            assert first_chunk == b"partial-data"
             try:
-                rest = await asyncio.wait_for(reader.read(1024), timeout=5.0)
-                # On loopback TCP, abort() may deliver either ConnectionResetError or immediate close
-                # depending on whether unread data existed; verify no extra clean bytes arrived and
-                # transport.abort was triggered via ConnectionResetError when client writes after abort.
-                if rest == b"":
-                    writer.write(b"probe")
-                    await writer.drain()
-                    await asyncio.sleep(0.05)
-                    writer.write(b"probe2")
-                    await writer.drain()
-                    aborted = True
-            except (ConnectionResetError, BrokenPipeError):
-                aborted = True
+                first_chunk = await asyncio.wait_for(reader.read(12), timeout=5.0)
+                assert first_chunk == b"partial-data"
+                with pytest.raises(ConnectionResetError):
+                    await asyncio.wait_for(reader.read(1024), timeout=5.0)
             finally:
                 writer.close()
-        assert aborted is True
     finally:
         await manager.aclose()
         await server.stop(grace=0)
@@ -665,6 +654,7 @@ def test_sync_tty_preserves_exit_code_and_timed_out_after_close() -> None:
             out = b"".join(tty.read())
             assert out == b"bye\n"
         assert tty.exit_code == 7
+        assert tty.wait() == 7
         assert tty.timed_out is False
         with pytest.raises(SandboxStreamError) as closed_err:
             tty.write(b"after-close")
@@ -673,6 +663,7 @@ def test_sync_tty_preserves_exit_code_and_timed_out_after_close() -> None:
         with sb.exec_tty(["timeout124"]) as tty2:
             b"".join(tty2.read())
         assert tty2.exit_code == 124
+        assert tty2.wait() == 124
         assert tty2.timed_out is True
     finally:
         sync_client.close_sandbox_streams()
@@ -839,3 +830,821 @@ async def test_image_build_retries_transient_poll_errors_and_preserves_build_id(
         assert cancelled is True
     finally:
         await http2.aclose()
+
+
+# ------------------------------------------------------------------ 13. P10-pf & B5: PortForward replay overflow, remote_transferred, and OK unmask
+
+
+class _PortForwardNoRetryBroker(session_pb2_grpc.SessionServiceServicer):
+    def __init__(self) -> None:
+        self.mode = "overflow_then_unauth"
+        self.calls = 0
+
+    async def PortForward(self, request_iterator: Any, context: Any) -> Any:
+        self.calls += 1
+        first = await request_iterator.__anext__()
+        assert first.WhichOneof("frame") == "open"
+        if self.mode == "overflow_then_unauth":
+            received = 0
+            async for frame in request_iterator:
+                if frame.WhichOneof("frame") == "data":
+                    received += len(frame.data)
+                    if received > (1 << 20):
+                        await context.abort(grpc.StatusCode.UNAUTHENTICATED, "late auth error after >1MiB")
+        elif self.mode == "remote_then_unauth":
+            yield session_pb2.PortServerFrame(data=b"server-spoke-first")
+            await asyncio.sleep(0.05)
+            await context.abort(grpc.StatusCode.UNAUTHENTICATED, "auth error after remote data")
+
+
+async def test_port_forward_does_not_retry_after_replay_overflow_or_remote_data() -> None:
+    servicer = _PortForwardNoRetryBroker()
+    server = grpc.aio.server()
+    session_pb2_grpc.add_SessionServiceServicer_to_server(servicer, server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+    addr = f"127.0.0.1:{port}"
+
+    mint_count = 0
+
+    async def mint(_sb: str, _rep: int) -> SessionCredentials:
+        nonlocal mint_count
+        mint_count += 1
+        return SessionCredentials(
+            token=f"jwt-nr-{mint_count}",
+            broker_url=addr,
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+    manager = AsyncSandboxSessionManager(mint, insecure=True)
+    stream = AsyncSandboxStream(manager, "sb_pf_noretry")
+    try:
+        # (a) >1 MiB local data sent before UNAUTHENTICATED -> single mint, no retry, RST to local client
+        servicer.mode = "overflow_then_unauth"
+        async with stream.port_forward(8080) as pf:
+            host, lport = pf.address
+            reader, writer = await asyncio.open_connection(host, lport)
+            try:
+                payload = b"X" * ((1 << 20) + 65536)
+                writer.write(payload)
+                with pytest.raises((ConnectionResetError, BrokenPipeError)):
+                    await asyncio.wait_for(writer.drain(), timeout=5.0)
+                    await asyncio.wait_for(reader.read(1024), timeout=5.0)
+            finally:
+                writer.close()
+        assert mint_count == 1
+        assert servicer.calls == 1
+
+        # (b) Remote data received then UNAUTHENTICATED -> single mint, no retry, RST to local client
+        mint_count = 0
+        servicer.calls = 0
+        servicer.mode = "remote_then_unauth"
+        async with stream.port_forward(8080) as pf:
+            host, lport = pf.address
+            reader, writer = await asyncio.open_connection(host, lport)
+            try:
+                first = await asyncio.wait_for(reader.read(18), timeout=5.0)
+                assert first == b"server-spoke-first"
+                with pytest.raises(ConnectionResetError):
+                    await asyncio.wait_for(reader.read(1024), timeout=5.0)
+            finally:
+                writer.close()
+        assert mint_count == 1
+        assert servicer.calls == 1
+    finally:
+        await manager.aclose()
+        await server.stop(grace=0)
+
+
+async def test_port_forward_unmasked_ok_ends_cleanly_without_rst(monkeypatch: pytest.MonkeyPatch) -> None:
+    """B5: AioRpcError unmasked to StatusCode.OK must deliver clean EOF, not RST."""
+    from hedra.sandbox_stream import stream as stream_mod
+
+    ok_err = grpc.aio.AioRpcError(
+        code=grpc.StatusCode.OK,
+        initial_metadata=grpc.aio.Metadata(),
+        trailing_metadata=grpc.aio.Metadata(),
+        details="",
+    )
+
+    class _FakeCall:
+        def __init__(self) -> None:
+            self._sent_data = False
+
+        async def write(self, _frame: Any) -> None:
+            return None
+
+        async def done_writing(self) -> None:
+            return None
+
+        async def read(self) -> Any:
+            if not self._sent_data:
+                self._sent_data = True
+                return session_pb2.PortServerFrame(data=b"clean-end")
+            raise ok_err
+
+        def cancel(self) -> bool:
+            return True
+
+        def add_done_callback(self, _cb: Any) -> None:
+            return None
+
+    class _FakeStub:
+        def __init__(self, _ch: Any) -> None:
+            pass
+
+        def PortForward(self, metadata: Any = None) -> Any:
+            return _FakeCall()
+
+    async def mint(_sb: str, _rep: int) -> SessionCredentials:
+        return SessionCredentials(
+            token="tok-ok",
+            broker_url="127.0.0.1:1",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+    manager = AsyncSandboxSessionManager(mint, insecure=True)
+    stream = AsyncSandboxStream(manager, "sb_pf_ok")
+    monkeypatch.setattr(session_pb2_grpc, "SessionServiceStub", _FakeStub)
+    monkeypatch.setattr(stream_mod, "_unmask_rpc_error", lambda _exc, _fs: ok_err)
+    try:
+        async with stream.port_forward(8080) as pf:
+            host, lport = pf.address
+            reader, writer = await asyncio.open_connection(host, lport)
+            try:
+                data = await asyncio.wait_for(reader.read(), timeout=5.0)
+                assert data == b"clean-end"
+            finally:
+                writer.close()
+                await writer.wait_closed()
+    finally:
+        await manager.aclose()
+
+
+# ------------------------------------------------------------------ 14. P10-cpjoin & B14: non-blocking join, inode-safe unlink, full queue drain
+
+
+async def test_cp_from_cancel_does_not_block_event_loop_and_drains_full_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hedra.sandbox_stream import stream as stream_mod
+
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w|") as tf:
+        info = tarfile.TarInfo("pkg/a.txt")
+        payload = b"A" * 4096
+        info.size = len(payload)
+        tf.addfile(info, io.BytesIO(payload))
+    member_bytes = tar_buf.getvalue()[: 512 + 4096]
+
+    async def mint(_sb: str, _rep: int) -> SessionCredentials:
+        return SessionCredentials(
+            token="tok-cpjoin",
+            broker_url="127.0.0.1:1",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+    manager = AsyncSandboxSessionManager(mint, insecure=True)
+    stream = AsyncSandboxStream(manager, "sb_cp_join")
+
+    entered_copy = threading.Event()
+    release_copy = threading.Event()
+    orig_copy = stream_mod.shutil.copyfileobj
+
+    def slow_copy(fsrc: Any, fdst: Any, length: int = 0) -> None:
+        entered_copy.set()
+        release_copy.wait(timeout=5.0)
+        orig_copy(fsrc, fdst, length)
+
+    monkeypatch.setattr(stream_mod.shutil, "copyfileobj", slow_copy)
+
+    async def fake_exec(
+        argv: Any,
+        *,
+        on_stdout: Any = None,
+        on_stderr: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        assert on_stdout is not None
+        await on_stdout(member_bytes)
+        # Fill recv_q beyond its 16-item capacity while extractor is blocked in copyfileobj
+        for _ in range(20):
+            await on_stdout(b"Z" * 16)
+        await asyncio.sleep(60.0)
+
+    stream.exec = fake_exec  # type: ignore[method-assign]
+    dest = tmp_path / "dest"
+    cp_task = asyncio.create_task(stream.cp_from("/pkg", dest, compress=False))
+
+    # Wait for extractor thread to block inside slow_copy
+    for _ in range(100):
+        if entered_copy.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert entered_copy.is_set()
+
+    # Cancel cp_from while extractor is still blocked; verify event loop remains responsive
+    cp_task.cancel()
+    ticks = 0
+    for _ in range(5):
+        await asyncio.sleep(0.02)
+        ticks += 1
+    assert ticks == 5
+    assert not cp_task.done(), "cp_from must wait for extractor thread via to_thread instead of abandoning it"
+
+    release_copy.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(cp_task, timeout=5.0)
+
+
+def test_extract_tar_inode_check_does_not_unlink_replacement_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P10-cpjoin: failing _extract_tar must not unlink a newer retry's file at the same path."""
+    import queue as queue_mod
+
+    from hedra.sandbox_stream import stream as stream_mod
+
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w|") as tf:
+        info = tarfile.TarInfo("pkg/data.bin")
+        payload = b"old-data"
+        info.size = len(payload)
+        tf.addfile(info, io.BytesIO(payload))
+    raw_tar = tar_buf.getvalue()
+
+    dest = tmp_path / "out"
+    dest.mkdir()
+    target = dest / "data.bin"
+
+    def replace_and_fail(_fsrc: Any, _fdst: Any, _length: int = 0) -> None:
+        # Simulate a retry atomically replacing target with a brand-new inode while old copy fails
+        tmp_new = dest / "data.bin.new"
+        tmp_new.write_bytes(b"fresh-retry-content")
+        os.replace(tmp_new, target)
+        raise OSError("simulated stream failure")
+
+    monkeypatch.setattr(stream_mod.shutil, "copyfileobj", replace_and_fail)
+    q: queue_mod.Queue[bytes | stream_mod._StreamEnded | None] = queue_mod.Queue()
+    q.put(raw_tar)
+    q.put(stream_mod._StreamEnded())
+    with pytest.raises(OSError, match="simulated stream failure"):
+        stream_mod._extract_tar(stream_mod._QueueReader(q), str(dest), "pkg", "pkg", umask=0o022)
+
+    assert target.exists()
+    assert target.read_bytes() == b"fresh-retry-content"
+
+
+# ------------------------------------------------------------------ 15. P10-flush, B6, B7, B8, B14: AsyncSandboxFile & SyncSandboxFile
+
+
+async def test_sandbox_file_concurrent_flush_serializes_without_duplication() -> None:
+    """P10-flush: concurrent flush() + write() + aclose() must never send duplicate bytes."""
+    from hedra.sandbox_stream.filesystem import AsyncSandboxFile
+
+    remote: dict[str, bytearray] = {}
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+    block_next = False
+
+    class _SlowFs:
+        async def write_bytes(
+            self,
+            path: str,
+            data: bytes,
+            *,
+            create_parents: bool = True,
+            mode: int = 0,
+            append: bool = False,
+            atomic: bool = False,
+        ) -> Any:
+            nonlocal block_next
+            if block_next:
+                block_next = False
+                first_entered.set()
+                await release_first.wait()
+            if append and path in remote:
+                remote[path].extend(data)
+            else:
+                remote[path] = bytearray(data)
+            return None
+
+    # 1. Mode "ab": write("AB") -> slow flush -> write("C") + concurrent flush() + aclose() => exact b"ABC"
+    f_ab = AsyncSandboxFile(_SlowFs(), "/a.bin", "ab")  # type: ignore[arg-type]
+    await f_ab.write(b"AB")
+    block_next = True
+    t1 = asyncio.create_task(f_ab.flush())
+    await first_entered.wait()
+    await f_ab.write(b"C")
+    t2 = asyncio.create_task(f_ab.flush())
+    t3 = asyncio.create_task(f_ab.aclose())
+    await asyncio.sleep(0.02)
+    release_first.set()
+    await asyncio.gather(t1, t2, t3)
+    assert bytes(remote["/a.bin"]) == b"ABC"
+
+    # 2. Mode "wb": after first flush b"H", concurrent append flushes produce exact b"HABC"
+    first_entered.clear()
+    release_first.clear()
+    f_wb = AsyncSandboxFile(_SlowFs(), "/w.bin", "wb")  # type: ignore[arg-type]
+    await f_wb.write(b"H")
+    await f_wb.flush()
+    await f_wb.write(b"AB")
+    block_next = True
+    t1 = asyncio.create_task(f_wb.flush())
+    await first_entered.wait()
+    await f_wb.write(b"C")
+    t2 = asyncio.create_task(f_wb.flush())
+    await asyncio.sleep(0.02)
+    release_first.set()
+    await asyncio.gather(t1, t2)
+    await f_wb.aclose()
+    assert bytes(remote["/w.bin"]) == b"HABC"
+
+    # 3. Mode "wb": concurrent FIRST flushes serialize (truncate then append) => exact b"12"
+    first_entered.clear()
+    release_first.clear()
+    f_wfirst = AsyncSandboxFile(_SlowFs(), "/first.bin", "wb")  # type: ignore[arg-type]
+    await f_wfirst.write(b"1")
+    block_next = True
+    t1 = asyncio.create_task(f_wfirst.flush())
+    await first_entered.wait()
+    await f_wfirst.write(b"2")
+    t2 = asyncio.create_task(f_wfirst.flush())
+    await asyncio.sleep(0.02)
+    release_first.set()
+    await asyncio.gather(t1, t2)
+    await f_wfirst.aclose()
+    assert bytes(remote["/first.bin"]) == b"12"
+
+
+async def test_sandbox_file_b6_fresh_exception_and_b7_pre_data_retry_and_b8_exit_and_b14_guards(
+    tmp_path: Path,
+) -> None:
+    from hedra.sandbox_stream.filesystem import AsyncSandboxFile
+    from hedra.sandbox_stream.sync import SyncSandboxFile
+
+    # B6: repeated flush/write/aclose after failed append raises fresh chained exception (no growing traceback)
+    class _FailOnceFs:
+        async def write_bytes(self, *args: Any, **kwargs: Any) -> Any:
+            raise SandboxUnreachableError("mid-stream drop")
+
+    f_err = AsyncSandboxFile(_FailOnceFs(), "/b6.txt", "a")  # type: ignore[arg-type]
+    await f_err.write("x")
+    with pytest.raises(SandboxUnreachableError) as orig:
+        await f_err.flush()
+
+    depths: list[int] = []
+    for _ in range(4):
+        with pytest.raises(SandboxUnreachableError) as repeated:
+            await f_err.flush()
+        assert repeated.value is not orig.value
+        assert repeated.value.__cause__ is orig.value
+        depths.append(len(traceback.extract_tb(repeated.value.__traceback__)))
+    assert len(set(depths)) == 1, f"traceback depth grew across repeated calls: {depths}"
+
+    with pytest.raises(SandboxUnreachableError) as write_err:
+        await f_err.write("more")
+    assert write_err.value.__cause__ is orig.value
+    with pytest.raises(SandboxUnreachableError) as close_err:
+        await f_err.aclose()
+    assert close_err.value.__cause__ is orig.value
+
+    # B7: pre-data failure on append (mint error before any data chunk sent) keeps buffer and does not poison handle
+    servicer = _StrictFsWriteBroker(tmp_path)
+    server = grpc.aio.server()
+    session_pb2_grpc.add_SessionServiceServicer_to_server(servicer, server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+    addr = f"127.0.0.1:{port}"
+    fail_mint = True
+
+    async def flaky_mint(_sb: str, _rep: int) -> SessionCredentials:
+        nonlocal fail_mint
+        if fail_mint:
+            fail_mint = False
+            raise SandboxUnreachableError("mint unavailable")
+        return SessionCredentials(
+            token="tok-b7",
+            broker_url=addr,
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+    manager = AsyncSandboxSessionManager(flaky_mint, insecure=True)
+    real_fs = AsyncSandboxFilesystem(manager, "sb_b7")
+    try:
+        f_b7 = await real_fs.open("/b7.log", "a")
+        await f_b7.write("safe-line\n")
+        with pytest.raises(SandboxUnreachableError):
+            await f_b7.flush()
+        # Because failure happened before any data chunk was sent, buffer is preserved and retry succeeds once
+        await f_b7.flush()
+        await f_b7.aclose()
+        assert (tmp_path / "b7.log").read_text() == "safe-line\n"
+    finally:
+        await manager.aclose()
+        await server.stop(grace=0)
+
+    # B8: both AsyncSandboxFile.__aexit__ and SyncSandboxFile.__exit__ skip flush on exception (even after write())
+    writes: list[bytes] = []
+
+    class _RecFs:
+        def __init__(self) -> None:
+            self.fail_first = True
+
+        async def write_bytes(self, _path: str, data: bytes, **kwargs: Any) -> Any:
+            if self.fail_first:
+                self.fail_first = False
+                raise SandboxUnreachableError("boom")
+            writes.append(bytes(data))
+            return None
+
+    async_fs = _RecFs()
+    with pytest.raises(RuntimeError, match="user abort"):
+        async with AsyncSandboxFile(async_fs, "/b8a.txt", "w") as fa:  # type: ignore[arg-type]
+            await fa.write("first")
+            with pytest.raises(SandboxUnreachableError):
+                await fa.flush()
+            await fa.write("second")
+            raise RuntimeError("user abort")
+    assert writes == []
+    assert fa.closed is True
+
+    runner = _SyncLoopRunner()
+    try:
+        sync_fs = _RecFs()
+        with pytest.raises(RuntimeError, match="sync abort"):
+            with SyncSandboxFile(runner, AsyncSandboxFile(sync_fs, "/b8s.txt", "w")) as fs_sync:  # type: ignore[arg-type]
+                fs_sync.write("first")
+                with pytest.raises(SandboxUnreachableError):
+                    fs_sync.flush()
+                fs_sync.write("second")
+                raise RuntimeError("sync abort")
+        assert writes == []
+        assert fs_sync.closed is True
+    finally:
+        runner.close()
+
+    # B14: AsyncSandboxFile mode, type, and closed guards
+    f_ro = AsyncSandboxFile(_FailOnceFs(), "/ro.txt", "r")  # type: ignore[arg-type]
+    with pytest.raises(OSError):
+        await f_ro.write("nope")
+    await f_ro.aclose()
+    with pytest.raises(ValueError):
+        await f_ro.read()
+
+    f_txt = AsyncSandboxFile(_FailOnceFs(), "/txt.txt", "w")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        await f_txt.write(b"bytes-not-allowed")  # type: ignore[arg-type]
+    f_bin = AsyncSandboxFile(_FailOnceFs(), "/bin.bin", "wb")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        await f_bin.write("str-not-allowed")  # type: ignore[arg-type]
+
+
+# ------------------------------------------------------------------ 16. P10-minter, B10, B14: scopes minter contract, str guard, evict-all, pre-mint fence
+
+
+async def test_session_manager_minter_scopes_contract_and_b10_and_b14() -> None:
+    calls: list[tuple[str, Any]] = []
+
+    def _creds(tok: str) -> SessionCredentials:
+        return SessionCredentials(
+            token=tok,
+            broker_url="127.0.0.1:59991",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+    # 1. Keyword-only scopes
+    async def mint_kw_only(sb: str, rep: int, *, scopes: list[str] | None = None) -> SessionCredentials:
+        calls.append(("kw_only", scopes))
+        return _creds("tok-kw")
+
+    m1 = AsyncSandboxSessionManager(mint_kw_only, insecure=True)
+    try:
+        await m1.get_session("sb1", 0, scopes=["sandbox:read"])
+        assert calls[-1] == ("kw_only", ["sandbox:read"])
+    finally:
+        await m1.aclose()
+
+    # 2. **kwargs minter
+    async def mint_kwargs(sb: str, rep: int, **kwargs: Any) -> SessionCredentials:
+        calls.append(("kwargs", kwargs))
+        return _creds("tok-kwargs")
+
+    m2 = AsyncSandboxSessionManager(mint_kwargs, insecure=True)
+    try:
+        await m2.get_session("sb2", 0, scopes=["sandbox:read"])
+        assert calls[-1] == ("kwargs", {"scopes": ["sandbox:read"]})
+    finally:
+        await m2.aclose()
+
+    # 3. Unrelated 3rd positional param MUST NOT receive scopes!
+    async def mint_region(sb: str, rep: int, region: str = "us") -> SessionCredentials:
+        calls.append(("region", region))
+        return _creds("tok-region")
+
+    m3 = AsyncSandboxSessionManager(mint_region, insecure=True)
+    try:
+        await m3.get_session("sb3", 0, scopes=["sandbox:read"])
+        assert calls[-1] == ("region", "us")
+    finally:
+        await m3.aclose()
+
+    # B10: passing str/bytes for scopes raises TypeError instead of iterating characters
+    m4 = AsyncSandboxSessionManager(mint_kw_only, insecure=True)
+    try:
+        with pytest.raises(TypeError, match="sequence of scope strings"):
+            await m4.get_session("sb4", 0, scopes="sandbox:read")  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="sequence of scope strings"):
+            await m4.get_session("sb4", 0, scopes=b"sandbox:read")  # type: ignore[arg-type]
+
+        # B14: invalidate(sb, rep) without scopes evicts BOTH unscoped and scoped entries
+        await m4.get_session("sb4", 0)
+        await m4.get_session("sb4", 0, scopes=["sandbox:read"])
+        assert ("sb4", 0) in m4._credentials
+        assert ("sb4", 0, ("sandbox:read",)) in m4._credentials
+        m4.invalidate("sb4", 0)
+        assert ("sb4", 0) not in m4._credentials
+        assert ("sb4", 0, ("sandbox:read",)) not in m4._credentials
+    finally:
+        await m4.aclose()
+
+    # B14: pre-mint generation check prevents a queued waiter from calling _mint_session after aclose()
+    mint_calls = 0
+    first_in_mint = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def gated_mint(_sb: str, _rep: int) -> SessionCredentials:
+        nonlocal mint_calls
+        mint_calls += 1
+        first_in_mint.set()
+        await release_first.wait()
+        return _creds(f"tok-{mint_calls}")
+
+    m5 = AsyncSandboxSessionManager(gated_mint, insecure=True)
+    t1 = asyncio.create_task(m5.get_session("sb5", 0))
+    await first_in_mint.wait()
+    # Second waiter queues on the same per-key lock before aclose()
+    t2 = asyncio.create_task(m5.get_session("sb5", 0))
+    await asyncio.sleep(0.02)
+    await m5.aclose()
+    release_first.set()
+
+    for t in (t1, t2):
+        with pytest.raises(SandboxStreamError) as ce:
+            await t
+        assert ce.value.code == "cancelled"
+    assert mint_calls == 1, "second waiter must fail pre-mint generation check without invoking minter"
+
+    # B10: injected create_session without scopes emits UserWarning when logs() requests scopes
+    class _LegacySandboxes:
+        async def create_session(self, sandbox: str, *, replica: int = 0) -> dict[str, Any]:
+            return {
+                "token": "tok-legacy",
+                "broker_url": "127.0.0.1:59991",
+                "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
+            }
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={})))
+    client = AsyncHedra(
+        api_key="sk_test",
+        base_url="https://api.hedra.test/v3",
+        httpx_client=http_client,
+        sandbox_broker_insecure=True,
+    )
+    try:
+        client.sandboxes = _LegacySandboxes()  # type: ignore[assignment]
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            creds = await client._mint_sandbox_session("sb_warn", 0, scopes=["sandbox:read"])
+        assert creds.token == "tok-legacy"
+        assert any("does not accept 'scopes'" in str(w.message) for w in caught)
+    finally:
+        await client.aclose_sandbox_streams()
+        await http_client.aclose()
+
+
+# ------------------------------------------------------------------ 17. B9 & B14: Image.build 501 no-retry, 429 Retry-After, timeout=None 5-error cancel
+
+
+async def test_image_build_b9_and_b14_poll_error_handling(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1. 501 UNIMPLEMENTED is NOT retried as transient (1 poll, raises immediately with build_id)
+    polls_501 = 0
+
+    def handler_501(request: httpx.Request) -> httpx.Response:
+        nonlocal polls_501
+        if request.method == "POST" and request.url.path.endswith("/sandboxes/builds"):
+            return httpx.Response(201, json={"id": "bld_501", "status": "building"})
+        if request.method == "GET" and request.url.path.endswith("/sandboxes/builds/bld_501"):
+            polls_501 += 1
+            return httpx.Response(501, json={"error": {"code": "unimplemented", "message": "not implemented"}})
+        return httpx.Response(404, json={"error": {"code": "not_found", "message": "unexpected"}})
+
+    http_501 = httpx.AsyncClient(transport=httpx.MockTransport(handler_501))
+    c_501 = AsyncHedra(api_key="sk_test", base_url="https://api.hedra.test/v3", httpx_client=http_501, max_retries=0)
+    try:
+        with pytest.raises(SandboxStreamError) as err_501:
+            await Image.from_registry("alpine:3.20").run_commands("echo 1").build(c_501, poll_interval=0.01, timeout=5.0)
+        assert polls_501 == 1
+        assert err_501.value.code == "unimplemented"
+        assert err_501.value.details["build_id"] == "bld_501"
+    finally:
+        await http_501.aclose()
+
+    # 2. 429 with Retry-After honors Retry-After delay
+    sleeps: list[float] = []
+    polls_429 = 0
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    def handler_429(request: httpx.Request) -> httpx.Response:
+        nonlocal polls_429
+        if request.method == "POST" and request.url.path.endswith("/sandboxes/builds"):
+            return httpx.Response(201, json={"id": "bld_429", "status": "building"})
+        if request.method == "GET" and request.url.path.endswith("/sandboxes/builds/bld_429"):
+            polls_429 += 1
+            if polls_429 == 1:
+                return httpx.Response(
+                    429,
+                    headers={"Retry-After": "3"},
+                    json={"error": {"code": "rate_limited", "message": "slow down"}},
+                )
+            return httpx.Response(
+                200,
+                json={"id": "bld_429", "status": "succeeded", "image": "registry.hedra.local/img:429"},
+            )
+        return httpx.Response(404, json={"error": {"code": "not_found", "message": "unexpected"}})
+
+    http_429 = httpx.AsyncClient(transport=httpx.MockTransport(handler_429))
+    c_429 = AsyncHedra(api_key="sk_test", base_url="https://api.hedra.test/v3", httpx_client=http_429, max_retries=0)
+    try:
+        ref = await Image.from_registry("alpine:3.20").run_commands("echo 429").build(
+            c_429, poll_interval=0.01, timeout=60.0
+        )
+        assert ref == "registry.hedra.local/img:429"
+        assert polls_429 == 2
+        assert any(s >= 3.0 for s in sleeps), f"expected Retry-After >= 3.0s sleep, got {sleeps}"
+    finally:
+        await http_429.aclose()
+
+    # 3. timeout=None gives up after 5 consecutive transient poll errors and cancels the build
+    polls_cap = 0
+    cancelled_cap = False
+
+    def handler_cap(request: httpx.Request) -> httpx.Response:
+        nonlocal polls_cap, cancelled_cap
+        if request.method == "POST" and request.url.path.endswith("/sandboxes/builds"):
+            return httpx.Response(201, json={"id": "bld_cap", "status": "building"})
+        if request.method == "POST" and request.url.path.endswith("/sandboxes/builds/bld_cap/cancel"):
+            cancelled_cap = True
+            return httpx.Response(200, json={"id": "bld_cap", "status": "cancelled"})
+        if request.method == "GET" and request.url.path.endswith("/sandboxes/builds/bld_cap"):
+            polls_cap += 1
+            return httpx.Response(503, json={"error": {"code": "unavailable", "message": "down"}})
+        return httpx.Response(404, json={"error": {"code": "not_found", "message": "unexpected"}})
+
+    http_cap = httpx.AsyncClient(transport=httpx.MockTransport(handler_cap))
+    c_cap = AsyncHedra(api_key="sk_test", base_url="https://api.hedra.test/v3", httpx_client=http_cap, max_retries=0)
+    try:
+        with pytest.raises(SandboxStreamError) as err_cap:
+            await Image.from_registry("alpine:3.20").run_commands("echo cap").build(
+                c_cap, poll_interval=0.01, timeout=None
+            )
+        assert polls_cap == 5
+        assert cancelled_cap is True
+        assert err_cap.value.details["build_id"] == "bld_cap"
+    finally:
+        await http_cap.aclose()
+
+
+# ------------------------------------------------------------------ 18. B13 & B14: external async client GC, startup-vs-close race, closed run guard
+
+
+def test_sync_client_external_async_gc_closes_thread_without_closing_external_httpx() -> None:
+    ext_http = httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={})))
+    ext_async = AsyncHedra(api_key="sk_ext", base_url="https://api.hedra.test/v3", httpx_client=ext_http)
+    client = Hedra(api_key="sk_ext", base_url="https://api.hedra.test/v3", sandbox_async_client=ext_async)
+    runner, _ = client._get_sandbox_sync_bridge()
+    assert runner.run(asyncio.sleep(0, result="ok")) == "ok"
+    bg_thread = runner._thread
+    assert bg_thread is not None and bg_thread.is_alive()
+
+    del client
+    gc.collect()
+    bg_thread.join(timeout=5.0)
+    assert not bg_thread.is_alive(), "Hedra(sandbox_async_client=...) leaked background thread after GC"
+    assert not ext_http.is_closed, "external httpx.AsyncClient must NOT be closed on sync client GC"
+    asyncio.run(ext_http.aclose())
+
+
+def test_sync_loop_runner_startup_vs_close_waits_for_ready_and_closed_run_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from hedra.sandbox_stream import sync as sync_mod
+
+    on_close_ran = threading.Event()
+    entered_thread_main = threading.Event()
+    allow_start = threading.Event()
+
+    async def on_close() -> None:
+        on_close_ran.set()
+
+    runner = _SyncLoopRunner(on_close=on_close)
+    real_thread_cls = threading.Thread
+
+    def delayed_thread(*args: Any, **kwargs: Any) -> threading.Thread:
+        orig_target = kwargs.get("target")
+        if callable(orig_target):
+
+            def wrapped_target() -> None:
+                entered_thread_main.set()
+                allow_start.wait(timeout=5.0)
+                orig_target()
+
+            kwargs["target"] = wrapped_target
+        return real_thread_cls(*args, **kwargs)
+
+    monkeypatch.setattr(sync_mod.threading, "Thread", delayed_thread)
+
+    # Start _ensure_started in a helper thread so main thread can race close() while _ready is unset
+    start_holder: list[asyncio.AbstractEventLoop] = []
+
+    def starter() -> None:
+        start_holder.append(runner._ensure_started())
+
+    st = real_thread_cls(target=starter)
+    st.start()
+    assert entered_thread_main.wait(timeout=5.0)
+
+    close_done = threading.Event()
+
+    def closer() -> None:
+        runner.close()
+        close_done.set()
+
+    ct = real_thread_cls(target=closer)
+    ct.start()
+    # Release _thread_main after closer has begun waiting on ready
+    allow_start.set()
+    st.join(timeout=5.0)
+    ct.join(timeout=5.0)
+    assert close_done.is_set()
+    assert on_close_ran.is_set()
+
+    # B14: closed runner run() raises RuntimeError immediately and closes the coroutine
+    async def never_runs() -> int:
+        return 1
+
+    with pytest.raises(RuntimeError, match="closed"):
+        runner.run(never_runs())
+
+
+# ------------------------------------------------------------------ 19. B14: CANCELLED->timeout in process.py & stream.py, dotenv trailing chars
+
+
+async def test_b14_write_error_cancelled_after_timeout_and_dotenv_trailing_chars(tmp_path: Path) -> None:
+    from hedra.sandbox_stream.process import AsyncProcess
+    from hedra.sandbox_stream.stream import AsyncTTYSession
+
+    cancelled_err = grpc.aio.AioRpcError(
+        code=grpc.StatusCode.CANCELLED,
+        initial_metadata=grpc.aio.Metadata(),
+        trailing_metadata=grpc.aio.Metadata(),
+        details="cancelled",
+    )
+
+    class _DummyCall:
+        async def read(self) -> Any:
+            return grpc.aio.EOF
+
+        def cancel(self) -> bool:
+            return True
+
+        def add_done_callback(self, _cb: Any) -> None:
+            return None
+
+    proc = AsyncProcess(_DummyCall())
+    await proc.wait()
+    proc._timed_out = True
+    with pytest.raises(SandboxStreamError) as proc_err:
+        await proc._handle_write_error(cancelled_err)
+    assert proc_err.value.code == "timeout"
+
+    tty = AsyncTTYSession(_DummyCall())
+    await asyncio.sleep(0.01)
+    tty._timed_out = True
+    tty._exit_code = 124
+    with pytest.raises(SandboxStreamError) as tty_err:
+        await tty._handle_write_error(cancelled_err)
+    assert tty_err.value.code == "timeout"
+    await tty.aclose()
+
+    # B14: from_dotenv rejects trailing non-comment text after closing quote without leaking secret
+    bad_trail = tmp_path / "trail.env"
+    bad_trail.write_text('API_SECRET="top-secret-val" extra-junk\n', encoding="utf-8")
+    with pytest.raises(ValueError) as trail_err:
+        Secret.from_dotenv(bad_trail)
+    assert "top-secret-val" not in str(trail_err.value)

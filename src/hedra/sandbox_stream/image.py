@@ -1370,6 +1370,8 @@ class Image:
                 return True
             if isinstance(exc, SandboxStreamError):
                 status_code = exc.details.get("http_status")
+                if exc.code == "unimplemented" or status_code == 501:
+                    return False
                 if exc.code in ("unreachable", "unavailable", "timeout"):
                     return True
                 if isinstance(status_code, int) and (status_code == 429 or status_code >= 500):
@@ -1448,6 +1450,10 @@ class Image:
                 except SandboxStreamError as poll_exc:
                     if _is_transient_poll_error(poll_exc):
                         consecutive_poll_errors += 1
+                        retry_after = poll_exc.details.get("retry_after")
+                        delay = poll_retry_backoff
+                        if isinstance(retry_after, (int, float)) and retry_after >= 0:
+                            delay = max(delay, float(retry_after))
                         if deadline is not None:
                             remaining = deadline - time.monotonic()
                             if remaining <= 0:
@@ -1458,13 +1464,15 @@ class Image:
                                     f"image build {build_id} timed out after {timeout}s",
                                     build_id=build_id,
                                 ) from poll_exc
-                            await asyncio.sleep(min(poll_retry_backoff, remaining))
+                            await asyncio.sleep(min(delay, remaining))
                             poll_retry_backoff = min(poll_retry_backoff * 2.0, 2.0)
                             continue
-                        if consecutive_poll_errors <= 5:
-                            await asyncio.sleep(poll_retry_backoff)
+                        if consecutive_poll_errors < 5:
+                            await asyncio.sleep(delay)
                             poll_retry_backoff = min(poll_retry_backoff * 2.0, 2.0)
                             continue
+                        with contextlib.suppress(Exception):
+                            await _cancel_build(client, build_id)
                     poll_exc.details.setdefault("build_id", build_id)
                     raise
         except asyncio.CancelledError:

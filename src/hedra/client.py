@@ -333,9 +333,10 @@ class Hedra(BaseHedra):
                 # runner closes once the client and its handles are gone, like one that existed then.
                 runner._post_close = evicted_post_close
                 runner.close_when_idle()
-            elif owns_async and not getattr(self, "_is_shared_default_sync_client", False):
-                # Explicit Hedra() clients stay retained while referenced (or while any SyncSandbox /
-                # handle survives), and stop their background thread automatically once collected.
+            elif not getattr(self, "_is_shared_default_sync_client", False):
+                # Explicit Hedra() clients (including sandbox_async_client=...) stay retained while
+                # referenced or while any sync handle survives, and stop their background thread
+                # automatically once collected (without closing an external httpx client).
                 runner.close_when_idle()
             return runner, async_client
 
@@ -524,6 +525,12 @@ class AsyncHedra(AsyncBaseHedra):
                 if accepts_scopes:
                     session_obj = await create_session(sandbox, replica=replica, scopes=scope_list)
                 else:
+                    warnings.warn(
+                        "injected sandboxes.create_session does not accept 'scopes'; "
+                        "minting an unscoped session may resume a paused sandbox",
+                        UserWarning,
+                        stacklevel=_user_stacklevel(),
+                    )
                     session_obj = await create_session(sandbox, replica=replica)
             else:
                 session_obj = await create_session(sandbox, replica=replica)

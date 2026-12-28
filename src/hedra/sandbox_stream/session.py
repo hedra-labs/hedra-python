@@ -36,23 +36,21 @@ def _minter_accepts_scopes(mint_session: SessionMinter) -> bool:
         sig = inspect.signature(mint_session)
     except (TypeError, ValueError):
         return False
-    params = list(sig.parameters.values())
-    if "scopes" in sig.parameters:
+    scopes_param = sig.parameters.get("scopes")
+    if scopes_param is not None and scopes_param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
         return True
-    positional = [
-        p
-        for p in params
-        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    ]
-    if len(positional) >= 3:
-        return True
-    return any(p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD) for p in params)
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
 
 
 _SessionCacheKey = tuple[str, int] | tuple[str, int, tuple[str, ...]]
 
 
 def _canonical_scopes(scopes: Sequence[str] | None) -> tuple[str, ...]:
+    if isinstance(scopes, (str, bytes)):
+        raise TypeError("scopes must be a sequence of scope strings, not str/bytes")
     if not scopes:
         return ()
     return tuple(sorted(set(scopes)))
@@ -110,8 +108,13 @@ class AsyncSandboxSessionManager:
 
     - Maintains a single ``grpc.aio.Channel`` per ``broker_url`` configured with
       an 8 MiB max receive message size and 30 s HTTP/2 keepalive.
-    - Caches minted JWTs keyed by ``(sandbox_id, replica)`` and transparently
-      re-mints when ``now >= expires_at - 60s`` or upon an auth failure.
+    - Caches minted JWTs keyed by ``(sandbox_id, replica)`` for unscoped
+      sessions and ``(sandbox_id, replica, scopes)`` for scoped sessions (such
+      as ``("sandbox:read",)`` for ``logs()``), transparently re-minting when
+      ``now >= expires_at - 60s`` or upon an auth failure.
+    - When ``scopes`` are requested, ``mint_session`` is called with the
+      ``scopes=...`` keyword argument if its signature accepts ``scopes`` or
+      ``**kwargs``; otherwise it is called as ``mint_session(sandbox, replica)``.
     """
 
     def __init__(
@@ -231,7 +234,7 @@ class AsyncSandboxSessionManager:
                     return self._get_or_create_channel(cached.broker_url), cached
 
             if scope_key and self._mint_accepts_scopes:
-                creds = await self._mint_session(sandbox, replica, list(scope_key))
+                creds = await self._mint_session(sandbox, replica, scopes=list(scope_key))
             else:
                 creds = await self._mint_session(sandbox, replica)
             if self._close_generation != generation:
