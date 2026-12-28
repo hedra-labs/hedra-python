@@ -313,7 +313,9 @@ class AsyncSandboxFile:
         exc_tb: TracebackType | None,
     ) -> None:
         if exc_type is not None and (
-            self._flush_failed or self._append_error is not None or not issubclass(exc_type, Exception)
+            self._flush_failed
+            or self._append_error is not None
+            or issubclass(exc_type, (asyncio.CancelledError, KeyboardInterrupt))
         ):
             self._closed = True
             return
@@ -827,6 +829,12 @@ class AsyncSandboxFilesystem:
 
         Supports ``async with await sb.open(path, "r") as f:`` as well as
         ``async with sb.open(path, "r") as f:`` and ``f = await sb.open(path, "r")``.
+
+        When exiting an ``async with`` block for a writable handle, buffered
+        writes are flushed like built-in ``open()`` (including on normal
+        exceptions, ``SystemExit``, and ``GeneratorExit``), except when a prior
+        ``flush()`` already failed or the block exited due to
+        ``asyncio.CancelledError`` or ``KeyboardInterrupt``.
         """
 
         async def _open() -> AsyncSandboxFile:

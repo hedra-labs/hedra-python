@@ -727,6 +727,13 @@ class SyncSandboxFilesystem:
         encoding: str = "utf-8",
         create_parents: bool = True,
     ) -> SyncSandboxFile:
+        """Open a file inside the sandbox via native ``FsRead`` / ``FsWrite`` RPCs.
+
+        Exiting a ``with`` block flushes buffered writes (including on normal
+        exceptions, ``SystemExit``, and ``GeneratorExit``) unless a prior
+        ``flush()`` already failed or exit was caused by ``KeyboardInterrupt``
+        or ``asyncio.CancelledError``.
+        """
         inner_file = self._runner.run(
             self._inner.open(path, mode=mode, encoding=encoding, create_parents=create_parents)._coro
         )
@@ -2141,7 +2148,13 @@ class SyncSandbox:
         encoding: str = "utf-8",
         create_parents: bool = True,
     ) -> SyncSandboxFile:
-        """Open a file inside the sandbox via native ``FsRead`` / ``FsWrite`` RPCs."""
+        """Open a file inside the sandbox via native ``FsRead`` / ``FsWrite`` RPCs.
+
+        Exiting a ``with`` block flushes buffered writes (including on normal
+        exceptions, ``SystemExit``, and ``GeneratorExit``) unless a prior
+        ``flush()`` already failed or exit was caused by ``KeyboardInterrupt``
+        or ``asyncio.CancelledError``.
+        """
         return self.fs.open(
             path,
             mode=mode,

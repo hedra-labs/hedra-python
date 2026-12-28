@@ -228,10 +228,10 @@ class Hedra(BaseHedra):
     """Synchronous Hedra SDK client with built-in sandbox streaming support.
 
     When passing ``sandbox_async_client``, that ``AsyncHedra`` instance remains
-    caller-owned (and should be dedicated to this wrapper rather than shared
-    across event loops): closing or garbage-collecting the ``Hedra`` wrapper
-    stops its background sync thread without closing the external client's
-    sandbox streams or ``httpx.AsyncClient``.
+    caller-owned: closing or garbage-collecting the ``Hedra`` wrapper stops its
+    background sync thread and closes only broker channels opened on that sync
+    runner loop, leaving the external client's ``httpx.AsyncClient`` and any
+    active streams on other event loops untouched.
     """
 
     def __init__(
@@ -328,6 +328,10 @@ class Hedra(BaseHedra):
                     await async_client.aclose_sandbox_streams()
                     with contextlib.suppress(Exception):
                         await async_client._client_wrapper.httpx_client.httpx_client.aclose()
+                else:
+                    manager = async_client._sandbox_session_manager
+                    if manager is not None:
+                        await manager.aclose_for_loop(asyncio.get_running_loop())
 
             from .sandbox_stream.sync import _SyncLoopRunner
 
@@ -440,12 +444,13 @@ class Hedra(BaseHedra):
         """Close owned sandbox gRPC channels and stop the background sync event loop.
 
         When an external ``sandbox_async_client`` was passed to ``Hedra(...)``,
-        this stops the background sync thread without closing the external
-        client's sandbox streams or ``httpx.AsyncClient`` (the caller owns its
-        lifecycle). No-op on the shared process-wide default client (created
-        when no explicit ``client`` is passed to ``SyncSandbox`` / ``Volume`` /
-        ``Secret``), so closing one handle never disrupts other threads; that
-        shared client is cleaned up at process exit.
+        this stops the background sync thread and closes only broker channels
+        opened on that runner loop, leaving the external client's
+        ``httpx.AsyncClient`` and active streams on other loops untouched (the
+        caller owns its lifecycle). No-op on the shared process-wide default
+        client (created when no explicit ``client`` is passed to
+        ``SyncSandbox`` / ``Volume`` / ``Secret``), so closing one handle never
+        disrupts other threads; that shared client is cleaned up at process exit.
         """
         if getattr(self, "_is_shared_default_sync_client", False):
             return

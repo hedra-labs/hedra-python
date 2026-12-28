@@ -2663,7 +2663,13 @@ class AsyncSandbox:
         encoding: str = "utf-8",
         create_parents: bool = True,
     ) -> _AsyncFileOpenContext:
-        """Open a file inside the sandbox via native ``FsRead`` / ``FsWrite`` RPCs."""
+        """Open a file inside the sandbox via native ``FsRead`` / ``FsWrite`` RPCs.
+
+        Exiting an ``async with`` block flushes buffered writes (including on
+        normal exceptions, ``SystemExit``, and ``GeneratorExit``) unless a prior
+        ``flush()`` already failed or exit was caused by ``asyncio.CancelledError``
+        or ``KeyboardInterrupt``.
+        """
         return self.fs.open(
             path,
             mode=mode,

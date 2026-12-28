@@ -2192,16 +2192,10 @@ class AsyncSandboxStream:
         except SandboxStreamError as exc:
             exec_err = exc
         finally:
-            if completed:
-                await asyncio.to_thread(recv_q.put, None)
-                await asyncio.to_thread(extractor.join)
-            else:
-                # Signal cancellation before draining so even if a second cancel abandons
-                # extractor.join(), the extractor thread stops before os.utime or any
-                # buffered next member / pending symlink.
+            def _abort_queue() -> None:
+                # Signal cancellation before draining so the extractor stops before
+                # os.utime or any buffered next member / pending symlink.
                 cancel_extract.set()
-                # Drain any queued chunks so the extractor aborts immediately instead of
-                # finalizing pending symlinks/dirs or blocking on a full queue.
                 while True:
                     try:
                         recv_q.get_nowait()
@@ -2214,7 +2208,36 @@ class AsyncSandboxStream:
                         recv_q.get_nowait()
                     with contextlib.suppress(queue.Full):
                         recv_q.put_nowait(_StreamEnded())
-                await asyncio.to_thread(extractor.join)
+
+            cancelled_in_finally = False
+            put_exc: BaseException | None = None
+            if completed:
+                try:
+                    await asyncio.to_thread(recv_q.put, None)
+                except asyncio.CancelledError:
+                    cancelled_in_finally = True
+                    _abort_queue()
+                except BaseException as exc:
+                    put_exc = exc
+                    _abort_queue()
+            else:
+                _abort_queue()
+
+            # Never return while the extractor thread is still alive: even under
+            # repeated cancellations, signal cancel_extract and keep shielding
+            # extractor.join() until the thread has exited.
+            join_fut = asyncio.ensure_future(asyncio.to_thread(extractor.join))
+            while True:
+                try:
+                    await asyncio.shield(join_fut)
+                    break
+                except asyncio.CancelledError:
+                    cancelled_in_finally = True
+                    _abort_queue()
+            if put_exc is not None:
+                raise put_exc
+            if cancelled_in_finally:
+                raise asyncio.CancelledError
 
         stderr.flush()
 

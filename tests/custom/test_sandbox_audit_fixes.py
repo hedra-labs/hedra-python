@@ -1727,27 +1727,179 @@ async def test_p10_cpjoinr_double_cancel_stops_extractor_before_next_member_and_
         await asyncio.sleep(0.01)
     assert entered_first_copy.is_set()
 
-    # First cancel enters cp_from's finally -> sets cancel_extract -> awaits to_thread(extractor.join)
+    # First cancel enters cp_from's finally -> sets cancel_extract -> shields extractor.join
     cp_task.cancel()
     await asyncio.sleep(0.05)
     assert not cp_task.done()
 
-    # Second cancel abandons await asyncio.to_thread(extractor.join) while extractor thread is still alive
+    # Second cancel MUST NOT abandon extractor.join: cp_from keeps waiting until extractor exits
     cp_task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(cp_task, timeout=5.0)
+    await asyncio.sleep(0.05)
+    assert not cp_task.done()
     assert not extractor_done.is_set()
 
-    # Simulate a successful retry writing v2 to dest/b.txt before the abandoned extractor resumes
-    retry_b = dest / "b.txt"
-    retry_b.write_bytes(b"v2-retry")
-
+    # Once the in-flight write finishes, extractor exits BEFORE cp_from raises CancelledError
     release_first_copy.set()
-    assert await asyncio.to_thread(extractor_done.wait, 5.0)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(cp_task, timeout=5.0)
+    assert extractor_done.is_set()
 
-    # Abandoned extractor must have stopped before os.utime on a.txt and before extracting buffered b.txt!
-    assert retry_b.read_bytes() == b"v2-retry"
+    # Extractor must have stopped before os.utime on a.txt and before extracting buffered b.txt!
+    assert not (dest / "b.txt").exists()
     assert not any(p.endswith("a.txt") for p in utime_calls)
+
+
+async def test_p10_cpjoinr_success_path_cancel_and_loop_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import queue as queue_mod
+
+    from hedra.sandbox_stream import stream as stream_mod
+
+    # 1. Cancel during `if completed:` success path waits for extractor and never leaves an orphan
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w|") as tf:
+        for name, data in (("pkg/a.txt", b"v1-a"), ("pkg/b.txt", b"v1-b")):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    full_tar = tar_buf.getvalue()
+
+    async def mint(_sb: str, _rep: int) -> SessionCredentials:
+        return SessionCredentials(
+            token="tok-cpjoinr-ok",
+            broker_url="127.0.0.1:1",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+    manager = AsyncSandboxSessionManager(mint, insecure=True)
+    stream = AsyncSandboxStream(manager, "sb_cpjoinr_ok")
+
+    entered_copy = threading.Event()
+    release_copy = threading.Event()
+    extractor_done = threading.Event()
+    orig_copy = stream_mod.shutil.copyfileobj
+    orig_extract_tar = stream_mod._extract_tar
+
+    def slow_copy(fsrc: Any, fdst: Any, length: int = 0) -> None:
+        entered_copy.set()
+        release_copy.wait(timeout=5.0)
+        orig_copy(fsrc, fdst, length)
+
+    def tracked_extract_tar(*args: Any, **kwargs: Any) -> None:
+        try:
+            orig_extract_tar(*args, **kwargs)
+        finally:
+            extractor_done.set()
+
+    monkeypatch.setattr(stream_mod.shutil, "copyfileobj", slow_copy)
+    monkeypatch.setattr(stream_mod, "_extract_tar", tracked_extract_tar)
+
+    async def fast_succeeding_exec(
+        argv: Any,
+        *,
+        on_stdout: Any = None,
+        on_stderr: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        assert on_stdout is not None
+        await on_stdout(full_tar)
+        # Exec returns 0 immediately -> cp_from enters `if completed:` while extractor is still in slow_copy!
+        return stream_mod.ExecResult(exit_code=0, stdout=b"", stderr=b"")
+
+    stream.exec = fast_succeeding_exec  # type: ignore[method-assign]
+    dest = tmp_path / "dest_ok"
+    cp_task = asyncio.create_task(stream.cp_from("/pkg", dest, compress=False))
+    for _ in range(100):
+        if entered_copy.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert entered_copy.is_set()
+    await asyncio.sleep(0.03)  # let fast_succeeding_exec return and enter `if completed:` join
+
+    cp_task.cancel()
+    await asyncio.sleep(0.05)
+    assert not cp_task.done(), "cp_from must not return while extractor is still alive on success-path cancel"
+    assert not extractor_done.is_set()
+
+    release_copy.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(cp_task, timeout=5.0)
+    assert extractor_done.is_set()
+    assert not (dest / "b.txt").exists()
+
+    # Restore monkeypatches for direct _extract_tar cancel_event checks
+    monkeypatch.undo()
+
+    # 2. Top-of-loop cancel_event check: dir member sets cancel_event (no copyfileobj/utime path)
+    #    -> subsequent file member MUST NOT be extracted
+    tar_dir = io.BytesIO()
+    with tarfile.open(fileobj=tar_dir, mode="w|") as tf:
+        d = tarfile.TarInfo("pkg/sub")
+        d.type = tarfile.DIRTYPE
+        tf.addfile(d)
+        f = tarfile.TarInfo("pkg/sub/later.txt")
+        f.size = 4
+        tf.addfile(f, io.BytesIO(b"data"))
+    ev_top = threading.Event()
+    q_top: queue_mod.Queue[bytes | stream_mod._StreamEnded | None] = queue_mod.Queue()
+    q_top.put(tar_dir.getvalue())
+    q_top.put(None)
+    dest_top = tmp_path / "dest_top"
+    dest_top.mkdir()
+
+    def cancel_on_dir(rel: str) -> None:
+        if rel.endswith("sub"):
+            ev_top.set()
+
+    with pytest.raises(stream_mod._StreamEnded):
+        stream_mod._extract_tar(
+            stream_mod._QueueReader(q_top),
+            str(dest_top),
+            "pkg",
+            "pkg",
+            umask=0o022,
+            on_member=cancel_on_dir,
+            cancel_event=ev_top,
+        )
+    assert not (dest_top / "pkg" / "sub" / "later.txt").exists()
+
+    # 3. Symlink-loop cancel_event check: setting cancel_event during 1st symlink stops 2nd symlink
+    tar_sym = io.BytesIO()
+    with tarfile.open(fileobj=tar_sym, mode="w|") as tf:
+        for sname, target_name in (("pkg/l1", "t1"), ("pkg/l2", "t2")):
+            s = tarfile.TarInfo(sname)
+            s.type = tarfile.SYMTYPE
+            s.linkname = target_name
+            tf.addfile(s)
+    ev_sym = threading.Event()
+    q_sym: queue_mod.Queue[bytes | stream_mod._StreamEnded | None] = queue_mod.Queue()
+    q_sym.put(tar_sym.getvalue())
+    q_sym.put(None)
+    dest_sym = tmp_path / "dest_sym"
+    dest_sym.mkdir()
+    orig_replace = stream_mod._replace_non_dir
+    sym_calls = 0
+
+    def cancel_after_first_symlink(p: str) -> None:
+        nonlocal sym_calls
+        sym_calls += 1
+        orig_replace(p)
+        if sym_calls == 1:
+            ev_sym.set()
+
+    monkeypatch.setattr(stream_mod, "_replace_non_dir", cancel_after_first_symlink)
+    with pytest.raises(stream_mod._StreamEnded):
+        stream_mod._extract_tar(
+            stream_mod._QueueReader(q_sym),
+            str(dest_sym),
+            "pkg",
+            "pkg",
+            umask=0o022,
+            cancel_event=ev_sym,
+        )
+    assert (dest_sym / "pkg" / "l1").is_symlink()
+    assert not (dest_sym / "pkg" / "l2").is_symlink()
 
 
 # ------------------------------------------------------------------ 21. P11-b8: flush on normal body exception, skip on failed flush or CancelledError
@@ -1811,7 +1963,7 @@ async def test_p11_b8_file_flushes_on_normal_exception_and_skips_on_failed_flush
         await asyncio.to_thread(run_sync_exc)
         assert (tmp_path / "z.bin").read_bytes() == b"SYNC_NEW"
 
-        # 4. Async: CancelledError (BaseException, not Exception) skips flush
+        # 4. Async: CancelledError skips flush
         await real_fs.write_bytes("/cancel.bin", b"KEEP")
         with pytest.raises(asyncio.CancelledError):
             async with real_fs.open("/cancel.bin", "wb") as fc:
@@ -1819,6 +1971,95 @@ async def test_p11_b8_file_flushes_on_normal_exception_and_skips_on_failed_flush
                 raise asyncio.CancelledError()
         assert (tmp_path / "cancel.bin").read_bytes() == b"KEEP"
         assert fc.closed is True
+
+        # 5. SystemExit(0) flushes buffered writes (both async & sync) like built-in open()
+        await real_fs.write_bytes("/sysexit.bin", b"OLD")
+        with pytest.raises(SystemExit):
+            async with real_fs.open("/sysexit.bin", "wb") as fse:
+                await fse.write(b"FLUSHED_ON_EXIT")
+                raise SystemExit(0)
+        assert (tmp_path / "sysexit.bin").read_bytes() == b"FLUSHED_ON_EXIT"
+
+        await real_fs.write_bytes("/sysexit_sync.bin", b"OLD")
+
+        def run_sync_sysexit() -> None:
+            sync_mgr = AsyncSandboxSessionManager(mint, insecure=True)
+            sync_real_fs = AsyncSandboxFilesystem(sync_mgr, "sb_p11b8_se")
+            try:
+                inner = runner.run(sync_real_fs.open("/sysexit_sync.bin", "wb").__aenter__())
+                with pytest.raises(SystemExit):
+                    with SyncSandboxFile(runner, inner) as sf:
+                        sf.write(b"SYNC_EXIT_FLUSH")
+                        raise SystemExit(0)
+            finally:
+                runner.run(sync_mgr.aclose())
+
+        await asyncio.to_thread(run_sync_sysexit)
+        assert (tmp_path / "sysexit_sync.bin").read_bytes() == b"SYNC_EXIT_FLUSH"
+
+        # 6. GeneratorExit (early gen.close() / agen.aclose()) flushes buffered writes like built-in open()
+        await real_fs.write_bytes("/genexit_async.bin", b"OLD")
+
+        async def async_gen() -> Any:
+            async with real_fs.open("/genexit_async.bin", "wb") as fg:
+                await fg.write(b"ASYNC_GEN_FLUSH")
+                yield 1
+
+        ag = async_gen()
+        assert await ag.__anext__() == 1
+        await ag.aclose()
+        assert (tmp_path / "genexit_async.bin").read_bytes() == b"ASYNC_GEN_FLUSH"
+
+        await real_fs.write_bytes("/genexit_sync.bin", b"OLD")
+
+        def run_sync_genexit() -> None:
+            sync_mgr = AsyncSandboxSessionManager(mint, insecure=True)
+            sync_real_fs = AsyncSandboxFilesystem(sync_mgr, "sb_p11b8_ge")
+            try:
+
+                def sync_gen() -> Any:
+                    inner = runner.run(sync_real_fs.open("/genexit_sync.bin", "wb").__aenter__())
+                    with SyncSandboxFile(runner, inner) as sf:
+                        sf.write(b"SYNC_GEN_FLUSH")
+                        yield 1
+
+                g = sync_gen()
+                assert next(g) == 1
+                g.close()
+            finally:
+                runner.run(sync_mgr.aclose())
+
+        await asyncio.to_thread(run_sync_genexit)
+        assert (tmp_path / "genexit_sync.bin").read_bytes() == b"SYNC_GEN_FLUSH"
+
+        # 7. Fail-once-then-succeed flush recovery clears _flush_failed so later writes flush on body exception
+        from hedra.sandbox_stream.filesystem import AsyncSandboxFile
+
+        fail_first_write = True
+        recovered_buf = bytearray()
+
+        class _FlakyOnceFs:
+            async def write_bytes(self, _path: str, data: bytes, *, append: bool = False, **kwargs: Any) -> Any:
+                nonlocal fail_first_write
+                if fail_first_write:
+                    fail_first_write = False
+                    raise SandboxUnreachableError("transient first flush failure")
+                if append:
+                    recovered_buf.extend(data)
+                else:
+                    recovered_buf[:] = data
+                return None
+
+        with pytest.raises(RuntimeError, match="post-recovery error"):
+            async with AsyncSandboxFile(_FlakyOnceFs(), "/recover.bin", "wb") as fr:  # type: ignore[arg-type]
+                await fr.write(b"ONE")
+                with pytest.raises(SandboxUnreachableError):
+                    await fr.flush()
+                # Recovery flush succeeds and MUST clear _flush_failed
+                await fr.flush()
+                await fr.write(b"TWO")
+                raise RuntimeError("post-recovery error")
+        assert bytes(recovered_buf) == b"ONETWO"
     finally:
         await asyncio.to_thread(runner.close)
         await manager.aclose()
@@ -1882,45 +2123,108 @@ async def test_p11_b13_external_sandbox_async_client_streams_survive_sync_wrappe
         exec_task = asyncio.create_task(sb_async.exec(["stream10"], on_stdout=on_stdout))
         await asyncio.wait_for(got_two.wait(), timeout=5.0)
 
-        # Create sync wrapper over ext_async, warm its runner thread with a sync call, then GC it!
+        # Create sync wrapper over ext_async, run a real sync gRPC exec on its runner loop, then GC it!
+        before_channels = session_mod._ACTIVE_GRPC_CHANNELS
+
         def warm_and_gc_wrapper() -> threading.Thread:
             h = Hedra(
                 api_key="sk_ext_live",
                 base_url="https://api.hedra.test/v3",
                 sandbox_async_client=ext_async,
             )
+            sb_sync = h.sandboxes.from_id("sb_ext_live")
+            sync_res = sb_sync.exec(["sync-call"])
+            assert sync_res.exit_code == 0
             runner, _ = h._get_sandbox_sync_bridge()
-            assert runner.run(asyncio.sleep(0, result="warm")) == "warm"
             bg = runner._thread
             assert bg is not None and bg.is_alive()
-            del h
+            del sb_sync, h
             gc.collect()
             bg.join(timeout=5.0)
             return bg
 
         bg_thread = await asyncio.to_thread(warm_and_gc_wrapper)
         assert not bg_thread.is_alive(), "sync wrapper background thread leaked after GC"
+        # Runner's channel was closed on wrapper GC; only owner's active channel remains!
+        assert session_mod._ACTIVE_GRPC_CHANNELS == before_channels
 
-        # Also test explicit close_sandbox_streams() on a second wrapper while exec_task is still running
+        # Also test explicit close_sandbox_streams() on a second wrapper that ALSO opens a gRPC channel!
         def warm_and_close_wrapper() -> None:
             h2 = Hedra(
                 api_key="sk_ext_live",
                 base_url="https://api.hedra.test/v3",
                 sandbox_async_client=ext_async,
             )
-            runner2, _ = h2._get_sandbox_sync_bridge()
-            assert runner2.run(asyncio.sleep(0, result="warm2")) == "warm2"
+            sb_sync2 = h2.sandboxes.from_id("sb_ext_live")
+            assert sb_sync2.exec(["sync-call-2"]).exit_code == 0
             h2.close_sandbox_streams()
 
         await asyncio.to_thread(warm_and_close_wrapper)
+        assert session_mod._ACTIVE_GRPC_CHANNELS == before_channels
 
-        # Caller's active async exec on ext_async MUST finish all 10 chunks undisturbed!
+        # Caller's active async exec on ext_async MUST finish all 10 chunks undisturbed,
+        # AND a fresh stream on ext_async after wrapper close/GC must also succeed (no 'Event loop is closed')!
         res = await asyncio.wait_for(exec_task, timeout=5.0)
         assert res.exit_code == 0
         assert len(chunks) == 10
+        res_after = await asyncio.wait_for(sb_async.exec(["after-wrapper-close"]), timeout=5.0)
+        assert res_after.exit_code == 0
         assert ext_async._sandbox_session_manager is not None
         assert not ext_http.is_closed
     finally:
         await ext_async.aclose_sandbox_streams()
         await ext_http.aclose()
         await server.stop(grace=0)
+
+    # Also verify a wrapper-only lifecycle (no owner stream) leaves _ACTIVE_GRPC_CHANNELS at exact baseline
+    baseline_ch = session_mod._ACTIVE_GRPC_CHANNELS
+    server2 = grpc.aio.server()
+    session_pb2_grpc.add_SessionServiceServicer_to_server(_SlowStreamExecBroker(), server2)
+    port2 = server2.add_insecure_port("127.0.0.1:0")
+    await server2.start()
+    addr2 = f"127.0.0.1:{port2}"
+
+    def handler2(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/sandboxes/sb_seq/session"):
+            return httpx.Response(
+                200,
+                json={
+                    "token": "tok-seq",
+                    "broker_url": addr2,
+                    "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
+                },
+            )
+        if request.url.path.endswith("/sandboxes/sb_seq"):
+            return httpx.Response(200, json={"id": "sb_seq", "status": "active"})
+        return httpx.Response(404, json={"error": {"code": "not_found", "message": "not found"}})
+
+    ext_http2 = httpx.AsyncClient(transport=httpx.MockTransport(handler2))
+    ext_async2 = AsyncHedra(
+        api_key="sk_seq",
+        base_url="https://api.hedra.test/v3",
+        httpx_client=ext_http2,
+        sandbox_broker_insecure=True,
+    )
+    try:
+
+        def run_two_sequential_wrappers() -> None:
+            for _ in range(2):
+                h = Hedra(
+                    api_key="sk_seq",
+                    base_url="https://api.hedra.test/v3",
+                    sandbox_async_client=ext_async2,
+                )
+                assert h.sandboxes.from_id("sb_seq").exec(["ok"]).exit_code == 0
+                h.close_sandbox_streams()
+
+        await asyncio.to_thread(run_two_sequential_wrappers)
+        assert session_mod._ACTIVE_GRPC_CHANNELS == baseline_ch
+        assert len(ext_async2._sandbox_session_manager._channels) == 0  # type: ignore[union-attr]
+        # Owner can STILL run a fresh stream on ext_async2 after both sync wrappers closed!
+        sb2 = AsyncSandbox(ext_async2, {"id": "sb_seq", "status": "active"})
+        assert (await asyncio.wait_for(sb2.exec(["owner-after"]), timeout=5.0)).exit_code == 0
+    finally:
+        await ext_async2.aclose_sandbox_streams()
+        await ext_http2.aclose()
+        await server2.stop(grace=0)
+    assert session_mod._ACTIVE_GRPC_CHANNELS == baseline_ch
