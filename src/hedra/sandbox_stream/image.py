@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 from ._http import _api_request, _generated_sandboxes_client, _to_dict
-from .errors import SandboxBuildError, SandboxUnreachableError
+from .errors import SandboxBuildError, SandboxStreamError, SandboxUnreachableError
 
 if TYPE_CHECKING:
     from ..client import AsyncHedra
@@ -1365,6 +1365,20 @@ class Image:
         build_id = str(build_data["id"])
         deadline = (time.monotonic() + timeout) if timeout is not None else None
 
+        def _is_transient_poll_error(exc: BaseException) -> bool:
+            if isinstance(exc, SandboxUnreachableError):
+                return True
+            if isinstance(exc, SandboxStreamError):
+                status_code = exc.details.get("http_status")
+                if exc.code in ("unreachable", "unavailable", "timeout"):
+                    return True
+                if isinstance(status_code, int) and (status_code == 429 or status_code >= 500):
+                    return True
+            return False
+
+        consecutive_poll_errors = 0
+        poll_retry_backoff = 0.25
+
         try:
             while True:
                 status = str(build_data.get("status") or "")
@@ -1414,7 +1428,45 @@ class Image:
                 if deadline is not None:
                     sleep_for = max(0.0, min(poll_interval, deadline - time.monotonic()))
                 await asyncio.sleep(sleep_for)
-                build_data = await _get_build(client, build_id)
+
+                if deadline is not None and time.monotonic() >= deadline:
+                    with contextlib.suppress(Exception):
+                        await _cancel_build(client, build_id)
+                    raise SandboxBuildError(
+                        "timeout",
+                        f"image build {build_id} timed out after {timeout}s",
+                        build_id=build_id,
+                    )
+
+                poll_timeout = (
+                    min(60.0, max(0.1, deadline - time.monotonic())) if deadline is not None else None
+                )
+                try:
+                    build_data = await _get_build(client, build_id, timeout=poll_timeout)
+                    consecutive_poll_errors = 0
+                    poll_retry_backoff = 0.25
+                except SandboxStreamError as poll_exc:
+                    if _is_transient_poll_error(poll_exc):
+                        consecutive_poll_errors += 1
+                        if deadline is not None:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                with contextlib.suppress(Exception):
+                                    await _cancel_build(client, build_id)
+                                raise SandboxBuildError(
+                                    "timeout",
+                                    f"image build {build_id} timed out after {timeout}s",
+                                    build_id=build_id,
+                                ) from poll_exc
+                            await asyncio.sleep(min(poll_retry_backoff, remaining))
+                            poll_retry_backoff = min(poll_retry_backoff * 2.0, 2.0)
+                            continue
+                        if consecutive_poll_errors <= 5:
+                            await asyncio.sleep(poll_retry_backoff)
+                            poll_retry_backoff = min(poll_retry_backoff * 2.0, 2.0)
+                            continue
+                    poll_exc.details.setdefault("build_id", build_id)
+                    raise
         except asyncio.CancelledError:
             with contextlib.suppress(BaseException):
                 await asyncio.shield(_cancel_build(client, build_id))
@@ -1523,13 +1575,13 @@ async def _create_build(
     return _to_dict(data)
 
 
-async def _get_build(client: Any, build_id: str) -> dict[str, Any]:
+async def _get_build(client: Any, build_id: str, *, timeout: float | None = None) -> dict[str, Any]:
     sandboxes = _generated_sandboxes_client(client)
     fn = getattr(sandboxes, "get_build", None)
     if callable(fn):
         return _to_dict(await fn(build_id))
     quoted = urllib.parse.quote(build_id, safe="")
-    _, data = await _api_request(client, "GET", f"sandboxes/builds/{quoted}")
+    _, data = await _api_request(client, "GET", f"sandboxes/builds/{quoted}", timeout=timeout)
     return _to_dict(data)
 
 

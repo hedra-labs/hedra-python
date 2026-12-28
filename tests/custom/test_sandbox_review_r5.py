@@ -941,9 +941,15 @@ def scripted(
         manager = AsyncSandboxSessionManager(mint, insecure=True)
         real_invalidate = manager.invalidate
 
-        def invalidate(sandbox: str, replica: int = 0, *, token: str | None = None) -> None:
+        def invalidate(
+            sandbox: str,
+            replica: int = 0,
+            *,
+            token: str | None = None,
+            scopes: Any = None,
+        ) -> None:
             dropped.append(str(token))
-            real_invalidate(sandbox, replica, token=token)
+            real_invalidate(sandbox, replica, token=token, scopes=scopes)
 
         manager.invalidate = invalidate  # type: ignore[method-assign]
         return manager
@@ -1078,7 +1084,8 @@ async def test_r12_logs_and_port_forward_auth_failures_drop_the_token(
                 assert time.monotonic() < deadline, "the forward never retried"
                 await asyncio.sleep(0.01)
             writer.close()
-        assert dropped == ["tok-3"], "the retry's own failure is not an auth retry"
+        assert dropped == ["tok-3", "tok-4"], "both rejected tokens are evicted without a third attempt"
+        assert len(calls) == 4  # 2 logs calls + 2 port-forward attempts (no 3rd attempt)
     finally:
         await manager.aclose()
 

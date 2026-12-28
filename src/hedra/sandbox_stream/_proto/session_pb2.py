@@ -453,6 +453,7 @@ def _build_session_file() -> Any:
         oneof_index=0,
     )
     _add_field(fs_write_chunk, "data", 2, _F.TYPE_BYTES, oneof_index=0)
+    _add_field(fs_write_chunk, "finish", 3, _F.TYPE_BOOL, oneof_index=0)
 
     return _POOL.AddSerializedFile(f.SerializeToString())
 

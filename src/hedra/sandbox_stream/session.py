@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import sys
 import threading
@@ -27,7 +28,41 @@ _GRPC_OWNER_PID: int | None = None
 _ACTIVE_GRPC_CHANNELS: int = 0
 _GRPC_PID_LOCK = threading.Lock()
 
-SessionMinter = Callable[[str, int], Awaitable["SessionCredentials"]]
+SessionMinter = Callable[..., Awaitable["SessionCredentials"]]
+
+
+def _minter_accepts_scopes(mint_session: SessionMinter) -> bool:
+    try:
+        sig = inspect.signature(mint_session)
+    except (TypeError, ValueError):
+        return False
+    params = list(sig.parameters.values())
+    if "scopes" in sig.parameters:
+        return True
+    positional = [
+        p
+        for p in params
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if len(positional) >= 3:
+        return True
+    return any(p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD) for p in params)
+
+
+_SessionCacheKey = tuple[str, int] | tuple[str, int, tuple[str, ...]]
+
+
+def _canonical_scopes(scopes: Sequence[str] | None) -> tuple[str, ...]:
+    if not scopes:
+        return ()
+    return tuple(sorted(set(scopes)))
+
+
+def _cache_key(sandbox: str, replica: int, scopes: Sequence[str] | None = None) -> _SessionCacheKey:
+    scope_key = _canonical_scopes(scopes)
+    if scope_key:
+        return (sandbox, replica, scope_key)
+    return (sandbox, replica)
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -90,6 +125,7 @@ class AsyncSandboxSessionManager:
         grpc_options: Sequence[tuple[str, Any]] | None = None,
     ) -> None:
         self._mint_session = mint_session
+        self._mint_accepts_scopes = _minter_accepts_scopes(mint_session)
         self._insecure = insecure
         self._root_certificates = root_certificates
         self._refresh_margin = refresh_margin
@@ -98,9 +134,10 @@ class AsyncSandboxSessionManager:
             tuple(grpc_options) if grpc_options is not None else _GRPC_OPTIONS
         )
         self._channels: dict[str, grpc.aio.Channel] = {}
-        self._credentials: dict[tuple[str, int], SessionCredentials] = {}
-        self._key_locks: dict[tuple[str, int], asyncio.Lock] = {}
+        self._credentials: dict[_SessionCacheKey, SessionCredentials] = {}
+        self._key_locks: dict[_SessionCacheKey, asyncio.Lock] = {}
         self._unsupported_exec_timeout: set[tuple[str, int]] = set()
+        self._close_generation: int = 0
 
     def is_exec_timeout_unsupported(self, sandbox: str, replica: int = 0) -> bool:
         """Return True if ``(sandbox, replica)`` previously rejected ``ExecStart.timeout_seconds``."""
@@ -116,7 +153,7 @@ class AsyncSandboxSessionManager:
     def _is_valid(self, creds: SessionCredentials) -> bool:
         return self._now() < (_ensure_utc(creds.expires_at) - self._refresh_margin)
 
-    def _lock_for(self, key: tuple[str, int]) -> asyncio.Lock:
+    def _lock_for(self, key: _SessionCacheKey) -> asyncio.Lock:
         lock = self._key_locks.get(key)
         if lock is None:
             lock = asyncio.Lock()
@@ -167,20 +204,25 @@ class AsyncSandboxSessionManager:
         *,
         force_refresh: bool = False,
         stale_token: str | None = None,
+        scopes: Sequence[str] | None = None,
     ) -> tuple[grpc.aio.Channel, SessionCredentials]:
-        """Return ``(channel, credentials)`` for ``(sandbox, replica)``.
+        """Return ``(channel, credentials)`` for ``(sandbox, replica, scopes)``.
 
         Reuses a cached JWT while ``now < expires_at - 60s`` unless
         ``force_refresh=True``. When ``stale_token`` is provided with
         ``force_refresh=True``, another coroutine's concurrent refresh to a
         newer token is reused instead of double-minting.
         """
-        key = (sandbox, replica)
+        scope_key = _canonical_scopes(scopes)
+        key = _cache_key(sandbox, replica, scope_key)
+        generation = self._close_generation
         cached = self._credentials.get(key)
         if not force_refresh and cached is not None and self._is_valid(cached):
             return self._get_or_create_channel(cached.broker_url), cached
 
         async with self._lock_for(key):
+            if self._close_generation != generation:
+                raise SandboxStreamError("cancelled", "session manager closed during session mint")
             cached = self._credentials.get(key)
             if cached is not None and self._is_valid(cached):
                 if not force_refresh:
@@ -188,17 +230,34 @@ class AsyncSandboxSessionManager:
                 if stale_token is not None and cached.token != stale_token:
                     return self._get_or_create_channel(cached.broker_url), cached
 
-            creds = await self._mint_session(sandbox, replica)
+            if scope_key and self._mint_accepts_scopes:
+                creds = await self._mint_session(sandbox, replica, list(scope_key))
+            else:
+                creds = await self._mint_session(sandbox, replica)
+            if self._close_generation != generation:
+                raise SandboxStreamError("cancelled", "session manager closed during session mint")
             self._credentials[key] = creds
             return self._get_or_create_channel(creds.broker_url), creds
 
-    def invalidate(self, sandbox: str, replica: int = 0, *, token: str | None = None) -> None:
-        """Evict the cached JWT for ``(sandbox, replica)``.
+    def invalidate(
+        self,
+        sandbox: str,
+        replica: int = 0,
+        *,
+        token: str | None = None,
+        scopes: Sequence[str] | None = None,
+    ) -> None:
+        """Evict the cached JWT for ``(sandbox, replica, scopes)``.
 
         If ``token`` is given, evicts only when the cached entry still holds
-        that exact token.
+        that exact token. If both ``token`` and ``scopes`` are omitted, evicts
+        every cached scope bucket for ``(sandbox, replica)``.
         """
-        key = (sandbox, replica)
+        if token is None and scopes is None:
+            for existing_key in [k for k in self._credentials if k[0] == sandbox and k[1] == replica]:
+                self._credentials.pop(existing_key, None)
+            return
+        key = _cache_key(sandbox, replica, scopes)
         cached = self._credentials.get(key)
         if cached is None:
             return
@@ -209,6 +268,7 @@ class AsyncSandboxSessionManager:
     async def aclose(self) -> None:
         """Close all shared gRPC channels and clear cached credentials."""
         global _GRPC_OWNER_PID, _ACTIVE_GRPC_CHANNELS
+        self._close_generation += 1
         channels = list(self._channels.values())
         self._channels.clear()
         self._credentials.clear()

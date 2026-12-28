@@ -536,6 +536,8 @@ class AsyncProcess:
                 raise SandboxStreamError("failed_precondition", "the process has already exited") from None
             if not self._received_any_frame and _is_auth_error(rpc_exc) and self._manager is not None:
                 self._manager.invalidate(self._sandbox, self._replica, token=self._token)
+            if self._timed_out and rpc_exc.code() == grpc.StatusCode.CANCELLED:
+                raise SandboxStreamError("timeout", "the command timed out") from None
             if self._client_deadline is not None and rpc_exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
                 self._timed_out = True
                 self._returncode = 124

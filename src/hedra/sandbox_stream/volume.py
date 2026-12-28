@@ -412,20 +412,22 @@ class Volume:
             raise _map_unimplemented(exc, f"GET /sandboxes/volumes/{clean}", allow_domain_not_found=True) from None
         return cls(str(dumped.get("name") or clean), data=dumped, client=resolved)
 
-    async def areload(self, *, client: AsyncHedra | None = None) -> Volume:
-        """Reload metadata (``id``, ``generation``, ``file_count``, ``total_bytes``, etc.) from ``GET /sandboxes/volumes/{name}``."""
-        resolved = _resolve_async_client(client or self._client)
+    async def _afetch_view(self, resolved: AsyncHedra) -> dict[str, Any]:
         raw = _generated_sandboxes_client(resolved)
         fn = getattr(raw, "get_volume", None)
         try:
             if callable(fn):
-                dumped = _to_dict(await fn(self._name))
-            else:
-                quoted = urllib.parse.quote(self._name, safe="")
-                _, data = await _api_request(resolved, "GET", f"sandboxes/volumes/{quoted}")
-                dumped = _to_dict(data)
+                return _to_dict(await fn(self._name))
+            quoted = urllib.parse.quote(self._name, safe="")
+            _, data = await _api_request(resolved, "GET", f"sandboxes/volumes/{quoted}")
+            return _to_dict(data)
         except SandboxStreamError as exc:
             raise _map_unimplemented(exc, f"GET /sandboxes/volumes/{self._name}", allow_domain_not_found=True) from None
+
+    async def areload(self, *, client: AsyncHedra | None = None) -> Volume:
+        """Reload metadata (``id``, ``generation``, ``file_count``, ``total_bytes``, etc.) from ``GET /sandboxes/volumes/{name}``."""
+        resolved = _resolve_async_client(client or self._client)
+        dumped = await self._afetch_view(resolved)
         self._apply_view(dumped)
         return self
 
@@ -673,7 +675,21 @@ class Volume:
         deletes: _List[str],
     ) -> VolumeCommit:
         if self._generation is None:
-            await self.areload(client=resolved)
+            initial_view = await self._afetch_view(resolved)
+            initial_id = initial_view.get("id")
+            if self._id is not None and initial_id is not None and str(initial_id) != self._id:
+                raise SandboxStreamError(
+                    "conflict",
+                    f"volume {self._name} was replaced (expected volume id {self._id!r}, got {str(initial_id)!r}); "
+                    "reload the handle explicitly to target the replacement volume",
+                    {
+                        "volume": self._name,
+                        "expected_volume_id": self._id,
+                        "current_volume_id": str(initial_id),
+                    },
+                )
+            self._apply_view(initial_view)
+        pinned_id = self._id
         quoted = urllib.parse.quote(self._name, safe="")
 
         for attempt in range(_MAX_COMMIT_RETRIES + 1):
@@ -682,8 +698,8 @@ class Volume:
                 "puts": puts,
                 "deletes": deletes,
             }
-            if self._id is not None:
-                body["expected_volume_id"] = self._id
+            if pinned_id is not None:
+                body["expected_volume_id"] = pinned_id
 
             try:
                 _, data = await _api_request(
@@ -698,7 +714,20 @@ class Volume:
                 return commit
             except SandboxStreamError as exc:
                 if _is_cas_conflict(exc) and attempt < _MAX_COMMIT_RETRIES:
-                    await self.areload(client=resolved)
+                    fresh = await self._afetch_view(resolved)
+                    fresh_id = fresh.get("id")
+                    if pinned_id is not None and fresh_id is not None and str(fresh_id) != pinned_id:
+                        raise SandboxStreamError(
+                            "conflict",
+                            f"volume {self._name} was replaced (expected volume id {pinned_id!r}, got {str(fresh_id)!r}); "
+                            "refusing to retry commit against a different volume",
+                            {
+                                "volume": self._name,
+                                "expected_volume_id": pinned_id,
+                                "current_volume_id": str(fresh_id),
+                            },
+                        ) from None
+                    self._apply_view(fresh)
                     continue
                 raise _map_unimplemented(
                     exc,

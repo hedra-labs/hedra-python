@@ -333,6 +333,10 @@ class Hedra(BaseHedra):
                 # runner closes once the client and its handles are gone, like one that existed then.
                 runner._post_close = evicted_post_close
                 runner.close_when_idle()
+            elif owns_async and not getattr(self, "_is_shared_default_sync_client", False):
+                # Explicit Hedra() clients stay retained while referenced (or while any SyncSandbox /
+                # handle survives), and stop their background thread automatically once collected.
+                runner.close_when_idle()
             return runner, async_client
 
     def create_sandbox(
@@ -494,23 +498,46 @@ class AsyncHedra(AsyncBaseHedra):
         if self._sandboxes_client is not None:
             self._sandboxes_client._generated = value
 
-    async def _mint_sandbox_session(self, sandbox: str, replica: int) -> "SessionCredentials":
+    async def _mint_sandbox_session(
+        self,
+        sandbox: str,
+        replica: int,
+        scopes: typing.Optional[typing.Sequence[str]] = None,
+    ) -> "SessionCredentials":
+        import inspect
+
         from .sandbox_stream._http import _generated_sandboxes_client
         from .sandbox_stream.errors import SandboxStreamError, SandboxUnreachableError
 
+        scope_list = list(scopes) if scopes else None
         sandboxes_client = _generated_sandboxes_client(self)
         create_session = getattr(sandboxes_client, "create_session", None)
         if callable(create_session):
-            session_obj = await create_session(sandbox, replica=replica)
+            if scope_list is not None:
+                try:
+                    sig = inspect.signature(create_session)
+                    accepts_scopes = "scopes" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_scopes = False
+                if accepts_scopes:
+                    session_obj = await create_session(sandbox, replica=replica, scopes=scope_list)
+                else:
+                    session_obj = await create_session(sandbox, replica=replica)
+            else:
+                session_obj = await create_session(sandbox, replica=replica)
             return _parse_session_credentials(session_obj)
 
         path = f"sandboxes/{urllib.parse.quote(sandbox, safe='')}/session"
+        req_kwargs: typing.Dict[str, typing.Any] = {
+            "method": "POST",
+            "params": {"replica": replica},
+        }
+        if scope_list is not None:
+            req_kwargs["json"] = {"scopes": scope_list}
         try:
-            response = await self._client_wrapper.httpx_client.request(
-                path,
-                method="POST",
-                params={"replica": replica},
-            )
+            response = await self._client_wrapper.httpx_client.request(path, **req_kwargs)
         except httpx.HTTPError as exc:
             raise SandboxUnreachableError(f"failed to mint sandbox session: {exc}") from exc
 

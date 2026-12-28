@@ -170,6 +170,8 @@ class AsyncSandboxFile:
         # Write state
         self._write_buf = bytearray()
         self._flushed_once = False
+        self._last_flush_failed = False
+        self._append_error: BaseException | None = None
 
     @property
     def path(self) -> str:
@@ -222,17 +224,21 @@ class AsyncSandboxFile:
         self._ensure_open()
         if not self._writable:
             raise OSError(f"file {self._path!r} is not open for writing (mode={self._mode!r})")
+        if self._append_error is not None:
+            raise self._append_error
 
         if self._binary:
             if isinstance(data, str) or not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError(f"a bytes-like object is required, not {type(data).__name__}")
             raw = bytes(data)
             self._write_buf.extend(raw)
+            self._last_flush_failed = False
             return len(raw)
 
         if not isinstance(data, str):
             raise TypeError(f"write() argument must be str, not {type(data).__name__}")
         self._write_buf.extend(data.encode(self._encoding))
+        self._last_flush_failed = False
         return len(data)
 
     async def flush(self) -> None:
@@ -240,18 +246,37 @@ class AsyncSandboxFile:
         self._ensure_open()
         if not self._writable:
             return
+        if self._append_error is not None:
+            raise self._append_error
         if not self._write_buf and (self._flushed_once or self._append):
             return
         payload = bytes(self._write_buf)
-        self._write_buf.clear()
         use_append = self._append or self._flushed_once
-        await self._fs.write_bytes(
-            self._path,
-            payload,
-            create_parents=self._create_parents,
-            append=use_append,
-        )
+        try:
+            await self._fs.write_bytes(
+                self._path,
+                payload,
+                create_parents=self._create_parents,
+                append=use_append,
+            )
+        except BaseException as exc:
+            self._last_flush_failed = True
+            if use_append:
+                # An interrupted or failed append may have written part of payload on the broker;
+                # never silently succeed or blindly re-append the same bytes on a later flush/aclose.
+                del self._write_buf[: len(payload)]
+                self._append_error = (
+                    exc
+                    if isinstance(exc, Exception)
+                    else SandboxStreamError(
+                        "cancelled",
+                        f"append flush to {self._path!r} was interrupted; partial data may have been written",
+                    )
+                )
+            raise
+        del self._write_buf[: len(payload)]
         self._flushed_once = True
+        self._last_flush_failed = False
 
     async def aclose(self) -> None:
         """Flush pending writes (if any) and close the file handle."""
@@ -259,6 +284,8 @@ class AsyncSandboxFile:
             return
         try:
             if self._writable:
+                if self._append_error is not None:
+                    raise self._append_error
                 await self.flush()
         finally:
             self._closed = True
@@ -272,6 +299,9 @@ class AsyncSandboxFile:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
+        if exc_type is not None and (self._last_flush_failed or self._append_error is not None):
+            self._closed = True
+            return
         await self.aclose()
 
 
@@ -531,6 +561,7 @@ class AsyncSandboxFilesystem:
                 for offset in range(0, len(raw), _FS_WRITE_CHUNK):
                     sent_data = True
                     await call.write(session_pb2.FsWriteChunk(data=raw[offset : offset + _FS_WRITE_CHUNK]))
+                await call.write(session_pb2.FsWriteChunk(finish=True))
                 await call.done_writing()
                 resp = await call
                 if resp.HasField("info"):

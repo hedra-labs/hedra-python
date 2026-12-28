@@ -55,6 +55,8 @@ if TYPE_CHECKING:
 
 _STDIN_CHUNK = 32 << 10
 _PORT_CHUNK = 32 << 10
+_PORT_AUTH_REPLAY_MAX = 1 << 20
+_LOGS_SESSION_SCOPES: tuple[str, ...] = ("sandbox:read",)
 _STDERR_MAX = 64 << 10
 _PROBE_MAX = 4 << 10
 _QUEUE_DEPTH = 16
@@ -337,6 +339,8 @@ class AsyncTTYSession:
                 raise SandboxStreamError("failed_precondition", "the PTY process has already exited") from None
             if not self._received_any_frame and _is_auth_error(rpc_exc) and self._manager is not None:
                 self._manager.invalidate(self._sandbox, self._replica, token=self._token)
+            if self._timed_out and rpc_exc.code() == grpc.StatusCode.CANCELLED:
+                raise SandboxStreamError("timeout", "the PTY command timed out") from None
             if self._client_deadline is not None and rpc_exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
                 self._timed_out = True
                 self._exit_code = 124
@@ -703,6 +707,11 @@ class AsyncPortForward:
         _, grpc_aio = require_grpc()
         session_pb2, session_pb2_grpc = require_proto()
         call: Any = None
+        abort_transport = False
+        attempt0_chunks: list[bytes] = []
+        attempt0_buffered_bytes = 0
+        attempt0_local_eof = False
+        attempt0_replay_overflow = False
         try:
             stale_token: str | None = None
             for attempt in range(2):
@@ -714,20 +723,51 @@ class AsyncPortForward:
                 )
                 stub = session_pb2_grpc.SessionServiceStub(channel)
                 call = stub.PortForward(metadata=(("authorization", f"Bearer {creds.token}"),))
+                first_status = _watch_first_status(call)
+                remote_transferred = False
                 try:
                     await call.write(session_pb2.PortClientFrame(open=self._remote_port))
-                    relayed_any = await self._pump_bidirectional(reader, writer, call)
-                    if relayed_any is None:
-                        return
+                    if attempt > 0 and attempt0_chunks:
+                        for chunk in attempt0_chunks:
+                            await call.write(session_pb2.PortClientFrame(data=chunk))
+                        attempt0_chunks.clear()
+                    if attempt > 0 and attempt0_local_eof:
+                        await call.write(session_pb2.PortClientFrame(eof=True))
+                        await call.done_writing()
+
+                    (
+                        remote_transferred,
+                        attempt0_buffered_bytes,
+                        attempt0_local_eof,
+                        attempt0_replay_overflow,
+                    ) = await self._pump_bidirectional(
+                        reader,
+                        writer,
+                        call,
+                        first_status=first_status,
+                        attempt=attempt,
+                        attempt0_chunks=attempt0_chunks,
+                        attempt0_buffered_bytes=attempt0_buffered_bytes,
+                        attempt0_local_eof=attempt0_local_eof,
+                        attempt0_replay_overflow=attempt0_replay_overflow,
+                    )
                     return
                 except grpc_aio.AioRpcError as exc:
-                    if attempt == 0 and _is_auth_error(exc):
+                    exc = _unmask_rpc_error(exc, first_status)
+                    if _is_auth_error(exc):
                         self._manager.invalidate(self._sandbox, self._replica, token=creds.token)
+                    if (
+                        attempt == 0
+                        and not remote_transferred
+                        and not attempt0_replay_overflow
+                        and _is_auth_error(exc)
+                    ):
                         stale_token = creds.token
                         with contextlib.suppress(Exception):
                             call.cancel()
                         call = None
                         continue
+                    abort_transport = True
                     return
         except asyncio.CancelledError:
             if call is not None:
@@ -735,6 +775,7 @@ class AsyncPortForward:
                     call.cancel()
             raise
         except Exception:
+            abort_transport = True
             if call is not None:
                 with contextlib.suppress(Exception):
                     call.cancel()
@@ -742,32 +783,58 @@ class AsyncPortForward:
             if call is not None:
                 with contextlib.suppress(Exception):
                     call.cancel()
-            if not writer.is_closing():
-                writer.close()
-            with contextlib.suppress(Exception):
-                await writer.wait_closed()
+            if abort_transport:
+                transport = getattr(writer, "transport", None)
+                abort_fn = getattr(transport, "abort", None)
+                if callable(abort_fn):
+                    with contextlib.suppress(Exception):
+                        abort_fn()
+                elif not writer.is_closing():
+                    writer.close()
+            else:
+                if not writer.is_closing():
+                    writer.close()
+                with contextlib.suppress(Exception):
+                    await writer.wait_closed()
 
     async def _pump_bidirectional(
         self,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
         call: Any,
-    ) -> bool:
+        *,
+        first_status: _FirstRpcStatus,
+        attempt: int,
+        attempt0_chunks: list[bytes],
+        attempt0_buffered_bytes: int,
+        attempt0_local_eof: bool,
+        attempt0_replay_overflow: bool,
+    ) -> tuple[bool, int, bool, bool]:
         _, grpc_aio = require_grpc()
         session_pb2, _ = require_proto()
-        transferred = False
+        remote_transferred = False
         grpc_error: grpc.aio.AioRpcError | None = None
 
         async def tcp_to_grpc() -> None:
-            nonlocal transferred
+            nonlocal attempt0_buffered_bytes, attempt0_local_eof, attempt0_replay_overflow
+            if attempt > 0 and attempt0_local_eof:
+                return
             try:
                 while True:
                     chunk = await reader.read(_PORT_CHUNK)
                     if not chunk:
+                        if attempt == 0 and not remote_transferred:
+                            attempt0_local_eof = True
                         await call.write(session_pb2.PortClientFrame(eof=True))
                         await call.done_writing()
                         return
-                    transferred = True
+                    if attempt == 0 and not remote_transferred and not attempt0_replay_overflow:
+                        if attempt0_buffered_bytes + len(chunk) <= _PORT_AUTH_REPLAY_MAX:
+                            attempt0_chunks.append(chunk)
+                            attempt0_buffered_bytes += len(chunk)
+                        else:
+                            attempt0_replay_overflow = True
+                            attempt0_chunks.clear()
                     await call.write(session_pb2.PortClientFrame(data=chunk))
             except asyncio.CancelledError:
                 raise
@@ -775,7 +842,7 @@ class AsyncPortForward:
                 return
 
         async def grpc_to_tcp() -> None:
-            nonlocal transferred, grpc_error
+            nonlocal remote_transferred, grpc_error
             try:
                 while True:
                     frame = await call.read()
@@ -783,19 +850,24 @@ class AsyncPortForward:
                         break
                     which = frame.WhichOneof("frame")
                     if which == "data" and frame.data:
-                        transferred = True
+                        remote_transferred = True
+                        if attempt0_chunks:
+                            attempt0_chunks.clear()
                         writer.write(bytes(frame.data))
                         await writer.drain()
                     elif which == "eof":
+                        remote_transferred = True
                         break
             except asyncio.CancelledError:
                 raise
             except grpc_aio.AioRpcError as exc:
-                grpc_error = exc
+                grpc_error = _unmask_rpc_error(exc, first_status)
             except OSError:
                 return
             finally:
-                if (grpc_error is None or transferred) and writer.can_write_eof() and not writer.is_closing():
+                # Only send clean TCP FIN on clean remote EOF; broker errors abort the transport
+                # so the local client sees a reset rather than mistaking truncated data for EOF.
+                if grpc_error is None and writer.can_write_eof() and not writer.is_closing():
                     with contextlib.suppress(OSError, RuntimeError):
                         writer.write_eof()
 
@@ -812,9 +884,9 @@ class AsyncPortForward:
                 down_task.cancel()
             await asyncio.gather(up_task, down_task, return_exceptions=True)
 
-        if grpc_error is not None and not transferred:
+        if grpc_error is not None:
             raise grpc_error
-        return transferred
+        return remote_transferred, attempt0_buffered_bytes, attempt0_local_eof, attempt0_replay_overflow
 
     async def aclose(self) -> None:
         """Stop accepting new connections and cancel all active forwarded streams."""
@@ -2078,6 +2150,7 @@ class AsyncSandboxStream:
             stderr.write(chunk)
 
         aborted = False
+        completed = False
         result: ExecResult | None = None
         exec_err: SandboxStreamError | None = None
         download_script = _DOWNLOAD_SCRIPT_GZ if compress else _DOWNLOAD_SCRIPT
@@ -2098,14 +2171,32 @@ class AsyncSandboxStream:
                 else:
                     if tail and not extract_failed.is_set():
                         await asyncio.to_thread(recv_q.put, tail)
+                    if not extract_failed.is_set():
+                        completed = True
         except _CopyAborted:
             aborted = True
         except SandboxStreamError as exc:
             exec_err = exc
         finally:
-            sentinel: _StreamEnded | None = _StreamEnded() if (exec_err is not None or decode_err is not None) else None
-            await asyncio.to_thread(recv_q.put, sentinel)
-            await asyncio.to_thread(extractor.join)
+            if completed:
+                await asyncio.to_thread(recv_q.put, None)
+                await asyncio.to_thread(extractor.join)
+            else:
+                # Drain any queued chunks so the extractor aborts immediately instead of
+                # finalizing pending symlinks/dirs or blocking on a full queue.
+                while True:
+                    try:
+                        recv_q.get_nowait()
+                    except queue.Empty:
+                        break
+                try:
+                    recv_q.put_nowait(_StreamEnded())
+                except queue.Full:
+                    with contextlib.suppress(queue.Empty):
+                        recv_q.get_nowait()
+                    with contextlib.suppress(queue.Full):
+                        recv_q.put_nowait(_StreamEnded())
+                extractor.join(timeout=5.0)
 
         stderr.flush()
 
@@ -2221,6 +2312,7 @@ class AsyncSandboxStream:
                 self._replica,
                 force_refresh=(attempt > 0),
                 stale_token=stale_token,
+                scopes=_LOGS_SESSION_SCOPES,
             )
             stub = session_pb2_grpc.SessionServiceStub(channel)
             call = stub.Logs(req, metadata=(("authorization", f"Bearer {creds.token}"),))
@@ -2240,7 +2332,12 @@ class AsyncSandboxStream:
                 return
             except grpc_aio.AioRpcError as exc:
                 if _is_auth_error(exc):
-                    self._manager.invalidate(self._sandbox, self._replica, token=creds.token)
+                    self._manager.invalidate(
+                        self._sandbox,
+                        self._replica,
+                        token=creds.token,
+                        scopes=_LOGS_SESSION_SCOPES,
+                    )
                     if attempt == 0 and not yielded_any:
                         stale_token = creds.token
                         continue

@@ -190,9 +190,10 @@ class _SyncLoopRunner:
             )
             self._thread = thread
             thread.start()
-
-        self._ready.wait()
-        return loop
+            # _thread_main never acquires self._lock, so waiting under the lock guarantees
+            # loop.is_running() is True before any concurrent close() can observe self._loop.
+            self._ready.wait()
+            return loop
 
     # ------------------------------------------------------------ handle retention
 
@@ -288,8 +289,11 @@ class _SyncLoopRunner:
                 finally:
                     finished.set()
 
-            future = asyncio.run_coroutine_threadsafe(_tracked(), loop)
             with self._lock:
+                if self._closed or self._loop is not loop:
+                    coro.close()
+                    raise RuntimeError("sandbox sync runner has been closed")
+                future = asyncio.run_coroutine_threadsafe(_tracked(), loop)
                 self._pending_futures[future] = (create_meta, inner_exc_holder)
             try:
                 return future.result()
@@ -782,12 +786,16 @@ class SyncTTYSession:
         self._inner: AsyncTTYSession | None = None
         self._output_agen: Any = None
         self._closed = False
+        self._exit_code: int | None = None
+        self._timed_out: bool = False
 
     def _enter(self) -> SyncTTYSession:
         self._inner = self._runner.run(self._ctx.__aenter__())
         return self
 
     def _ensure_open(self) -> AsyncTTYSession:
+        if self._closed:
+            raise SandboxStreamError("failed_precondition", "TTY session is closed")
         if self._inner is None:
             self._enter()
         assert self._inner is not None
@@ -795,11 +803,11 @@ class SyncTTYSession:
 
     @property
     def exit_code(self) -> int | None:
-        return self._inner.exit_code if self._inner is not None else None
+        return self._inner.exit_code if self._inner is not None else self._exit_code
 
     @property
     def timed_out(self) -> bool:
-        return self._inner.timed_out if self._inner is not None else False
+        return self._inner.timed_out if self._inner is not None else self._timed_out
 
     def write(self, data: bytes | str) -> None:
         """Send input bytes (or UTF-8 encoded str) to the PTY."""
@@ -851,8 +859,13 @@ class SyncTTYSession:
                 self._runner.run(self._output_agen.aclose())
             self._output_agen = None
         if self._inner is not None:
+            inner = self._inner
+            self._exit_code = inner.exit_code
+            self._timed_out = inner.timed_out
             with contextlib.suppress(Exception):
                 self._runner.run(self._ctx.__aexit__(None, None, None))
+            self._exit_code = inner.exit_code
+            self._timed_out = inner.timed_out
             self._inner = None
 
     def __enter__(self) -> SyncTTYSession:

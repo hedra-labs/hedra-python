@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import urllib.parse
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -33,6 +34,16 @@ def _resolve_sync_client(client: Hedra | None) -> Hedra:
     return _shared_resolve_sync_client(None)
 
 
+_DOTENV_ESCAPES: dict[str, str] = {
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    '"': '"',
+    "\\": "\\",
+}
+_DOTENV_ESCAPE_RE = re.compile(r'\\([nrt"\\])')
+
+
 def _parse_dotenv_line(line: str) -> tuple[str, str] | None:
     stripped = line.strip()
     if not stripped or stripped.startswith("#"):
@@ -46,18 +57,33 @@ def _parse_dotenv_line(line: str) -> tuple[str, str] | None:
     if not key:
         raise ValueError("invalid .env line (empty key)")
     val = raw_val.strip()
-    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-        quote = val[0]
-        inner = val[1:-1]
-        if quote == '"':
-            inner = (
-                inner.replace("\\n", "\n")
-                .replace("\\r", "\r")
-                .replace("\\t", "\t")
-                .replace('\\"', '"')
-                .replace("\\\\", "\\")
-            )
+    if val and val[0] == '"':
+        idx = 1
+        closed = False
+        while idx < len(val):
+            ch = val[idx]
+            if ch == "\\" and idx + 1 < len(val):
+                idx += 2
+                continue
+            if ch == '"':
+                closed = True
+                break
+            idx += 1
+        if not closed:
+            raise ValueError(f"invalid .env line for key {key!r} (unterminated double quote)")
+        trailing = val[idx + 1 :].strip()
+        if trailing and not trailing.startswith("#"):
+            raise ValueError(f"invalid .env line for key {key!r} (unexpected trailing characters after quote)")
+        inner = _DOTENV_ESCAPE_RE.sub(lambda m: _DOTENV_ESCAPES[m.group(1)], val[1:idx])
         return key, inner
+    if val and val[0] == "'":
+        close_idx = val.find("'", 1)
+        if close_idx < 0:
+            raise ValueError(f"invalid .env line for key {key!r} (unterminated single quote)")
+        trailing = val[close_idx + 1 :].strip()
+        if trailing and not trailing.startswith("#"):
+            raise ValueError(f"invalid .env line for key {key!r} (unexpected trailing characters after quote)")
+        return key, val[1:close_idx]
     # Strip unquoted trailing inline comment (`VALUE # comment`)
     comment_idx = val.find(" #")
     if comment_idx >= 0:
