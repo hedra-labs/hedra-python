@@ -179,6 +179,9 @@ __all__ = [
 ]
 
 
+_SANDBOX_IMPORT_LOCK = threading.Lock()
+
+
 def _resolve_api_key(api_key: typing.Optional[str]) -> typing.Optional[str]:
     return api_key if api_key is not None else os.environ.get("HEDRA_API_KEY")
 
@@ -282,7 +285,8 @@ class Hedra(BaseHedra):
     def sandboxes(self) -> "SyncSandboxesClient":  # type: ignore[override]
         """Handle-first sandboxes namespace returning live ``SyncSandbox`` handles."""
         if self._sandboxes_client is None:
-            from .sandbox_stream.namespace import SyncSandboxesClient
+            with _SANDBOX_IMPORT_LOCK:
+                from .sandbox_stream.namespace import SyncSandboxesClient
 
             self._sandboxes_client = SyncSandboxesClient(self, generated=self._sandboxes_generated_override)
         return self._sandboxes_client
@@ -325,15 +329,14 @@ class Hedra(BaseHedra):
 
             async def _cleanup() -> None:
                 if owns_async:
-                    await async_client.aclose_sandbox_streams()
+                    await async_client._aclose_sandbox_streams_internal(close_other_loops=True)
                     with contextlib.suppress(Exception):
                         await async_client._client_wrapper.httpx_client.httpx_client.aclose()
                 else:
-                    manager = async_client._sandbox_session_manager
-                    if manager is not None:
-                        await manager.aclose_for_loop(asyncio.get_running_loop())
+                    await async_client._aclose_sandbox_streams_for_loop(asyncio.get_running_loop())
 
-            from .sandbox_stream.sync import _SyncLoopRunner
+            with _SANDBOX_IMPORT_LOCK:
+                from .sandbox_stream.sync import _SyncLoopRunner
 
             runner = _SyncLoopRunner(on_close=_cleanup)
             runner._retain(self)
@@ -497,6 +500,7 @@ class AsyncHedra(AsyncBaseHedra):
         self._sandbox_broker_insecure = sandbox_broker_insecure
         self._sandbox_broker_root_certificates = sandbox_broker_root_certificates
         self._sandbox_session_manager: typing.Optional["AsyncSandboxSessionManager"] = None
+        self._retired_sandbox_session_managers: typing.List["AsyncSandboxSessionManager"] = []
         self._sandboxes_client: typing.Optional["AsyncSandboxesClient"] = None
         self._sandboxes_generated_override: typing.Any = None
         self._pending_create_recoveries: typing.Set[asyncio.Task[typing.Any]] = set()
@@ -505,7 +509,8 @@ class AsyncHedra(AsyncBaseHedra):
     def sandboxes(self) -> "AsyncSandboxesClient":  # type: ignore[override]
         """Handle-first sandboxes namespace returning live ``AsyncSandbox`` handles."""
         if self._sandboxes_client is None:
-            from .sandbox_stream.namespace import AsyncSandboxesClient
+            with _SANDBOX_IMPORT_LOCK:
+                from .sandbox_stream.namespace import AsyncSandboxesClient
 
             self._sandboxes_client = AsyncSandboxesClient(self, generated=self._sandboxes_generated_override)
         return self._sandboxes_client
@@ -599,7 +604,8 @@ class AsyncHedra(AsyncBaseHedra):
 
     def _get_sandbox_session_manager(self) -> "AsyncSandboxSessionManager":
         if self._sandbox_session_manager is None:
-            from .sandbox_stream.session import AsyncSandboxSessionManager
+            with _SANDBOX_IMPORT_LOCK:
+                from .sandbox_stream.session import AsyncSandboxSessionManager
 
             self._sandbox_session_manager = AsyncSandboxSessionManager(
                 self._mint_sandbox_session,
@@ -706,7 +712,8 @@ class AsyncHedra(AsyncBaseHedra):
         JWTs on this ``AsyncHedra`` client. Call ``await client.aclose_sandbox_streams()``
         when finished to close open broker channels.
         """
-        from .sandbox_stream.stream import AsyncSandboxStream
+        with _SANDBOX_IMPORT_LOCK:
+            from .sandbox_stream.stream import AsyncSandboxStream
 
         return AsyncSandboxStream(
             self._get_sandbox_session_manager(),
@@ -714,8 +721,21 @@ class AsyncHedra(AsyncBaseHedra):
             replica=replica,
         )
 
-    async def aclose_sandbox_streams(self) -> None:
-        """Await any pending create-recovery tasks and close all open sandbox broker gRPC channels."""
+    async def _aclose_sandbox_streams_for_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        managers: typing.List["AsyncSandboxSessionManager"] = []
+        current = self._sandbox_session_manager
+        if current is not None:
+            managers.append(current)
+        if self._retired_sandbox_session_managers:
+            managers.extend(self._retired_sandbox_session_managers)
+        for manager in managers:
+            await manager.aclose_for_loop(loop)
+        if self._retired_sandbox_session_managers:
+            self._retired_sandbox_session_managers = [
+                m for m in self._retired_sandbox_session_managers if m._channels
+            ]
+
+    async def _aclose_sandbox_streams_internal(self, *, close_other_loops: bool = False) -> None:
         # A recovery the sync runner's close() already gave up on (and logged) is not waited on again.
         pending = [t for t in self._pending_create_recoveries if not getattr(t, "_hedra_drain_abandoned", False)]
         if pending:
@@ -727,4 +747,10 @@ class AsyncHedra(AsyncBaseHedra):
         manager = self._sandbox_session_manager
         self._sandbox_session_manager = None
         if manager is not None:
-            await manager.aclose()
+            await manager.aclose(close_other_loops=close_other_loops)
+            if manager._channels:
+                self._retired_sandbox_session_managers.append(manager)
+
+    async def aclose_sandbox_streams(self) -> None:
+        """Await any pending create-recovery tasks and close open sandbox broker gRPC channels on this loop."""
+        await self._aclose_sandbox_streams_internal(close_other_loops=False)

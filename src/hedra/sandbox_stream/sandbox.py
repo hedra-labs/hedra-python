@@ -2718,7 +2718,9 @@ class AsyncSandbox:
         """Copy a remote file or directory from ``remote_path`` to ``local_path``.
 
         When ``compress=True`` (default), streams gzip-compressed tar over gRPC
-        whenever ``gzip`` is available in the sandbox. When
+        whenever ``gzip`` is available in the sandbox. If cancelled or timed out
+        while extracting locally, waits for any in-progress file write to finish
+        before raising so no background extractor thread can race with a retry. When
         ``use_blob_transfer=True``, attempts presigned object-storage transfer
         via ``POST /sandboxes/{id}/transfers`` and transparently falls back to
         gRPC streaming if transfers are unavailable or egress is blocked.
@@ -2949,6 +2951,7 @@ class AsyncSandbox:
         reader = _QueueReader(recv_q)
         extract_err: list[BaseException] = []
         extract_failed = threading.Event()
+        cancel_extract = threading.Event()
 
         def run_extract() -> None:
             try:
@@ -2958,6 +2961,7 @@ class AsyncSandbox:
                     base,
                     target_name,
                     umask=umask,
+                    cancel_event=cancel_extract,
                 )
             except _StreamEnded:
                 pass
@@ -2971,6 +2975,7 @@ class AsyncSandbox:
         extractor.start()
         decoder = _AutoGunzipDecoder()
         download_failed = False
+        completed = False
         try:
             async with (
                 httpx.AsyncClient(timeout=300.0) as dl_client,
@@ -2989,12 +2994,55 @@ class AsyncSandbox:
                         tail = decoder.finish()
                         if tail:
                             await asyncio.to_thread(recv_q.put, tail)
+                    if not extract_failed.is_set():
+                        completed = True
         except (httpx.HTTPError, zlib.error):
             download_failed = True
         finally:
-            sentinel: _StreamEnded | None = _StreamEnded() if download_failed else None
-            await asyncio.to_thread(recv_q.put, sentinel)
-            await asyncio.to_thread(extractor.join)
+            def _abort_blob_queue() -> None:
+                cancel_extract.set()
+                while True:
+                    try:
+                        recv_q.get_nowait()
+                    except queue.Empty:
+                        break
+                try:
+                    recv_q.put_nowait(_StreamEnded())
+                except queue.Full:
+                    with contextlib.suppress(queue.Empty):
+                        recv_q.get_nowait()
+                    with contextlib.suppress(queue.Full):
+                        recv_q.put_nowait(_StreamEnded())
+
+            cancelled_in_finally = False
+            put_exc: BaseException | None = None
+            if completed and not download_failed:
+                try:
+                    await asyncio.to_thread(recv_q.put, None)
+                except asyncio.CancelledError:
+                    cancelled_in_finally = True
+                    _abort_blob_queue()
+                except BaseException as exc:
+                    put_exc = exc
+                    _abort_blob_queue()
+            else:
+                _abort_blob_queue()
+
+            loop = asyncio.get_running_loop()
+            join_fut = loop.run_in_executor(None, extractor.join)
+            while True:
+                try:
+                    await asyncio.shield(join_fut)
+                    break
+                except asyncio.CancelledError:
+                    cancelled_in_finally = True
+                    _abort_blob_queue()
+                    if join_fut.cancelled():
+                        join_fut = loop.run_in_executor(None, extractor.join)
+            if put_exc is not None:
+                raise put_exc
+            if cancelled_in_finally:
+                raise asyncio.CancelledError
 
         if extract_err:
             raise extract_err[0]

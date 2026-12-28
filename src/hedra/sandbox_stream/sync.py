@@ -2191,7 +2191,12 @@ class SyncSandbox:
         use_blob_transfer: bool = False,
         blob_threshold_bytes: int = 4 << 20,
     ) -> None:
-        """Copy a remote file or directory from ``remote_path`` to ``local_path``."""
+        """Copy a remote file or directory from ``remote_path`` to ``local_path``.
+
+        If interrupted while extracting locally, waits for any in-progress file
+        write to finish before returning so no background extractor thread can
+        race with a subsequent retry.
+        """
         self._runner.run(
             self._inner.cp_from(
                 remote_path,

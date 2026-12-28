@@ -136,10 +136,12 @@ class AsyncSandboxSessionManager:
         self._grpc_options: tuple[tuple[str, Any], ...] = (
             tuple(grpc_options) if grpc_options is not None else _GRPC_OPTIONS
         )
+        self._state_lock = threading.Lock()
         self._channels: dict[tuple[str, int], grpc.aio.Channel] = {}
         self._channel_loops: dict[tuple[str, int], asyncio.AbstractEventLoop | None] = {}
         self._credentials: dict[_SessionCacheKey, SessionCredentials] = {}
         self._key_locks: dict[tuple[_SessionCacheKey, int], asyncio.Lock] = {}
+        self._lock_loops: dict[tuple[_SessionCacheKey, int], asyncio.AbstractEventLoop | None] = {}
         self._unsupported_exec_timeout: set[tuple[str, int]] = set()
         self._close_generation: int = 0
 
@@ -167,24 +169,35 @@ class AsyncSandboxSessionManager:
     def _lock_for(self, key: _SessionCacheKey) -> asyncio.Lock:
         loop = self._current_loop()
         lock_key = (key, id(loop) if loop is not None else 0)
-        lock = self._key_locks.get(lock_key)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._key_locks[lock_key] = lock
-        return lock
+        with self._state_lock:
+            lock = self._key_locks.get(lock_key)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._key_locks[lock_key] = lock
+                self._lock_loops[lock_key] = loop
+            return lock
 
     def _drop_closed_loop_channels(self) -> None:
         global _GRPC_OWNER_PID, _ACTIVE_GRPC_CHANNELS
-        stale_keys = [
-            ch_key
-            for ch_key, ch_loop in self._channel_loops.items()
-            if ch_loop is not None and ch_loop.is_closed()
-        ]
+        with self._state_lock:
+            stale_keys = [
+                ch_key
+                for ch_key, ch_loop in list(self._channel_loops.items())
+                if ch_loop is not None and ch_loop.is_closed()
+            ]
+            for ch_key in stale_keys:
+                self._channels.pop(ch_key, None)
+                self._channel_loops.pop(ch_key, None)
+            stale_lock_keys = [
+                lock_key
+                for lock_key, lock_loop in list(self._lock_loops.items())
+                if lock_loop is not None and lock_loop.is_closed()
+            ]
+            for lock_key in stale_lock_keys:
+                self._key_locks.pop(lock_key, None)
+                self._lock_loops.pop(lock_key, None)
         if not stale_keys:
             return
-        for ch_key in stale_keys:
-            self._channels.pop(ch_key, None)
-            self._channel_loops.pop(ch_key, None)
         with _GRPC_PID_LOCK:
             if _GRPC_OWNER_PID == os.getpid():
                 _ACTIVE_GRPC_CHANNELS = max(0, _ACTIVE_GRPC_CHANNELS - len(stale_keys))
@@ -204,7 +217,8 @@ class AsyncSandboxSessionManager:
             raise SandboxStreamError("internal", "the api named no broker for this session")
         loop = self._current_loop()
         ch_key = (broker_url, id(loop) if loop is not None else 0)
-        channel = self._channels.get(ch_key)
+        with self._state_lock:
+            channel = self._channels.get(ch_key)
         if channel is not None:
             return channel
 
@@ -228,8 +242,9 @@ class AsyncSandboxSessionManager:
                 )
             else:
                 _ACTIVE_GRPC_CHANNELS += 1
-        self._channels[ch_key] = channel
-        self._channel_loops[ch_key] = loop
+        with self._state_lock:
+            self._channels[ch_key] = channel
+            self._channel_loops[ch_key] = loop
         return channel
 
     async def get_session(
@@ -305,15 +320,17 @@ class AsyncSandboxSessionManager:
         global _GRPC_OWNER_PID, _ACTIVE_GRPC_CHANNELS
         self._drop_closed_loop_channels()
         loop_id = id(loop)
-        matching_keys = [ch_key for ch_key, ch_loop in self._channel_loops.items() if ch_loop is loop]
         channels: list[grpc.aio.Channel] = []
-        for ch_key in matching_keys:
-            ch = self._channels.pop(ch_key, None)
-            self._channel_loops.pop(ch_key, None)
-            if ch is not None:
-                channels.append(ch)
-        for lock_key in [k for k in self._key_locks if k[1] == loop_id]:
-            self._key_locks.pop(lock_key, None)
+        with self._state_lock:
+            matching_keys = [ch_key for ch_key, ch_loop in list(self._channel_loops.items()) if ch_loop is loop]
+            for ch_key in matching_keys:
+                ch = self._channels.pop(ch_key, None)
+                self._channel_loops.pop(ch_key, None)
+                if ch is not None:
+                    channels.append(ch)
+            for lock_key in [k for k in list(self._key_locks) if k[1] == loop_id]:
+                self._key_locks.pop(lock_key, None)
+                self._lock_loops.pop(lock_key, None)
         if channels:
             try:
                 await asyncio.gather(*(ch.close() for ch in channels), return_exceptions=True)
@@ -324,33 +341,48 @@ class AsyncSandboxSessionManager:
                         if _ACTIVE_GRPC_CHANNELS == 0:
                             _GRPC_OWNER_PID = None
 
-    async def aclose(self) -> None:
-        """Close all shared gRPC channels and clear cached credentials."""
+    async def aclose(self, *, close_other_loops: bool = False) -> None:
+        """Close shared gRPC channels owned by the current loop and clear cached credentials.
+
+        By default (``close_other_loops=False``), live channels created on other
+        still-open event loops are kept tracked (preserving ``_ACTIVE_GRPC_CHANNELS``
+        and the fork guard) so their own loop can close them cleanly via
+        ``aclose_for_loop()``. Pass ``close_other_loops=True`` for full shutdown of
+        a privately owned manager.
+        """
         global _GRPC_OWNER_PID, _ACTIVE_GRPC_CHANNELS
         self._close_generation += 1
-        items = list(self._channels.items())
-        loops = dict(self._channel_loops)
-        self._channels.clear()
-        self._channel_loops.clear()
-        self._credentials.clear()
-        self._key_locks.clear()
-        self._unsupported_exec_timeout.clear()
-        if items:
-            running_loop = self._current_loop()
-            closeable: list[grpc.aio.Channel] = []
-            for ch_key, ch in items:
-                ch_loop = loops.get(ch_key)
-                if ch_loop is None or (not ch_loop.is_closed() and ch_loop is running_loop):
+        running_loop = self._current_loop()
+        closeable: list[grpc.aio.Channel] = []
+        removed_count = 0
+        with self._state_lock:
+            for ch_key, ch in list(self._channels.items()):
+                ch_loop = self._channel_loops.get(ch_key)
+                if ch_loop is None or ch_loop is running_loop or (close_other_loops and not ch_loop.is_closed()):
+                    self._channels.pop(ch_key, None)
+                    self._channel_loops.pop(ch_key, None)
                     closeable.append(ch)
+                    removed_count += 1
+                elif ch_loop.is_closed():
+                    self._channels.pop(ch_key, None)
+                    self._channel_loops.pop(ch_key, None)
+                    removed_count += 1
+            for lock_key, lock_loop in list(self._lock_loops.items()):
+                if close_other_loops or lock_loop is None or lock_loop is running_loop or lock_loop.is_closed():
+                    self._key_locks.pop(lock_key, None)
+                    self._lock_loops.pop(lock_key, None)
+            self._credentials.clear()
+            self._unsupported_exec_timeout.clear()
+        if removed_count:
             try:
                 if closeable:
                     await asyncio.gather(*(ch.close() for ch in closeable), return_exceptions=True)
             finally:
-                # Also when the close is cancelled: the channels are gone from this manager either
-                # way, and a stale owner pid would make a later fork refuse to use gRPC.
+                # Also when the close is cancelled: the removed channels are gone from this manager
+                # either way, and a stale owner pid would make a later fork refuse to use gRPC.
                 with _GRPC_PID_LOCK:
                     if _GRPC_OWNER_PID == os.getpid():
-                        _ACTIVE_GRPC_CHANNELS = max(0, _ACTIVE_GRPC_CHANNELS - len(items))
+                        _ACTIVE_GRPC_CHANNELS = max(0, _ACTIVE_GRPC_CHANNELS - removed_count)
                         if _ACTIVE_GRPC_CHANNELS == 0:
                             _GRPC_OWNER_PID = None
 

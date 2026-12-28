@@ -2078,7 +2078,12 @@ class AsyncSandboxStream:
         *,
         compress: bool = True,
     ) -> None:
-        """Stream a remote file or directory from ``remote_path`` to ``local_path``."""
+        """Stream a remote file or directory from ``remote_path`` to ``local_path``.
+
+        If cancelled or timed out while extracting locally, waits for any
+        in-progress file write to finish before raising so no background
+        extractor thread can race with a subsequent retry.
+        """
         clean_remote = _validate_remote(remote_path)
         if clean_remote == "/":
             raise ValueError("cannot cp_from '/' directly")
@@ -2224,9 +2229,11 @@ class AsyncSandboxStream:
                 _abort_queue()
 
             # Never return while the extractor thread is still alive: even under
-            # repeated cancellations, signal cancel_extract and keep shielding
-            # extractor.join() until the thread has exited.
-            join_fut = asyncio.ensure_future(asyncio.to_thread(extractor.join))
+            # repeated cancellations or task-wide shutdown (all_tasks() / runner.close()),
+            # wait on an executor future (not a Task) so task-wide cancels cannot turn
+            # the shielded wait into a busy spin loop.
+            loop = asyncio.get_running_loop()
+            join_fut = loop.run_in_executor(None, extractor.join)
             while True:
                 try:
                     await asyncio.shield(join_fut)
@@ -2234,6 +2241,8 @@ class AsyncSandboxStream:
                 except asyncio.CancelledError:
                     cancelled_in_finally = True
                     _abort_queue()
+                    if join_fut.cancelled():
+                        join_fut = loop.run_in_executor(None, extractor.join)
             if put_exc is not None:
                 raise put_exc
             if cancelled_in_finally:
