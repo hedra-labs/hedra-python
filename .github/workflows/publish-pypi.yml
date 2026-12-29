@@ -1,8 +1,16 @@
 name: publish-pypi
 # Builds the hedra-python distribution from the committed SDK and publishes to PyPI
 # at the version of the release that triggered it (NOT the version in pyproject.toml,
-# which Fern cannot write because the file is .fernignore'd). Requires the PYPI_TOKEN
-# secret.
+# which Fern cannot write because the file is .fernignore'd).
+#
+# Authenticates to PyPI with the PYPI_TOKEN / HEDRA_PYPI_TOKEN secret when one is
+# set, and with PyPI Trusted Publishing (OIDC) when neither is -- so migrating to
+# Trusted Publishing is: register this workflow + the `pypi` environment as a
+# trusted publisher for hedra-sdk on PyPI, then delete the token secret.
+#
+# Manual runs must be dispatched FROM the release tag (Use workflow from -> Tags
+# -> vX.Y.Z), and the tag must match the `version` input; dispatches from a
+# branch are refused before the `pypi` environment is ever entered.
 on:
   release:
     types: [published]
@@ -32,51 +40,33 @@ concurrency:
   group: publish-pypi-${{ github.event.release.tag_name || inputs.version }}
   cancel-in-progress: false
 
-# `contents: write` is for attaching the built artifacts to the GitHub Release
-# (see the upload step); PyPI itself is authenticated with
-# POETRY_PYPI_TOKEN_PYPI, not with the workflow token.
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
-  publish:
+  # Runs without the `pypi` environment or any secret, so a run that is not
+  # building a release tag fails here instead of reaching the approval gate.
+  resolve:
     runs-on: ubuntu-24.04
-    # Gates every publish -- release-triggered and manual alike -- behind an
-    # explicit human approval.
-    #
-    # NOTE: this key alone protects nothing. GitHub creates the environment
-    # implicitly on first run with no rules attached. It only becomes a gate
-    # once `pypi` carries required reviewers:
-    #   Settings -> Environments -> pypi -> Required reviewers
-    # Moving HEDRA_PYPI_TOKEN to be an environment secret there is the stronger
-    # form: the credential then does not exist outside an approved run.
-    environment: pypi
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
     steps:
-      - name: Checkout repo
-        uses: actions/checkout@v7
-
-      - name: Set up python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.10"
-
-      - name: Bootstrap poetry
-        run: curl -sSL https://install.python-poetry.org | python - -y --version 1.5.1
-
       # pyproject.toml is .fernignore'd, so `fern generate --version X` in fern-config
       # cannot write [tool.poetry] version — it is stale by construction. Derive the
       # published version from the release tag instead, so the artifact on PyPI always
-      # matches the release that triggered it. Not committed; the checkout is discarded.
-      - name: Set version from release tag
+      # matches the release that triggered it.
+      - name: Resolve version and require a release tag ref
+        id: resolve
         env:
+          EVENT: ${{ github.event_name }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          if [ -n "${RELEASE_TAG}" ]; then
+          if [ "${EVENT}" = "release" ] && [ -n "${RELEASE_TAG}" ]; then
             VERSION="${RELEASE_TAG#v}"
             echo "Resolved version ${VERSION} from release tag ${RELEASE_TAG}."
-          elif [ -n "${INPUT_VERSION}" ]; then
+          elif [ "${EVENT}" = "workflow_dispatch" ] && [ -n "${INPUT_VERSION}" ]; then
             VERSION="${INPUT_VERSION#v}"
             echo "Resolved version ${VERSION} from the workflow_dispatch input."
           else
@@ -87,7 +77,67 @@ jobs:
             echo "::error::Refusing to publish '${VERSION}': not a PEP 440 release version."
             exit 1
           fi
-          poetry version "${VERSION}"
+          # The checkout below builds github.ref, so it must be the release tag
+          # itself -- never a branch a dispatcher picked.
+          if [ "${GITHUB_REF_TYPE}" != "tag" ] || { [ "${GITHUB_REF_NAME}" != "v${VERSION}" ] && [ "${GITHUB_REF_NAME}" != "${VERSION}" ]; }; then
+            echo "::error::Refusing to publish ${VERSION} from ${GITHUB_REF}: runs must be on the release tag v${VERSION} (for a manual run, pick the tag under 'Use workflow from')."
+            exit 1
+          fi
+          {
+            echo "version=${VERSION}"
+            echo "tag=${GITHUB_REF_NAME}"
+          } >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: resolve
+    runs-on: ubuntu-24.04
+    # `contents: write` is for attaching the built artifacts to the GitHub
+    # Release (see the upload step). `id-token: write` lets the publish step use
+    # PyPI Trusted Publishing when no token secret is configured.
+    permissions:
+      contents: write
+      id-token: write
+    # Gates every publish -- release-triggered and manual alike -- behind an
+    # explicit human approval.
+    #
+    # NOTE: this key alone protects nothing. GitHub creates the environment
+    # implicitly on first run with no rules attached. It only becomes a gate
+    # once `pypi` carries required reviewers:
+    #   Settings -> Environments -> pypi -> Required reviewers
+    # Also restrict it to tags (Deployment branches and tags -> Selected ->
+    # tag pattern `v*`), so a workflow edited on a branch cannot enter it.
+    # Moving the token to be an environment secret there (or dropping it for
+    # Trusted Publishing) is the stronger form: the credential then does not
+    # exist outside an approved run.
+    environment: pypi
+    # Actions are pinned to full commit SHAs: a moved tag must not change what
+    # runs in the job that can publish to PyPI.
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.10"
+
+      # Hash-verified install of Poetry 1.5.1 and every dependency, into its own
+      # venv, instead of piping the live install.python-poetry.org script.
+      - name: Install poetry
+        run: |
+          set -euo pipefail
+          python -m venv "${RUNNER_TEMP}/poetry"
+          "${RUNNER_TEMP}/poetry/bin/python" -m pip install --require-hashes --no-deps \
+            -r .github/requirements/poetry.txt
+          echo "${RUNNER_TEMP}/poetry/bin" >> "$GITHUB_PATH"
+
+      # Not committed; the checkout is discarded.
+      - name: Set version from release tag
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: poetry version "${VERSION}"
 
       - name: Build
         run: poetry build
@@ -119,19 +169,9 @@ jobs:
         if: ${{ inputs.dry_run != true }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-          INPUT_VERSION: ${{ inputs.version }}
+          tag: ${{ needs.resolve.outputs.tag }}
         run: |
           set -euo pipefail
-          raw="${RELEASE_TAG:-${INPUT_VERSION:-}}"
-          if [ -z "$raw" ]; then
-            echo "::error::No release tag or version input; cannot locate the Release to upload to."
-            exit 1
-          fi
-          case "$raw" in
-            v*) tag="$raw" ;;
-            *)  tag="v${raw}" ;;
-          esac
           if ! gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             echo "::notice::No GitHub Release ${tag} exists; skipping asset upload."
             exit 0
@@ -140,21 +180,23 @@ jobs:
           echo "::notice::Attached $(ls dist/ | tr '\n' ' ')to ${tag}."
 
       # `poetry publish --dry-run` performs every step of a real publish except
-      # the upload, so a dry run still proves the built artifacts are
-      # publishable. A `release: published` run supplies no inputs, so DRY_RUN
-      # is the empty string and the real publish is what happens -- the default
-      # must stay false.
-      - name: Publish to PyPI
-        env:
-          # Accept either secret name (the Stainless workflow used HEDRA_PYPI_TOKEN).
-          POETRY_PYPI_TOKEN_PYPI: ${{ secrets.PYPI_TOKEN || secrets.HEDRA_PYPI_TOKEN }}
-          DRY_RUN: ${{ inputs.dry_run }}
+      # the upload, and needs no credential, so a dry run still proves the
+      # built artifacts are publishable without the token ever being exposed.
+      # A `release: published` run supplies no inputs, so dry_run is unset and
+      # the real publish is what happens -- the default must stay false.
+      - name: Dry-run publish
+        if: ${{ inputs.dry_run == true }}
         run: |
-          set -euo pipefail
-          if [ "${DRY_RUN}" = "true" ]; then
-            echo "::notice::Dry run - building and packaging only; nothing is uploaded to PyPI."
-            poetry publish --dry-run
-          else
-            echo "::notice::Publishing to PyPI for real."
-            poetry publish
-          fi
+          echo "::notice::Dry run - building and packaging only; nothing is uploaded to PyPI."
+          poetry publish --dry-run
+
+      # Only this pinned action ever sees the token. With no token secret set,
+      # `password` is empty and the action uses Trusted Publishing (OIDC) and
+      # uploads PEP 740 attestations.
+      - name: Publish to PyPI
+        if: ${{ inputs.dry_run != true }}
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          # Accept either secret name (the Stainless workflow used HEDRA_PYPI_TOKEN).
+          password: ${{ secrets.PYPI_TOKEN || secrets.HEDRA_PYPI_TOKEN }}
+          packages-dir: dist/
