@@ -225,7 +225,9 @@ jobs:
           disarm() {  # $1 = PR, $2 = reason
             local marker="<!-- autoland-untrusted-commits -->" ids id comments
             echo "::error::PR #$1: $2 -- refusing to autoland; withdrawing auto-merge and approval."
-            if [[ "$(gh pr view "$1" --repo "$REPO" --json autoMergeRequest --jq '.autoMergeRequest != null')" == "true" ]]; then
+            # Only this App's auto-merge: a maintainer may have reviewed the PR
+            # and enabled it themselves.
+            if [[ "$(gh pr view "$1" --repo "$REPO" --json autoMergeRequest --jq '.autoMergeRequest.enabledBy.login // ""')" =~ ^${APP_SLUG}(\[bot\])?$ ]]; then
               gh pr merge --disable-auto "$1" --repo "$REPO"
             fi
             mapfile -t ids < <(gh api "repos/${REPO}/pulls/$1/reviews" --paginate \
