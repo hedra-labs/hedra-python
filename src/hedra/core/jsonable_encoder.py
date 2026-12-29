@@ -114,11 +114,14 @@ def encode_path_param(obj: Any) -> str:
 
     Ensures proper string conversion for all types, including
     booleans which need lowercase 'true'/'false' rather than
-    Python's 'True'/'False'.
+    Python's 'True'/'False'. The result is percent-encoded, and empty,
+    "." and ".." are rejected, so a value cannot change which endpoint
+    the request resolves to.
     """
-    if isinstance(obj, bool):
-        return "true" if obj else "false"
-    return str(jsonable_encoder(obj))
+    encoded = quote_path_param(obj)
+    if encoded in ("", ".", ".."):
+        raise ValueError(f"Invalid path parameter: {obj!r}")
+    return encoded
 
 
 def quote_path_param(obj: Any) -> str:
