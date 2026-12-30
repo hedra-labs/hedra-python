@@ -55,7 +55,7 @@ class InputKling25Turbo(UniversalBaseModel):
 
     cfg_scale: typing.Optional[float] = pydantic.Field(default=None)
     """
-    How closely the model follows the prompt. From 0 to 1.
+    How closely the model follows the prompt. This value may be ignored in favor of the model's default guidance. From 0 to 1.
     """
 
     if IS_PYDANTIC_V2:

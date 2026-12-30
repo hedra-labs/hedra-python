@@ -28,7 +28,7 @@ class WebhookPayload(UniversalBaseModel):
 
     quality: typing.Optional[str] = pydantic.Field(default=None)
     """
-    The quality level this job ran at; present only for models that offer quality levels.
+    The level this job ran at, present only for models that offer levels. To replay flux-3.1-image, pass this value as input.mode. For other models use input.quality.
     """
 
     status: JobStatus

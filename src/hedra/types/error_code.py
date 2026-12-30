@@ -19,6 +19,7 @@ ErrorCode = typing.Union[
         "DEADLINE_EXCEEDED",
         "RESOURCE_EXHAUSTED",
         "UNAVAILABLE",
+        "SANDBOX_START_UNKNOWN",
         "INTERNAL",
     ],
     typing.Any,

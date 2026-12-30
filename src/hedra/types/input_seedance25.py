@@ -33,11 +33,6 @@ class InputSeedance25(UniversalBaseModel):
     Output aspect ratio.
     """
 
-    resolution: InputSeedance25Resolution = pydantic.Field()
-    """
-    Output resolution.
-    """
-
     duration_ms: int = pydantic.Field()
     """
     Duration in ms.
@@ -71,6 +66,11 @@ class InputSeedance25(UniversalBaseModel):
     audios: typing.Optional[typing.List[InputSeedance25AudiosItem]] = pydantic.Field(default=None)
     """
     Reference audios. 1 to 10 audio files, each at most 104.8 MB, at most 30.15s in total.
+    """
+
+    resolution: InputSeedance25Resolution = pydantic.Field()
+    """
+    Output resolution.
     """
 
     if IS_PYDANTIC_V2:

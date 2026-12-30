@@ -78,7 +78,7 @@ class InputKlingV3(UniversalBaseModel):
 
     cfg_scale: typing.Optional[float] = pydantic.Field(default=None)
     """
-    How closely the model follows the prompt. From 0 to 1.
+    Accepted for compatibility. This setting has no effect on Kling V3 Standard or Pro. From 0 to 1.
     """
 
     end_image: typing.Optional[InputKlingV3EndImage] = pydantic.Field(default=None)

@@ -512,7 +512,7 @@ class RawLogDrainsClient:
             New label; omitted means unchanged.
 
         url : typing.Optional[str]
-            New destination; omitted means unchanged.
+            New destination. If the scheme, host or effective port changes and custom headers are stored, supply headers again or clear them with {}.
 
         format : typing.Optional[LogDrainFormat]
             New wire format; omitted means unchanged.
@@ -521,7 +521,7 @@ class RawLogDrainsClient:
             Rotates the signing secret. No conditional applies here: the drain may already hold one. Switching `format` to `ndjson` on a drain with no stored secret requires supplying one in the same request.
 
         headers : typing.Optional[typing.Dict[str, typing.Optional[str]]]
-            Replaces the full header set; `{}` clears it. Omitted means unchanged.
+            Replaces all custom headers. Send `{}` to clear them. Required when the destination origin changes and headers are stored. Otherwise omission keeps the existing headers.
 
         enabled : typing.Optional[bool]
             Pause (false) or resume (true) the drain; omitted means unchanged. Re-enabling clears the auto-disable failure count.
@@ -1235,7 +1235,7 @@ class AsyncRawLogDrainsClient:
             New label; omitted means unchanged.
 
         url : typing.Optional[str]
-            New destination; omitted means unchanged.
+            New destination. If the scheme, host or effective port changes and custom headers are stored, supply headers again or clear them with {}.
 
         format : typing.Optional[LogDrainFormat]
             New wire format; omitted means unchanged.
@@ -1244,7 +1244,7 @@ class AsyncRawLogDrainsClient:
             Rotates the signing secret. No conditional applies here: the drain may already hold one. Switching `format` to `ndjson` on a drain with no stored secret requires supplying one in the same request.
 
         headers : typing.Optional[typing.Dict[str, typing.Optional[str]]]
-            Replaces the full header set; `{}` clears it. Omitted means unchanged.
+            Replaces all custom headers. Send `{}` to clear them. Required when the destination origin changes and headers are stored. Otherwise omission keeps the existing headers.
 
         enabled : typing.Optional[bool]
             Pause (false) or resume (true) the drain; omitted means unchanged. Re-enabling clears the auto-disable failure count.
