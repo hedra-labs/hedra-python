@@ -15,7 +15,7 @@ class WebhookDefaultConfig(UniversalBaseModel):
 
     enabled: typing.Optional[bool] = pydantic.Field(default=None)
     """
-    Whether the default endpoint is active.
+    Whether the default endpoint is active. Revoking or deleting the key in `updated_by_key_id` sets it to false. Enable it again with a PUT whose `url` you choose: the stored `url` may be the one that key set.
     """
 
     updated_at: typing.Optional[dt.datetime] = pydantic.Field(default=None)

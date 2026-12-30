@@ -23,22 +23,6 @@ if typing.TYPE_CHECKING:
     from .estimate_response import EstimateResponse
     from .field_error import FieldError
     from .file_upload_response import FileUploadResponse
-    from .input_creatify_aurora import InputCreatifyAurora
-    from .input_creatify_aurora_audio import (
-        InputCreatifyAuroraAudio,
-        InputCreatifyAuroraAudio_Asset,
-        InputCreatifyAuroraAudio_Url,
-    )
-    from .input_creatify_aurora_audio_asset import InputCreatifyAuroraAudioAsset
-    from .input_creatify_aurora_audio_url import InputCreatifyAuroraAudioUrl
-    from .input_creatify_aurora_resolution import InputCreatifyAuroraResolution
-    from .input_creatify_aurora_start_image import (
-        InputCreatifyAuroraStartImage,
-        InputCreatifyAuroraStartImage_Asset,
-        InputCreatifyAuroraStartImage_Url,
-    )
-    from .input_creatify_aurora_start_image_asset import InputCreatifyAuroraStartImageAsset
-    from .input_creatify_aurora_start_image_url import InputCreatifyAuroraStartImageUrl
     from .input_elevenlabs_audio_isolation import InputElevenlabsAudioIsolation
     from .input_elevenlabs_audio_isolation_audio import (
         InputElevenlabsAudioIsolationAudio,
@@ -73,6 +57,8 @@ if typing.TYPE_CHECKING:
     from .input_elevenlabs_sound_effects import InputElevenlabsSoundEffects
     from .input_elevenlabs_v3 import InputElevenlabsV3
     from .input_elevenlabs_v3language import InputElevenlabsV3Language
+    from .input_elevenlabs_v4 import InputElevenlabsV4
+    from .input_elevenlabs_v4language import InputElevenlabsV4Language
     from .input_elevenlabs_voice_clone import InputElevenlabsVoiceClone
     from .input_elevenlabs_voice_clone_audio import (
         InputElevenlabsVoiceCloneAudio,
@@ -364,6 +350,30 @@ if typing.TYPE_CHECKING:
     from .input_gpt_image25sunburst_output_format import InputGptImage25SunburstOutputFormat
     from .input_gpt_image25sunburst_quality import InputGptImage25SunburstQuality
     from .input_gpt_image25sunburst_resolution import InputGptImage25SunburstResolution
+    from .input_gpt_image26flare import InputGptImage26Flare
+    from .input_gpt_image26flare_aspect_ratio import InputGptImage26FlareAspectRatio
+    from .input_gpt_image26flare_images_item import (
+        InputGptImage26FlareImagesItem,
+        InputGptImage26FlareImagesItem_Asset,
+        InputGptImage26FlareImagesItem_Url,
+    )
+    from .input_gpt_image26flare_images_item_asset import InputGptImage26FlareImagesItemAsset
+    from .input_gpt_image26flare_images_item_url import InputGptImage26FlareImagesItemUrl
+    from .input_gpt_image26flare_output_format import InputGptImage26FlareOutputFormat
+    from .input_gpt_image26flare_quality import InputGptImage26FlareQuality
+    from .input_gpt_image26flare_resolution import InputGptImage26FlareResolution
+    from .input_gpt_image26sunburst import InputGptImage26Sunburst
+    from .input_gpt_image26sunburst_aspect_ratio import InputGptImage26SunburstAspectRatio
+    from .input_gpt_image26sunburst_images_item import (
+        InputGptImage26SunburstImagesItem,
+        InputGptImage26SunburstImagesItem_Asset,
+        InputGptImage26SunburstImagesItem_Url,
+    )
+    from .input_gpt_image26sunburst_images_item_asset import InputGptImage26SunburstImagesItemAsset
+    from .input_gpt_image26sunburst_images_item_url import InputGptImage26SunburstImagesItemUrl
+    from .input_gpt_image26sunburst_output_format import InputGptImage26SunburstOutputFormat
+    from .input_gpt_image26sunburst_quality import InputGptImage26SunburstQuality
+    from .input_gpt_image26sunburst_resolution import InputGptImage26SunburstResolution
     from .input_gpt_image2aspect_ratio import InputGptImage2AspectRatio
     from .input_gpt_image2images_item import (
         InputGptImage2ImagesItem,
@@ -415,6 +425,78 @@ if typing.TYPE_CHECKING:
     )
     from .input_happy_horse_start_image_asset import InputHappyHorseStartImageAsset
     from .input_happy_horse_start_image_url import InputHappyHorseStartImageUrl
+    from .input_happy_wan import InputHappyWan
+    from .input_happy_wan_aspect_ratio import InputHappyWanAspectRatio
+    from .input_happy_wan_audios_item import (
+        InputHappyWanAudiosItem,
+        InputHappyWanAudiosItem_Asset,
+        InputHappyWanAudiosItem_Url,
+    )
+    from .input_happy_wan_audios_item_asset import InputHappyWanAudiosItemAsset
+    from .input_happy_wan_audios_item_url import InputHappyWanAudiosItemUrl
+    from .input_happy_wan_end_image import InputHappyWanEndImage, InputHappyWanEndImage_Asset, InputHappyWanEndImage_Url
+    from .input_happy_wan_end_image_asset import InputHappyWanEndImageAsset
+    from .input_happy_wan_end_image_url import InputHappyWanEndImageUrl
+    from .input_happy_wan_images_item import (
+        InputHappyWanImagesItem,
+        InputHappyWanImagesItem_Asset,
+        InputHappyWanImagesItem_Url,
+    )
+    from .input_happy_wan_images_item_asset import InputHappyWanImagesItemAsset
+    from .input_happy_wan_images_item_url import InputHappyWanImagesItemUrl
+    from .input_happy_wan_prime import InputHappyWanPrime
+    from .input_happy_wan_prime_aspect_ratio import InputHappyWanPrimeAspectRatio
+    from .input_happy_wan_prime_audios_item import (
+        InputHappyWanPrimeAudiosItem,
+        InputHappyWanPrimeAudiosItem_Asset,
+        InputHappyWanPrimeAudiosItem_Url,
+    )
+    from .input_happy_wan_prime_audios_item_asset import InputHappyWanPrimeAudiosItemAsset
+    from .input_happy_wan_prime_audios_item_url import InputHappyWanPrimeAudiosItemUrl
+    from .input_happy_wan_prime_end_image import (
+        InputHappyWanPrimeEndImage,
+        InputHappyWanPrimeEndImage_Asset,
+        InputHappyWanPrimeEndImage_Url,
+    )
+    from .input_happy_wan_prime_end_image_asset import InputHappyWanPrimeEndImageAsset
+    from .input_happy_wan_prime_end_image_url import InputHappyWanPrimeEndImageUrl
+    from .input_happy_wan_prime_images_item import (
+        InputHappyWanPrimeImagesItem,
+        InputHappyWanPrimeImagesItem_Asset,
+        InputHappyWanPrimeImagesItem_Url,
+    )
+    from .input_happy_wan_prime_images_item_asset import InputHappyWanPrimeImagesItemAsset
+    from .input_happy_wan_prime_images_item_url import InputHappyWanPrimeImagesItemUrl
+    from .input_happy_wan_prime_resolution import InputHappyWanPrimeResolution
+    from .input_happy_wan_prime_start_image import (
+        InputHappyWanPrimeStartImage,
+        InputHappyWanPrimeStartImage_Asset,
+        InputHappyWanPrimeStartImage_Url,
+    )
+    from .input_happy_wan_prime_start_image_asset import InputHappyWanPrimeStartImageAsset
+    from .input_happy_wan_prime_start_image_url import InputHappyWanPrimeStartImageUrl
+    from .input_happy_wan_prime_videos_item import (
+        InputHappyWanPrimeVideosItem,
+        InputHappyWanPrimeVideosItem_Asset,
+        InputHappyWanPrimeVideosItem_Url,
+    )
+    from .input_happy_wan_prime_videos_item_asset import InputHappyWanPrimeVideosItemAsset
+    from .input_happy_wan_prime_videos_item_url import InputHappyWanPrimeVideosItemUrl
+    from .input_happy_wan_resolution import InputHappyWanResolution
+    from .input_happy_wan_start_image import (
+        InputHappyWanStartImage,
+        InputHappyWanStartImage_Asset,
+        InputHappyWanStartImage_Url,
+    )
+    from .input_happy_wan_start_image_asset import InputHappyWanStartImageAsset
+    from .input_happy_wan_start_image_url import InputHappyWanStartImageUrl
+    from .input_happy_wan_videos_item import (
+        InputHappyWanVideosItem,
+        InputHappyWanVideosItem_Asset,
+        InputHappyWanVideosItem_Url,
+    )
+    from .input_happy_wan_videos_item_asset import InputHappyWanVideosItemAsset
+    from .input_happy_wan_videos_item_url import InputHappyWanVideosItemUrl
     from .input_hedra_avatar import InputHedraAvatar
     from .input_hedra_avatar_aspect_ratio import InputHedraAvatarAspectRatio
     from .input_hedra_avatar_audio import InputHedraAvatarAudio
@@ -510,26 +592,6 @@ if typing.TYPE_CHECKING:
     from .input_ideogram_v4output_format import InputIdeogramV4OutputFormat
     from .input_ideogram_v4quality import InputIdeogramV4Quality
     from .input_ideogram_v4resolution import InputIdeogramV4Resolution
-    from .input_kling16 import InputKling16
-    from .input_kling16aspect_ratio import InputKling16AspectRatio
-    from .input_kling16resolution import InputKling16Resolution
-    from .input_kling16start_image import (
-        InputKling16StartImage,
-        InputKling16StartImage_Asset,
-        InputKling16StartImage_Url,
-    )
-    from .input_kling16start_image_asset import InputKling16StartImageAsset
-    from .input_kling16start_image_url import InputKling16StartImageUrl
-    from .input_kling21master import InputKling21Master
-    from .input_kling21master_aspect_ratio import InputKling21MasterAspectRatio
-    from .input_kling21master_resolution import InputKling21MasterResolution
-    from .input_kling21master_start_image import (
-        InputKling21MasterStartImage,
-        InputKling21MasterStartImage_Asset,
-        InputKling21MasterStartImage_Url,
-    )
-    from .input_kling21master_start_image_asset import InputKling21MasterStartImageAsset
-    from .input_kling21master_start_image_url import InputKling21MasterStartImageUrl
     from .input_kling25turbo import InputKling25Turbo
     from .input_kling25turbo_aspect_ratio import InputKling25TurboAspectRatio
     from .input_kling25turbo_resolution import InputKling25TurboResolution
@@ -694,6 +756,23 @@ if typing.TYPE_CHECKING:
     from .input_kling_v3start_image_asset import InputKlingV3StartImageAsset
     from .input_kling_v3start_image_url import InputKlingV3StartImageUrl
     from .input_kling_v4 import InputKlingV4
+    from .input_kling_v45preview import InputKlingV45Preview
+    from .input_kling_v45preview_aspect_ratio import InputKlingV45PreviewAspectRatio
+    from .input_kling_v45preview_end_image import (
+        InputKlingV45PreviewEndImage,
+        InputKlingV45PreviewEndImage_Asset,
+        InputKlingV45PreviewEndImage_Url,
+    )
+    from .input_kling_v45preview_end_image_asset import InputKlingV45PreviewEndImageAsset
+    from .input_kling_v45preview_end_image_url import InputKlingV45PreviewEndImageUrl
+    from .input_kling_v45preview_resolution import InputKlingV45PreviewResolution
+    from .input_kling_v45preview_start_image import (
+        InputKlingV45PreviewStartImage,
+        InputKlingV45PreviewStartImage_Asset,
+        InputKlingV45PreviewStartImage_Url,
+    )
+    from .input_kling_v45preview_start_image_asset import InputKlingV45PreviewStartImageAsset
+    from .input_kling_v45preview_start_image_url import InputKlingV45PreviewStartImageUrl
     from .input_kling_v4aspect_ratio import InputKlingV4AspectRatio
     from .input_kling_v4edit import InputKlingV4Edit
     from .input_kling_v4edit_images_item import (
@@ -1022,6 +1101,37 @@ if typing.TYPE_CHECKING:
     from .input_muse_image_images_item_asset import InputMuseImageImagesItemAsset
     from .input_muse_image_images_item_url import InputMuseImageImagesItemUrl
     from .input_muse_image_output_format import InputMuseImageOutputFormat
+    from .input_muse_video2 import InputMuseVideo2
+    from .input_muse_video2aspect_ratio import InputMuseVideo2AspectRatio
+    from .input_muse_video2audios_item import (
+        InputMuseVideo2AudiosItem,
+        InputMuseVideo2AudiosItem_Asset,
+        InputMuseVideo2AudiosItem_Url,
+    )
+    from .input_muse_video2audios_item_asset import InputMuseVideo2AudiosItemAsset
+    from .input_muse_video2audios_item_url import InputMuseVideo2AudiosItemUrl
+    from .input_muse_video2images_item import (
+        InputMuseVideo2ImagesItem,
+        InputMuseVideo2ImagesItem_Asset,
+        InputMuseVideo2ImagesItem_Url,
+    )
+    from .input_muse_video2images_item_asset import InputMuseVideo2ImagesItemAsset
+    from .input_muse_video2images_item_url import InputMuseVideo2ImagesItemUrl
+    from .input_muse_video2resolution import InputMuseVideo2Resolution
+    from .input_muse_video2start_image import (
+        InputMuseVideo2StartImage,
+        InputMuseVideo2StartImage_Asset,
+        InputMuseVideo2StartImage_Url,
+    )
+    from .input_muse_video2start_image_asset import InputMuseVideo2StartImageAsset
+    from .input_muse_video2start_image_url import InputMuseVideo2StartImageUrl
+    from .input_muse_video2videos_item import (
+        InputMuseVideo2VideosItem,
+        InputMuseVideo2VideosItem_Asset,
+        InputMuseVideo2VideosItem_Url,
+    )
+    from .input_muse_video2videos_item_asset import InputMuseVideo2VideosItemAsset
+    from .input_muse_video2videos_item_url import InputMuseVideo2VideosItemUrl
     from .input_nano_banana import InputNanoBanana
     from .input_nano_banana2 import InputNanoBanana2
     from .input_nano_banana21 import InputNanoBanana21
@@ -1045,6 +1155,17 @@ if typing.TYPE_CHECKING:
     from .input_nano_banana2images_item_url import InputNanoBanana2ImagesItemUrl
     from .input_nano_banana2resolution import InputNanoBanana2Resolution
     from .input_nano_banana2thinking_level import InputNanoBanana2ThinkingLevel
+    from .input_nano_banana3 import InputNanoBanana3
+    from .input_nano_banana3aspect_ratio import InputNanoBanana3AspectRatio
+    from .input_nano_banana3images_item import (
+        InputNanoBanana3ImagesItem,
+        InputNanoBanana3ImagesItem_Asset,
+        InputNanoBanana3ImagesItem_Url,
+    )
+    from .input_nano_banana3images_item_asset import InputNanoBanana3ImagesItemAsset
+    from .input_nano_banana3images_item_url import InputNanoBanana3ImagesItemUrl
+    from .input_nano_banana3resolution import InputNanoBanana3Resolution
+    from .input_nano_banana3thinking_level import InputNanoBanana3ThinkingLevel
     from .input_nano_banana_aspect_ratio import InputNanoBananaAspectRatio
     from .input_nano_banana_images_item import (
         InputNanoBananaImagesItem,
@@ -1412,6 +1533,22 @@ if typing.TYPE_CHECKING:
     )
     from .input_veed_fabric10start_image_asset import InputVeedFabric10StartImageAsset
     from .input_veed_fabric10start_image_url import InputVeedFabric10StartImageUrl
+    from .input_veed_fabric20 import InputVeedFabric20
+    from .input_veed_fabric20audio import (
+        InputVeedFabric20Audio,
+        InputVeedFabric20Audio_Asset,
+        InputVeedFabric20Audio_Url,
+    )
+    from .input_veed_fabric20audio_asset import InputVeedFabric20AudioAsset
+    from .input_veed_fabric20audio_url import InputVeedFabric20AudioUrl
+    from .input_veed_fabric20resolution import InputVeedFabric20Resolution
+    from .input_veed_fabric20start_image import (
+        InputVeedFabric20StartImage,
+        InputVeedFabric20StartImage_Asset,
+        InputVeedFabric20StartImage_Url,
+    )
+    from .input_veed_fabric20start_image_asset import InputVeedFabric20StartImageAsset
+    from .input_veed_fabric20start_image_url import InputVeedFabric20StartImageUrl
     from .input_veed_fabric_h3 import InputVeedFabricH3
     from .input_veed_fabric_h3audio import (
         InputVeedFabricH3Audio,
@@ -1544,6 +1681,7 @@ if typing.TYPE_CHECKING:
     from .transaction_record import TransactionRecord
     from .transaction_sandbox_usage import TransactionSandboxUsage
     from .usage_bucket import UsageBucket
+    from .usage_categories import UsageCategories
     from .usage_group_by import UsageGroupBy
     from .usage_member import UsageMember
     from .usage_response import UsageResponse
@@ -1578,18 +1716,6 @@ _dynamic_imports: typing.Dict[str, str] = {
     "EstimateResponse": ".estimate_response",
     "FieldError": ".field_error",
     "FileUploadResponse": ".file_upload_response",
-    "InputCreatifyAurora": ".input_creatify_aurora",
-    "InputCreatifyAuroraAudio": ".input_creatify_aurora_audio",
-    "InputCreatifyAuroraAudioAsset": ".input_creatify_aurora_audio_asset",
-    "InputCreatifyAuroraAudioUrl": ".input_creatify_aurora_audio_url",
-    "InputCreatifyAuroraAudio_Asset": ".input_creatify_aurora_audio",
-    "InputCreatifyAuroraAudio_Url": ".input_creatify_aurora_audio",
-    "InputCreatifyAuroraResolution": ".input_creatify_aurora_resolution",
-    "InputCreatifyAuroraStartImage": ".input_creatify_aurora_start_image",
-    "InputCreatifyAuroraStartImageAsset": ".input_creatify_aurora_start_image_asset",
-    "InputCreatifyAuroraStartImageUrl": ".input_creatify_aurora_start_image_url",
-    "InputCreatifyAuroraStartImage_Asset": ".input_creatify_aurora_start_image",
-    "InputCreatifyAuroraStartImage_Url": ".input_creatify_aurora_start_image",
     "InputElevenlabsAudioIsolation": ".input_elevenlabs_audio_isolation",
     "InputElevenlabsAudioIsolationAudio": ".input_elevenlabs_audio_isolation_audio",
     "InputElevenlabsAudioIsolationAudioAsset": ".input_elevenlabs_audio_isolation_audio_asset",
@@ -1618,6 +1744,8 @@ _dynamic_imports: typing.Dict[str, str] = {
     "InputElevenlabsSoundEffects": ".input_elevenlabs_sound_effects",
     "InputElevenlabsV3": ".input_elevenlabs_v3",
     "InputElevenlabsV3Language": ".input_elevenlabs_v3language",
+    "InputElevenlabsV4": ".input_elevenlabs_v4",
+    "InputElevenlabsV4Language": ".input_elevenlabs_v4language",
     "InputElevenlabsVoiceClone": ".input_elevenlabs_voice_clone",
     "InputElevenlabsVoiceCloneAudio": ".input_elevenlabs_voice_clone_audio",
     "InputElevenlabsVoiceCloneAudioAsset": ".input_elevenlabs_voice_clone_audio_asset",
@@ -1857,6 +1985,26 @@ _dynamic_imports: typing.Dict[str, str] = {
     "InputGptImage25SunburstOutputFormat": ".input_gpt_image25sunburst_output_format",
     "InputGptImage25SunburstQuality": ".input_gpt_image25sunburst_quality",
     "InputGptImage25SunburstResolution": ".input_gpt_image25sunburst_resolution",
+    "InputGptImage26Flare": ".input_gpt_image26flare",
+    "InputGptImage26FlareAspectRatio": ".input_gpt_image26flare_aspect_ratio",
+    "InputGptImage26FlareImagesItem": ".input_gpt_image26flare_images_item",
+    "InputGptImage26FlareImagesItemAsset": ".input_gpt_image26flare_images_item_asset",
+    "InputGptImage26FlareImagesItemUrl": ".input_gpt_image26flare_images_item_url",
+    "InputGptImage26FlareImagesItem_Asset": ".input_gpt_image26flare_images_item",
+    "InputGptImage26FlareImagesItem_Url": ".input_gpt_image26flare_images_item",
+    "InputGptImage26FlareOutputFormat": ".input_gpt_image26flare_output_format",
+    "InputGptImage26FlareQuality": ".input_gpt_image26flare_quality",
+    "InputGptImage26FlareResolution": ".input_gpt_image26flare_resolution",
+    "InputGptImage26Sunburst": ".input_gpt_image26sunburst",
+    "InputGptImage26SunburstAspectRatio": ".input_gpt_image26sunburst_aspect_ratio",
+    "InputGptImage26SunburstImagesItem": ".input_gpt_image26sunburst_images_item",
+    "InputGptImage26SunburstImagesItemAsset": ".input_gpt_image26sunburst_images_item_asset",
+    "InputGptImage26SunburstImagesItemUrl": ".input_gpt_image26sunburst_images_item_url",
+    "InputGptImage26SunburstImagesItem_Asset": ".input_gpt_image26sunburst_images_item",
+    "InputGptImage26SunburstImagesItem_Url": ".input_gpt_image26sunburst_images_item",
+    "InputGptImage26SunburstOutputFormat": ".input_gpt_image26sunburst_output_format",
+    "InputGptImage26SunburstQuality": ".input_gpt_image26sunburst_quality",
+    "InputGptImage26SunburstResolution": ".input_gpt_image26sunburst_resolution",
     "InputGptImage2AspectRatio": ".input_gpt_image2aspect_ratio",
     "InputGptImage2ImagesItem": ".input_gpt_image2images_item",
     "InputGptImage2ImagesItemAsset": ".input_gpt_image2images_item_asset",
@@ -1898,6 +2046,62 @@ _dynamic_imports: typing.Dict[str, str] = {
     "InputHappyHorseStartImageUrl": ".input_happy_horse_start_image_url",
     "InputHappyHorseStartImage_Asset": ".input_happy_horse_start_image",
     "InputHappyHorseStartImage_Url": ".input_happy_horse_start_image",
+    "InputHappyWan": ".input_happy_wan",
+    "InputHappyWanAspectRatio": ".input_happy_wan_aspect_ratio",
+    "InputHappyWanAudiosItem": ".input_happy_wan_audios_item",
+    "InputHappyWanAudiosItemAsset": ".input_happy_wan_audios_item_asset",
+    "InputHappyWanAudiosItemUrl": ".input_happy_wan_audios_item_url",
+    "InputHappyWanAudiosItem_Asset": ".input_happy_wan_audios_item",
+    "InputHappyWanAudiosItem_Url": ".input_happy_wan_audios_item",
+    "InputHappyWanEndImage": ".input_happy_wan_end_image",
+    "InputHappyWanEndImageAsset": ".input_happy_wan_end_image_asset",
+    "InputHappyWanEndImageUrl": ".input_happy_wan_end_image_url",
+    "InputHappyWanEndImage_Asset": ".input_happy_wan_end_image",
+    "InputHappyWanEndImage_Url": ".input_happy_wan_end_image",
+    "InputHappyWanImagesItem": ".input_happy_wan_images_item",
+    "InputHappyWanImagesItemAsset": ".input_happy_wan_images_item_asset",
+    "InputHappyWanImagesItemUrl": ".input_happy_wan_images_item_url",
+    "InputHappyWanImagesItem_Asset": ".input_happy_wan_images_item",
+    "InputHappyWanImagesItem_Url": ".input_happy_wan_images_item",
+    "InputHappyWanPrime": ".input_happy_wan_prime",
+    "InputHappyWanPrimeAspectRatio": ".input_happy_wan_prime_aspect_ratio",
+    "InputHappyWanPrimeAudiosItem": ".input_happy_wan_prime_audios_item",
+    "InputHappyWanPrimeAudiosItemAsset": ".input_happy_wan_prime_audios_item_asset",
+    "InputHappyWanPrimeAudiosItemUrl": ".input_happy_wan_prime_audios_item_url",
+    "InputHappyWanPrimeAudiosItem_Asset": ".input_happy_wan_prime_audios_item",
+    "InputHappyWanPrimeAudiosItem_Url": ".input_happy_wan_prime_audios_item",
+    "InputHappyWanPrimeEndImage": ".input_happy_wan_prime_end_image",
+    "InputHappyWanPrimeEndImageAsset": ".input_happy_wan_prime_end_image_asset",
+    "InputHappyWanPrimeEndImageUrl": ".input_happy_wan_prime_end_image_url",
+    "InputHappyWanPrimeEndImage_Asset": ".input_happy_wan_prime_end_image",
+    "InputHappyWanPrimeEndImage_Url": ".input_happy_wan_prime_end_image",
+    "InputHappyWanPrimeImagesItem": ".input_happy_wan_prime_images_item",
+    "InputHappyWanPrimeImagesItemAsset": ".input_happy_wan_prime_images_item_asset",
+    "InputHappyWanPrimeImagesItemUrl": ".input_happy_wan_prime_images_item_url",
+    "InputHappyWanPrimeImagesItem_Asset": ".input_happy_wan_prime_images_item",
+    "InputHappyWanPrimeImagesItem_Url": ".input_happy_wan_prime_images_item",
+    "InputHappyWanPrimeResolution": ".input_happy_wan_prime_resolution",
+    "InputHappyWanPrimeStartImage": ".input_happy_wan_prime_start_image",
+    "InputHappyWanPrimeStartImageAsset": ".input_happy_wan_prime_start_image_asset",
+    "InputHappyWanPrimeStartImageUrl": ".input_happy_wan_prime_start_image_url",
+    "InputHappyWanPrimeStartImage_Asset": ".input_happy_wan_prime_start_image",
+    "InputHappyWanPrimeStartImage_Url": ".input_happy_wan_prime_start_image",
+    "InputHappyWanPrimeVideosItem": ".input_happy_wan_prime_videos_item",
+    "InputHappyWanPrimeVideosItemAsset": ".input_happy_wan_prime_videos_item_asset",
+    "InputHappyWanPrimeVideosItemUrl": ".input_happy_wan_prime_videos_item_url",
+    "InputHappyWanPrimeVideosItem_Asset": ".input_happy_wan_prime_videos_item",
+    "InputHappyWanPrimeVideosItem_Url": ".input_happy_wan_prime_videos_item",
+    "InputHappyWanResolution": ".input_happy_wan_resolution",
+    "InputHappyWanStartImage": ".input_happy_wan_start_image",
+    "InputHappyWanStartImageAsset": ".input_happy_wan_start_image_asset",
+    "InputHappyWanStartImageUrl": ".input_happy_wan_start_image_url",
+    "InputHappyWanStartImage_Asset": ".input_happy_wan_start_image",
+    "InputHappyWanStartImage_Url": ".input_happy_wan_start_image",
+    "InputHappyWanVideosItem": ".input_happy_wan_videos_item",
+    "InputHappyWanVideosItemAsset": ".input_happy_wan_videos_item_asset",
+    "InputHappyWanVideosItemUrl": ".input_happy_wan_videos_item_url",
+    "InputHappyWanVideosItem_Asset": ".input_happy_wan_videos_item",
+    "InputHappyWanVideosItem_Url": ".input_happy_wan_videos_item",
     "InputHedraAvatar": ".input_hedra_avatar",
     "InputHedraAvatarAspectRatio": ".input_hedra_avatar_aspect_ratio",
     "InputHedraAvatarAudio": ".input_hedra_avatar_audio",
@@ -1973,22 +2177,6 @@ _dynamic_imports: typing.Dict[str, str] = {
     "InputIdeogramV4OutputFormat": ".input_ideogram_v4output_format",
     "InputIdeogramV4Quality": ".input_ideogram_v4quality",
     "InputIdeogramV4Resolution": ".input_ideogram_v4resolution",
-    "InputKling16": ".input_kling16",
-    "InputKling16AspectRatio": ".input_kling16aspect_ratio",
-    "InputKling16Resolution": ".input_kling16resolution",
-    "InputKling16StartImage": ".input_kling16start_image",
-    "InputKling16StartImageAsset": ".input_kling16start_image_asset",
-    "InputKling16StartImageUrl": ".input_kling16start_image_url",
-    "InputKling16StartImage_Asset": ".input_kling16start_image",
-    "InputKling16StartImage_Url": ".input_kling16start_image",
-    "InputKling21Master": ".input_kling21master",
-    "InputKling21MasterAspectRatio": ".input_kling21master_aspect_ratio",
-    "InputKling21MasterResolution": ".input_kling21master_resolution",
-    "InputKling21MasterStartImage": ".input_kling21master_start_image",
-    "InputKling21MasterStartImageAsset": ".input_kling21master_start_image_asset",
-    "InputKling21MasterStartImageUrl": ".input_kling21master_start_image_url",
-    "InputKling21MasterStartImage_Asset": ".input_kling21master_start_image",
-    "InputKling21MasterStartImage_Url": ".input_kling21master_start_image",
     "InputKling25Turbo": ".input_kling25turbo",
     "InputKling25TurboAspectRatio": ".input_kling25turbo_aspect_ratio",
     "InputKling25TurboResolution": ".input_kling25turbo_resolution",
@@ -2125,6 +2313,19 @@ _dynamic_imports: typing.Dict[str, str] = {
     "InputKlingV3StartImage_Asset": ".input_kling_v3start_image",
     "InputKlingV3StartImage_Url": ".input_kling_v3start_image",
     "InputKlingV4": ".input_kling_v4",
+    "InputKlingV45Preview": ".input_kling_v45preview",
+    "InputKlingV45PreviewAspectRatio": ".input_kling_v45preview_aspect_ratio",
+    "InputKlingV45PreviewEndImage": ".input_kling_v45preview_end_image",
+    "InputKlingV45PreviewEndImageAsset": ".input_kling_v45preview_end_image_asset",
+    "InputKlingV45PreviewEndImageUrl": ".input_kling_v45preview_end_image_url",
+    "InputKlingV45PreviewEndImage_Asset": ".input_kling_v45preview_end_image",
+    "InputKlingV45PreviewEndImage_Url": ".input_kling_v45preview_end_image",
+    "InputKlingV45PreviewResolution": ".input_kling_v45preview_resolution",
+    "InputKlingV45PreviewStartImage": ".input_kling_v45preview_start_image",
+    "InputKlingV45PreviewStartImageAsset": ".input_kling_v45preview_start_image_asset",
+    "InputKlingV45PreviewStartImageUrl": ".input_kling_v45preview_start_image_url",
+    "InputKlingV45PreviewStartImage_Asset": ".input_kling_v45preview_start_image",
+    "InputKlingV45PreviewStartImage_Url": ".input_kling_v45preview_start_image",
     "InputKlingV4AspectRatio": ".input_kling_v4aspect_ratio",
     "InputKlingV4Edit": ".input_kling_v4edit",
     "InputKlingV4EditImagesItem": ".input_kling_v4edit_images_item",
@@ -2413,6 +2614,29 @@ _dynamic_imports: typing.Dict[str, str] = {
     "InputMuseImageImagesItem_Asset": ".input_muse_image_images_item",
     "InputMuseImageImagesItem_Url": ".input_muse_image_images_item",
     "InputMuseImageOutputFormat": ".input_muse_image_output_format",
+    "InputMuseVideo2": ".input_muse_video2",
+    "InputMuseVideo2AspectRatio": ".input_muse_video2aspect_ratio",
+    "InputMuseVideo2AudiosItem": ".input_muse_video2audios_item",
+    "InputMuseVideo2AudiosItemAsset": ".input_muse_video2audios_item_asset",
+    "InputMuseVideo2AudiosItemUrl": ".input_muse_video2audios_item_url",
+    "InputMuseVideo2AudiosItem_Asset": ".input_muse_video2audios_item",
+    "InputMuseVideo2AudiosItem_Url": ".input_muse_video2audios_item",
+    "InputMuseVideo2ImagesItem": ".input_muse_video2images_item",
+    "InputMuseVideo2ImagesItemAsset": ".input_muse_video2images_item_asset",
+    "InputMuseVideo2ImagesItemUrl": ".input_muse_video2images_item_url",
+    "InputMuseVideo2ImagesItem_Asset": ".input_muse_video2images_item",
+    "InputMuseVideo2ImagesItem_Url": ".input_muse_video2images_item",
+    "InputMuseVideo2Resolution": ".input_muse_video2resolution",
+    "InputMuseVideo2StartImage": ".input_muse_video2start_image",
+    "InputMuseVideo2StartImageAsset": ".input_muse_video2start_image_asset",
+    "InputMuseVideo2StartImageUrl": ".input_muse_video2start_image_url",
+    "InputMuseVideo2StartImage_Asset": ".input_muse_video2start_image",
+    "InputMuseVideo2StartImage_Url": ".input_muse_video2start_image",
+    "InputMuseVideo2VideosItem": ".input_muse_video2videos_item",
+    "InputMuseVideo2VideosItemAsset": ".input_muse_video2videos_item_asset",
+    "InputMuseVideo2VideosItemUrl": ".input_muse_video2videos_item_url",
+    "InputMuseVideo2VideosItem_Asset": ".input_muse_video2videos_item",
+    "InputMuseVideo2VideosItem_Url": ".input_muse_video2videos_item",
     "InputNanoBanana": ".input_nano_banana",
     "InputNanoBanana2": ".input_nano_banana2",
     "InputNanoBanana21": ".input_nano_banana21",
@@ -2432,6 +2656,15 @@ _dynamic_imports: typing.Dict[str, str] = {
     "InputNanoBanana2ImagesItem_Url": ".input_nano_banana2images_item",
     "InputNanoBanana2Resolution": ".input_nano_banana2resolution",
     "InputNanoBanana2ThinkingLevel": ".input_nano_banana2thinking_level",
+    "InputNanoBanana3": ".input_nano_banana3",
+    "InputNanoBanana3AspectRatio": ".input_nano_banana3aspect_ratio",
+    "InputNanoBanana3ImagesItem": ".input_nano_banana3images_item",
+    "InputNanoBanana3ImagesItemAsset": ".input_nano_banana3images_item_asset",
+    "InputNanoBanana3ImagesItemUrl": ".input_nano_banana3images_item_url",
+    "InputNanoBanana3ImagesItem_Asset": ".input_nano_banana3images_item",
+    "InputNanoBanana3ImagesItem_Url": ".input_nano_banana3images_item",
+    "InputNanoBanana3Resolution": ".input_nano_banana3resolution",
+    "InputNanoBanana3ThinkingLevel": ".input_nano_banana3thinking_level",
     "InputNanoBananaAspectRatio": ".input_nano_banana_aspect_ratio",
     "InputNanoBananaImagesItem": ".input_nano_banana_images_item",
     "InputNanoBananaImagesItemAsset": ".input_nano_banana_images_item_asset",
@@ -2707,6 +2940,18 @@ _dynamic_imports: typing.Dict[str, str] = {
     "InputVeedFabric10StartImageUrl": ".input_veed_fabric10start_image_url",
     "InputVeedFabric10StartImage_Asset": ".input_veed_fabric10start_image",
     "InputVeedFabric10StartImage_Url": ".input_veed_fabric10start_image",
+    "InputVeedFabric20": ".input_veed_fabric20",
+    "InputVeedFabric20Audio": ".input_veed_fabric20audio",
+    "InputVeedFabric20AudioAsset": ".input_veed_fabric20audio_asset",
+    "InputVeedFabric20AudioUrl": ".input_veed_fabric20audio_url",
+    "InputVeedFabric20Audio_Asset": ".input_veed_fabric20audio",
+    "InputVeedFabric20Audio_Url": ".input_veed_fabric20audio",
+    "InputVeedFabric20Resolution": ".input_veed_fabric20resolution",
+    "InputVeedFabric20StartImage": ".input_veed_fabric20start_image",
+    "InputVeedFabric20StartImageAsset": ".input_veed_fabric20start_image_asset",
+    "InputVeedFabric20StartImageUrl": ".input_veed_fabric20start_image_url",
+    "InputVeedFabric20StartImage_Asset": ".input_veed_fabric20start_image",
+    "InputVeedFabric20StartImage_Url": ".input_veed_fabric20start_image",
     "InputVeedFabricH3": ".input_veed_fabric_h3",
     "InputVeedFabricH3Audio": ".input_veed_fabric_h3audio",
     "InputVeedFabricH3AudioAsset": ".input_veed_fabric_h3audio_asset",
@@ -2861,6 +3106,7 @@ _dynamic_imports: typing.Dict[str, str] = {
     "TransactionRecord": ".transaction_record",
     "TransactionSandboxUsage": ".transaction_sandbox_usage",
     "UsageBucket": ".usage_bucket",
+    "UsageCategories": ".usage_categories",
     "UsageGroupBy": ".usage_group_by",
     "UsageMember": ".usage_member",
     "UsageResponse": ".usage_response",
@@ -2919,18 +3165,6 @@ __all__ = [
     "EstimateResponse",
     "FieldError",
     "FileUploadResponse",
-    "InputCreatifyAurora",
-    "InputCreatifyAuroraAudio",
-    "InputCreatifyAuroraAudioAsset",
-    "InputCreatifyAuroraAudioUrl",
-    "InputCreatifyAuroraAudio_Asset",
-    "InputCreatifyAuroraAudio_Url",
-    "InputCreatifyAuroraResolution",
-    "InputCreatifyAuroraStartImage",
-    "InputCreatifyAuroraStartImageAsset",
-    "InputCreatifyAuroraStartImageUrl",
-    "InputCreatifyAuroraStartImage_Asset",
-    "InputCreatifyAuroraStartImage_Url",
     "InputElevenlabsAudioIsolation",
     "InputElevenlabsAudioIsolationAudio",
     "InputElevenlabsAudioIsolationAudioAsset",
@@ -2959,6 +3193,8 @@ __all__ = [
     "InputElevenlabsSoundEffects",
     "InputElevenlabsV3",
     "InputElevenlabsV3Language",
+    "InputElevenlabsV4",
+    "InputElevenlabsV4Language",
     "InputElevenlabsVoiceClone",
     "InputElevenlabsVoiceCloneAudio",
     "InputElevenlabsVoiceCloneAudioAsset",
@@ -3198,6 +3434,26 @@ __all__ = [
     "InputGptImage25SunburstOutputFormat",
     "InputGptImage25SunburstQuality",
     "InputGptImage25SunburstResolution",
+    "InputGptImage26Flare",
+    "InputGptImage26FlareAspectRatio",
+    "InputGptImage26FlareImagesItem",
+    "InputGptImage26FlareImagesItemAsset",
+    "InputGptImage26FlareImagesItemUrl",
+    "InputGptImage26FlareImagesItem_Asset",
+    "InputGptImage26FlareImagesItem_Url",
+    "InputGptImage26FlareOutputFormat",
+    "InputGptImage26FlareQuality",
+    "InputGptImage26FlareResolution",
+    "InputGptImage26Sunburst",
+    "InputGptImage26SunburstAspectRatio",
+    "InputGptImage26SunburstImagesItem",
+    "InputGptImage26SunburstImagesItemAsset",
+    "InputGptImage26SunburstImagesItemUrl",
+    "InputGptImage26SunburstImagesItem_Asset",
+    "InputGptImage26SunburstImagesItem_Url",
+    "InputGptImage26SunburstOutputFormat",
+    "InputGptImage26SunburstQuality",
+    "InputGptImage26SunburstResolution",
     "InputGptImage2AspectRatio",
     "InputGptImage2ImagesItem",
     "InputGptImage2ImagesItemAsset",
@@ -3239,6 +3495,62 @@ __all__ = [
     "InputHappyHorseStartImageUrl",
     "InputHappyHorseStartImage_Asset",
     "InputHappyHorseStartImage_Url",
+    "InputHappyWan",
+    "InputHappyWanAspectRatio",
+    "InputHappyWanAudiosItem",
+    "InputHappyWanAudiosItemAsset",
+    "InputHappyWanAudiosItemUrl",
+    "InputHappyWanAudiosItem_Asset",
+    "InputHappyWanAudiosItem_Url",
+    "InputHappyWanEndImage",
+    "InputHappyWanEndImageAsset",
+    "InputHappyWanEndImageUrl",
+    "InputHappyWanEndImage_Asset",
+    "InputHappyWanEndImage_Url",
+    "InputHappyWanImagesItem",
+    "InputHappyWanImagesItemAsset",
+    "InputHappyWanImagesItemUrl",
+    "InputHappyWanImagesItem_Asset",
+    "InputHappyWanImagesItem_Url",
+    "InputHappyWanPrime",
+    "InputHappyWanPrimeAspectRatio",
+    "InputHappyWanPrimeAudiosItem",
+    "InputHappyWanPrimeAudiosItemAsset",
+    "InputHappyWanPrimeAudiosItemUrl",
+    "InputHappyWanPrimeAudiosItem_Asset",
+    "InputHappyWanPrimeAudiosItem_Url",
+    "InputHappyWanPrimeEndImage",
+    "InputHappyWanPrimeEndImageAsset",
+    "InputHappyWanPrimeEndImageUrl",
+    "InputHappyWanPrimeEndImage_Asset",
+    "InputHappyWanPrimeEndImage_Url",
+    "InputHappyWanPrimeImagesItem",
+    "InputHappyWanPrimeImagesItemAsset",
+    "InputHappyWanPrimeImagesItemUrl",
+    "InputHappyWanPrimeImagesItem_Asset",
+    "InputHappyWanPrimeImagesItem_Url",
+    "InputHappyWanPrimeResolution",
+    "InputHappyWanPrimeStartImage",
+    "InputHappyWanPrimeStartImageAsset",
+    "InputHappyWanPrimeStartImageUrl",
+    "InputHappyWanPrimeStartImage_Asset",
+    "InputHappyWanPrimeStartImage_Url",
+    "InputHappyWanPrimeVideosItem",
+    "InputHappyWanPrimeVideosItemAsset",
+    "InputHappyWanPrimeVideosItemUrl",
+    "InputHappyWanPrimeVideosItem_Asset",
+    "InputHappyWanPrimeVideosItem_Url",
+    "InputHappyWanResolution",
+    "InputHappyWanStartImage",
+    "InputHappyWanStartImageAsset",
+    "InputHappyWanStartImageUrl",
+    "InputHappyWanStartImage_Asset",
+    "InputHappyWanStartImage_Url",
+    "InputHappyWanVideosItem",
+    "InputHappyWanVideosItemAsset",
+    "InputHappyWanVideosItemUrl",
+    "InputHappyWanVideosItem_Asset",
+    "InputHappyWanVideosItem_Url",
     "InputHedraAvatar",
     "InputHedraAvatarAspectRatio",
     "InputHedraAvatarAudio",
@@ -3314,22 +3626,6 @@ __all__ = [
     "InputIdeogramV4OutputFormat",
     "InputIdeogramV4Quality",
     "InputIdeogramV4Resolution",
-    "InputKling16",
-    "InputKling16AspectRatio",
-    "InputKling16Resolution",
-    "InputKling16StartImage",
-    "InputKling16StartImageAsset",
-    "InputKling16StartImageUrl",
-    "InputKling16StartImage_Asset",
-    "InputKling16StartImage_Url",
-    "InputKling21Master",
-    "InputKling21MasterAspectRatio",
-    "InputKling21MasterResolution",
-    "InputKling21MasterStartImage",
-    "InputKling21MasterStartImageAsset",
-    "InputKling21MasterStartImageUrl",
-    "InputKling21MasterStartImage_Asset",
-    "InputKling21MasterStartImage_Url",
     "InputKling25Turbo",
     "InputKling25TurboAspectRatio",
     "InputKling25TurboResolution",
@@ -3466,6 +3762,19 @@ __all__ = [
     "InputKlingV3StartImage_Asset",
     "InputKlingV3StartImage_Url",
     "InputKlingV4",
+    "InputKlingV45Preview",
+    "InputKlingV45PreviewAspectRatio",
+    "InputKlingV45PreviewEndImage",
+    "InputKlingV45PreviewEndImageAsset",
+    "InputKlingV45PreviewEndImageUrl",
+    "InputKlingV45PreviewEndImage_Asset",
+    "InputKlingV45PreviewEndImage_Url",
+    "InputKlingV45PreviewResolution",
+    "InputKlingV45PreviewStartImage",
+    "InputKlingV45PreviewStartImageAsset",
+    "InputKlingV45PreviewStartImageUrl",
+    "InputKlingV45PreviewStartImage_Asset",
+    "InputKlingV45PreviewStartImage_Url",
     "InputKlingV4AspectRatio",
     "InputKlingV4Edit",
     "InputKlingV4EditImagesItem",
@@ -3754,6 +4063,29 @@ __all__ = [
     "InputMuseImageImagesItem_Asset",
     "InputMuseImageImagesItem_Url",
     "InputMuseImageOutputFormat",
+    "InputMuseVideo2",
+    "InputMuseVideo2AspectRatio",
+    "InputMuseVideo2AudiosItem",
+    "InputMuseVideo2AudiosItemAsset",
+    "InputMuseVideo2AudiosItemUrl",
+    "InputMuseVideo2AudiosItem_Asset",
+    "InputMuseVideo2AudiosItem_Url",
+    "InputMuseVideo2ImagesItem",
+    "InputMuseVideo2ImagesItemAsset",
+    "InputMuseVideo2ImagesItemUrl",
+    "InputMuseVideo2ImagesItem_Asset",
+    "InputMuseVideo2ImagesItem_Url",
+    "InputMuseVideo2Resolution",
+    "InputMuseVideo2StartImage",
+    "InputMuseVideo2StartImageAsset",
+    "InputMuseVideo2StartImageUrl",
+    "InputMuseVideo2StartImage_Asset",
+    "InputMuseVideo2StartImage_Url",
+    "InputMuseVideo2VideosItem",
+    "InputMuseVideo2VideosItemAsset",
+    "InputMuseVideo2VideosItemUrl",
+    "InputMuseVideo2VideosItem_Asset",
+    "InputMuseVideo2VideosItem_Url",
     "InputNanoBanana",
     "InputNanoBanana2",
     "InputNanoBanana21",
@@ -3773,6 +4105,15 @@ __all__ = [
     "InputNanoBanana2ImagesItem_Url",
     "InputNanoBanana2Resolution",
     "InputNanoBanana2ThinkingLevel",
+    "InputNanoBanana3",
+    "InputNanoBanana3AspectRatio",
+    "InputNanoBanana3ImagesItem",
+    "InputNanoBanana3ImagesItemAsset",
+    "InputNanoBanana3ImagesItemUrl",
+    "InputNanoBanana3ImagesItem_Asset",
+    "InputNanoBanana3ImagesItem_Url",
+    "InputNanoBanana3Resolution",
+    "InputNanoBanana3ThinkingLevel",
     "InputNanoBananaAspectRatio",
     "InputNanoBananaImagesItem",
     "InputNanoBananaImagesItemAsset",
@@ -4048,6 +4389,18 @@ __all__ = [
     "InputVeedFabric10StartImageUrl",
     "InputVeedFabric10StartImage_Asset",
     "InputVeedFabric10StartImage_Url",
+    "InputVeedFabric20",
+    "InputVeedFabric20Audio",
+    "InputVeedFabric20AudioAsset",
+    "InputVeedFabric20AudioUrl",
+    "InputVeedFabric20Audio_Asset",
+    "InputVeedFabric20Audio_Url",
+    "InputVeedFabric20Resolution",
+    "InputVeedFabric20StartImage",
+    "InputVeedFabric20StartImageAsset",
+    "InputVeedFabric20StartImageUrl",
+    "InputVeedFabric20StartImage_Asset",
+    "InputVeedFabric20StartImage_Url",
     "InputVeedFabricH3",
     "InputVeedFabricH3Audio",
     "InputVeedFabricH3AudioAsset",
@@ -4202,6 +4555,7 @@ __all__ = [
     "TransactionRecord",
     "TransactionSandboxUsage",
     "UsageBucket",
+    "UsageCategories",
     "UsageGroupBy",
     "UsageMember",
     "UsageResponse",

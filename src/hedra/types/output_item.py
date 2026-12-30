@@ -38,7 +38,7 @@ class OutputItem(UniversalBaseModel):
 
     url: typing.Optional[str] = pydantic.Field(default=None)
     """
-    Presigned download URL for the output bytes, or null once the output has expired. Each call to `GET /v3/jobs/{job_id}` returns a newly signed one.
+    Signed download URL for the output bytes, or null once the output has expired. Fetch the URL verbatim, preserving query order and encoding. Repeated reads may return the same URL. Request the job again to refresh an expired link.
     """
 
     expires_at: typing.Optional[dt.datetime] = pydantic.Field(default=None)

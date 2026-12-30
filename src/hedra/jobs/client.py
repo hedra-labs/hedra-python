@@ -5,7 +5,6 @@ import typing
 from ..core.client_wrapper import AsyncClientWrapper, SyncClientWrapper
 from ..core.pagination import AsyncPager, SyncPager
 from ..core.request_options import RequestOptions
-from ..types.input_creatify_aurora import InputCreatifyAurora
 from ..types.input_elevenlabs_audio_isolation import InputElevenlabsAudioIsolation
 from ..types.input_elevenlabs_english_sts_v2 import InputElevenlabsEnglishStsV2
 from ..types.input_elevenlabs_flash_multilingual_v2 import InputElevenlabsFlashMultilingualV2
@@ -15,6 +14,7 @@ from ..types.input_elevenlabs_multilingual_v2 import InputElevenlabsMultilingual
 from ..types.input_elevenlabs_music import InputElevenlabsMusic
 from ..types.input_elevenlabs_sound_effects import InputElevenlabsSoundEffects
 from ..types.input_elevenlabs_v3 import InputElevenlabsV3
+from ..types.input_elevenlabs_v4 import InputElevenlabsV4
 from ..types.input_elevenlabs_voice_clone import InputElevenlabsVoiceClone
 from ..types.input_flux2 import InputFlux2
 from ..types.input_flux2flex import InputFlux2Flex
@@ -39,17 +39,19 @@ from ..types.input_gpt_image2 import InputGptImage2
 from ..types.input_gpt_image15 import InputGptImage15
 from ..types.input_gpt_image25flare import InputGptImage25Flare
 from ..types.input_gpt_image25sunburst import InputGptImage25Sunburst
+from ..types.input_gpt_image26flare import InputGptImage26Flare
+from ..types.input_gpt_image26sunburst import InputGptImage26Sunburst
 from ..types.input_grok_imagine import InputGrokImagine
 from ..types.input_grok_imagine20 import InputGrokImagine20
 from ..types.input_happy_horse import InputHappyHorse
+from ..types.input_happy_wan import InputHappyWan
+from ..types.input_happy_wan_prime import InputHappyWanPrime
 from ..types.input_hedra_avatar import InputHedraAvatar
 from ..types.input_hedra_character3 import InputHedraCharacter3
 from ..types.input_heygen_photo_avatar4 import InputHeygenPhotoAvatar4
 from ..types.input_hidream_o1image import InputHidreamO1Image
 from ..types.input_ideogram_v4 import InputIdeogramV4
 from ..types.input_ideogram_v45 import InputIdeogramV45
-from ..types.input_kling16 import InputKling16
-from ..types.input_kling21master import InputKling21Master
 from ..types.input_kling25turbo import InputKling25Turbo
 from ..types.input_kling26motion_control import InputKling26MotionControl
 from ..types.input_kling26pro import InputKling26Pro
@@ -64,6 +66,7 @@ from ..types.input_kling_v4 import InputKlingV4
 from ..types.input_kling_v4edit import InputKlingV4Edit
 from ..types.input_kling_v4flash import InputKlingV4Flash
 from ..types.input_kling_v4flash_edit import InputKlingV4FlashEdit
+from ..types.input_kling_v45preview import InputKlingV45Preview
 from ..types.input_krea2 import InputKrea2
 from ..types.input_krea3 import InputKrea3
 from ..types.input_ltx23 import InputLtx23
@@ -81,8 +84,10 @@ from ..types.input_minimax_hailuo23 import InputMinimaxHailuo23
 from ..types.input_minimax_speech25hd_preview import InputMinimaxSpeech25HdPreview
 from ..types.input_minimax_speech25turbo_preview import InputMinimaxSpeech25TurboPreview
 from ..types.input_muse_image import InputMuseImage
+from ..types.input_muse_video2 import InputMuseVideo2
 from ..types.input_nano_banana import InputNanoBanana
 from ..types.input_nano_banana2 import InputNanoBanana2
+from ..types.input_nano_banana3 import InputNanoBanana3
 from ..types.input_nano_banana21 import InputNanoBanana21
 from ..types.input_nano_banana_pro import InputNanoBananaPro
 from ..types.input_omnihuman15 import InputOmnihuman15
@@ -109,6 +114,7 @@ from ..types.input_topaz_video_upscaler_starlight_fast import InputTopazVideoUps
 from ..types.input_topaz_video_upscaler_starlight_hq import InputTopazVideoUpscalerStarlightHq
 from ..types.input_topaz_video_upscaler_starlight_precise import InputTopazVideoUpscalerStarlightPrecise
 from ..types.input_veed_fabric10 import InputVeedFabric10
+from ..types.input_veed_fabric20 import InputVeedFabric20
 from ..types.input_veed_fabric_h3 import InputVeedFabricH3
 from ..types.input_veed_video_background_removal import InputVeedVideoBackgroundRemoval
 from ..types.input_veo3 import InputVeo3
@@ -232,15 +238,18 @@ class JobsClient:
 
         Afterwards `GET /v3/jobs/{job_id}` reports each output `EXPIRED`, with no
         prompt and no logs, and `GET /v3/jobs` still lists the job with its model,
-        status, timestamps and cost. Another job whose output this job read by
+        status, `created_at` and cost. An accepted delete also cancels any
+        undelivered webhook for the job (and its redeliver option), even if a later
+        purge step returns 503. Another job whose output this job read by
         `asset_id` is unchanged. Deleting a job again returns 204. Any member of
         the job's workspace can delete it, whoever submitted it; another
         member's job outside your credential's workspace returns 404.
 
-        Returns 409 `ALREADY_IN_PROGRESS` while the job, or another job that names
-        this job's output by `asset_id`, is `IN_QUEUE` or `IN_PROGRESS`; 400
-        `INVALID_ARGUMENT` for a voice clone job; and 503 `UNAVAILABLE` when Hedra
-        could not finish deleting the job. Retry the request to finish it.
+        Returns 409 `ALREADY_IN_PROGRESS` while the job, or another job that reads
+        this job's output or one of its uploaded inputs by `asset_id`, is
+        `IN_QUEUE` or `IN_PROGRESS`; 400 `INVALID_ARGUMENT` for a voice clone job;
+        and 503 `UNAVAILABLE` when Hedra could not finish deleting the job. Retry
+        the request to finish it.
 
         Parameters
         ----------
@@ -391,65 +400,6 @@ class JobsClient:
         """
         with self._raw_client.stream(job_id, last_event_id=last_event_id, request_options=request_options) as r:
             yield from r.data
-
-    def submit_creatify_aurora(
-        self,
-        *,
-        input: InputCreatifyAurora,
-        webhook: typing.Optional[str] = OMIT,
-        idempotency_key: typing.Optional[str] = None,
-        request_options: typing.Optional[RequestOptions] = None,
-    ) -> SubmitResponse:
-        """
-        Create high-fidelity speaking or singing avatar videos.
-
-        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
-
-        Parameters
-        ----------
-        input : InputCreatifyAurora
-
-        webhook : typing.Optional[str]
-            URL to receive a signed completion webhook.
-
-        idempotency_key : typing.Optional[str]
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-
-        Returns
-        -------
-        SubmitResponse
-            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
-
-        Examples
-        --------
-        from hedra import (
-            Hedra,
-            InputCreatifyAurora,
-            InputCreatifyAuroraAudio_Url,
-            InputCreatifyAuroraStartImage_Url,
-        )
-
-        client = Hedra(
-            api_key="YOUR_API_KEY",
-        )
-        client.jobs.submit_creatify_aurora(
-            input=InputCreatifyAurora(
-                resolution="480p",
-                start_image=InputCreatifyAuroraStartImage_Url(
-                    url="url",
-                ),
-                audio=InputCreatifyAuroraAudio_Url(
-                    url="url",
-                ),
-            ),
-        )
-        """
-        _response = self._raw_client.submit_creatify_aurora(
-            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
-        )
-        return _response.data
 
     def submit_elevenlabs_audio_isolation(
         self,
@@ -865,7 +815,7 @@ class JobsClient:
         request_options: typing.Optional[RequestOptions] = None,
     ) -> SubmitResponse:
         """
-        The most expressive ElevenLabs voice — emotional range and delivery cues for performance, not just narration.
+        Expressive speech with emotional range and delivery cues.
 
         Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
 
@@ -901,6 +851,55 @@ class JobsClient:
         )
         """
         _response = self._raw_client.submit_elevenlabs_v3(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
+    def submit_elevenlabs_v4(
+        self,
+        *,
+        input: InputElevenlabsV4,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        Speech in 90+ languages with expressive delivery and audio tags.
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputElevenlabsV4
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        from hedra import Hedra, InputElevenlabsV4
+
+        client = Hedra(
+            api_key="YOUR_API_KEY",
+        )
+        client.jobs.submit_elevenlabs_v4(
+            input=InputElevenlabsV4(
+                text="text",
+                voice_id="voice_id",
+            ),
+        )
+        """
+        _response = self._raw_client.submit_elevenlabs_v4(
             input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
         )
         return _response.data
@@ -1864,6 +1863,106 @@ class JobsClient:
         )
         return _response.data
 
+    def submit_gpt_image26flare(
+        self,
+        *,
+        input: InputGptImage26Flare,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        OpenAI's GPT Image 2.6 Flare with high rendering quality.
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputGptImage26Flare
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        from hedra import Hedra, InputGptImage26Flare
+
+        client = Hedra(
+            api_key="YOUR_API_KEY",
+        )
+        client.jobs.submit_gpt_image26flare(
+            input=InputGptImage26Flare(
+                prompt="prompt",
+                aspect_ratio="16:9",
+                resolution="1K",
+            ),
+        )
+        """
+        _response = self._raw_client.submit_gpt_image26flare(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
+    def submit_gpt_image26sunburst(
+        self,
+        *,
+        input: InputGptImage26Sunburst,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        OpenAI's GPT Image 2.6 Sunburst with high rendering quality.
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputGptImage26Sunburst
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        from hedra import Hedra, InputGptImage26Sunburst
+
+        client = Hedra(
+            api_key="YOUR_API_KEY",
+        )
+        client.jobs.submit_gpt_image26sunburst(
+            input=InputGptImage26Sunburst(
+                prompt="prompt",
+                aspect_ratio="16:9",
+                resolution="1K",
+            ),
+        )
+        """
+        _response = self._raw_client.submit_gpt_image26sunburst(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
     def submit_grok_imagine(
         self,
         *,
@@ -2013,6 +2112,108 @@ class JobsClient:
         )
         return _response.data
 
+    def submit_happy_wan(
+        self,
+        *,
+        input: InputHappyWan,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        Generate up to 45 seconds of video with optional sound. Guide the shot with a first or last frame, both frames, or a mix of image, video and audio references.
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputHappyWan
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        from hedra import Hedra, InputHappyWan
+
+        client = Hedra(
+            api_key="YOUR_API_KEY",
+        )
+        client.jobs.submit_happy_wan(
+            input=InputHappyWan(
+                prompt="prompt",
+                aspect_ratio="1:1",
+                resolution="480p",
+                duration_ms=1,
+            ),
+        )
+        """
+        _response = self._raw_client.submit_happy_wan(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
+    def submit_happy_wan_prime(
+        self,
+        *,
+        input: InputHappyWanPrime,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        Generate up to 45 seconds of video with optional sound. Guide the shot with a first or last frame, both frames, or a mix of image, video and audio references.
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputHappyWanPrime
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        from hedra import Hedra, InputHappyWanPrime
+
+        client = Hedra(
+            api_key="YOUR_API_KEY",
+        )
+        client.jobs.submit_happy_wan_prime(
+            input=InputHappyWanPrime(
+                prompt="prompt",
+                aspect_ratio="1:1",
+                resolution="480p",
+                duration_ms=1,
+            ),
+        )
+        """
+        _response = self._raw_client.submit_happy_wan_prime(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
     def submit_hedra_avatar(
         self,
         *,
@@ -2022,7 +2223,7 @@ class JobsClient:
         request_options: typing.Optional[RequestOptions] = None,
     ) -> SubmitResponse:
         """
-        Hedra's latest longform avatar model, audio to video will full multi-language support. Perfect for talking and singing video with speaker selection up to 10 minutes long.
+        Hosted video inference from a starting image and audio, with outputs up to 10 minutes.
 
         Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
 
@@ -2083,7 +2284,7 @@ class JobsClient:
         request_options: typing.Optional[RequestOptions] = None,
     ) -> SubmitResponse:
         """
-        Hedra's latest longform avatar model, audio to video will full multi-language support. Perfect for talking and singing video with speaker selection up to 10 minutes long.
+        Deprecated. Use Hedra Avatar (hedra-avatar) for new integrations.
 
         Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
 
@@ -2338,102 +2539,6 @@ class JobsClient:
         )
         """
         _response = self._raw_client.submit_ideogram_v45(
-            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
-        )
-        return _response.data
-
-    def submit_kling16(
-        self,
-        *,
-        input: InputKling16,
-        webhook: typing.Optional[str] = OMIT,
-        idempotency_key: typing.Optional[str] = None,
-        request_options: typing.Optional[RequestOptions] = None,
-    ) -> SubmitResponse:
-        """
-        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
-
-        Parameters
-        ----------
-        input : InputKling16
-
-        webhook : typing.Optional[str]
-            URL to receive a signed completion webhook.
-
-        idempotency_key : typing.Optional[str]
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-
-        Returns
-        -------
-        SubmitResponse
-            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
-
-        Examples
-        --------
-        from hedra import Hedra, InputKling16
-
-        client = Hedra(
-            api_key="YOUR_API_KEY",
-        )
-        client.jobs.submit_kling16(
-            input=InputKling16(
-                prompt="prompt",
-            ),
-        )
-        """
-        _response = self._raw_client.submit_kling16(
-            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
-        )
-        return _response.data
-
-    def submit_kling21master(
-        self,
-        *,
-        input: InputKling21Master,
-        webhook: typing.Optional[str] = OMIT,
-        idempotency_key: typing.Optional[str] = None,
-        request_options: typing.Optional[RequestOptions] = None,
-    ) -> SubmitResponse:
-        """
-        Cinema-grade video with striking textures and rich depth.
-
-        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
-
-        Parameters
-        ----------
-        input : InputKling21Master
-
-        webhook : typing.Optional[str]
-            URL to receive a signed completion webhook.
-
-        idempotency_key : typing.Optional[str]
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-
-        Returns
-        -------
-        SubmitResponse
-            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
-
-        Examples
-        --------
-        from hedra import Hedra, InputKling21Master
-
-        client = Hedra(
-            api_key="YOUR_API_KEY",
-        )
-        client.jobs.submit_kling21master(
-            input=InputKling21Master(
-                prompt="prompt",
-                aspect_ratio="16:9",
-                duration_ms=1,
-            ),
-        )
-        """
-        _response = self._raw_client.submit_kling21master(
             input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
         )
         return _response.data
@@ -3173,6 +3278,56 @@ class JobsClient:
         )
         """
         _response = self._raw_client.submit_kling_v4flash_edit(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
+    def submit_kling_v45preview(
+        self,
+        *,
+        input: InputKlingV45Preview,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        Generate up to 45 seconds from text or keyframes. Choose 480p for drafts or 1080p for full resolution.
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputKlingV45Preview
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        from hedra import Hedra, InputKlingV45Preview
+
+        client = Hedra(
+            api_key="YOUR_API_KEY",
+        )
+        client.jobs.submit_kling_v45preview(
+            input=InputKlingV45Preview(
+                prompt="prompt",
+                resolution="480p",
+                duration_ms=1,
+            ),
+        )
+        """
+        _response = self._raw_client.submit_kling_v45preview(
             input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
         )
         return _response.data
@@ -4036,6 +4191,56 @@ class JobsClient:
         )
         return _response.data
 
+    def submit_muse_video2(
+        self,
+        *,
+        input: InputMuseVideo2,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        Meta video with native sound at 720p for 4 to 30 seconds. Use a start frame or references named @Image1, @Audio1 and @Video1. For synchronized speech, end the prompt on a separate line with: Copy the audio from @Audio1 as is.
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputMuseVideo2
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        from hedra import Hedra, InputMuseVideo2
+
+        client = Hedra(
+            api_key="YOUR_API_KEY",
+        )
+        client.jobs.submit_muse_video2(
+            input=InputMuseVideo2(
+                prompt="prompt",
+                aspect_ratio="16:9",
+                duration_ms=1,
+            ),
+        )
+        """
+        _response = self._raw_client.submit_muse_video2(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
     def submit_nano_banana(
         self,
         *,
@@ -4182,6 +4387,56 @@ class JobsClient:
         )
         """
         _response = self._raw_client.submit_nano_banana21(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
+    def submit_nano_banana3(
+        self,
+        *,
+        input: InputNanoBanana3,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        Google's latest Gemini image model for precise creative control, multi-reference edits, typography, and output up to 8K.
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputNanoBanana3
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        from hedra import Hedra, InputNanoBanana3
+
+        client = Hedra(
+            api_key="YOUR_API_KEY",
+        )
+        client.jobs.submit_nano_banana3(
+            input=InputNanoBanana3(
+                prompt="prompt",
+                aspect_ratio="adaptive",
+                resolution="1K",
+            ),
+        )
+        """
+        _response = self._raw_client.submit_nano_banana3(
             input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
         )
         return _response.data
@@ -4695,8 +4950,8 @@ class JobsClient:
             input=InputSeedance25(
                 prompt="prompt",
                 aspect_ratio="1:1",
-                resolution="480p",
                 duration_ms=1,
+                resolution="480p",
             ),
         )
         """
@@ -5450,6 +5705,65 @@ class JobsClient:
         )
         """
         _response = self._raw_client.submit_veed_fabric10(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
+    def submit_veed_fabric20(
+        self,
+        *,
+        input: InputVeedFabric20,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        Lip-synced talking video from an image and up to five minutes of speech.
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputVeedFabric20
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        from hedra import (
+            Hedra,
+            InputVeedFabric20,
+            InputVeedFabric20Audio_Url,
+            InputVeedFabric20StartImage_Url,
+        )
+
+        client = Hedra(
+            api_key="YOUR_API_KEY",
+        )
+        client.jobs.submit_veed_fabric20(
+            input=InputVeedFabric20(
+                start_image=InputVeedFabric20StartImage_Url(
+                    url="url",
+                ),
+                audio=InputVeedFabric20Audio_Url(
+                    url="url",
+                ),
+                resolution="720p",
+            ),
+        )
+        """
+        _response = self._raw_client.submit_veed_fabric20(
             input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
         )
         return _response.data
@@ -6357,15 +6671,18 @@ class AsyncJobsClient:
 
         Afterwards `GET /v3/jobs/{job_id}` reports each output `EXPIRED`, with no
         prompt and no logs, and `GET /v3/jobs` still lists the job with its model,
-        status, timestamps and cost. Another job whose output this job read by
+        status, `created_at` and cost. An accepted delete also cancels any
+        undelivered webhook for the job (and its redeliver option), even if a later
+        purge step returns 503. Another job whose output this job read by
         `asset_id` is unchanged. Deleting a job again returns 204. Any member of
         the job's workspace can delete it, whoever submitted it; another
         member's job outside your credential's workspace returns 404.
 
-        Returns 409 `ALREADY_IN_PROGRESS` while the job, or another job that names
-        this job's output by `asset_id`, is `IN_QUEUE` or `IN_PROGRESS`; 400
-        `INVALID_ARGUMENT` for a voice clone job; and 503 `UNAVAILABLE` when Hedra
-        could not finish deleting the job. Retry the request to finish it.
+        Returns 409 `ALREADY_IN_PROGRESS` while the job, or another job that reads
+        this job's output or one of its uploaded inputs by `asset_id`, is
+        `IN_QUEUE` or `IN_PROGRESS`; 400 `INVALID_ARGUMENT` for a voice clone job;
+        and 503 `UNAVAILABLE` when Hedra could not finish deleting the job. Retry
+        the request to finish it.
 
         Parameters
         ----------
@@ -6550,73 +6867,6 @@ class AsyncJobsClient:
         async with self._raw_client.stream(job_id, last_event_id=last_event_id, request_options=request_options) as r:
             async for _chunk in r.data:
                 yield _chunk
-
-    async def submit_creatify_aurora(
-        self,
-        *,
-        input: InputCreatifyAurora,
-        webhook: typing.Optional[str] = OMIT,
-        idempotency_key: typing.Optional[str] = None,
-        request_options: typing.Optional[RequestOptions] = None,
-    ) -> SubmitResponse:
-        """
-        Create high-fidelity speaking or singing avatar videos.
-
-        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
-
-        Parameters
-        ----------
-        input : InputCreatifyAurora
-
-        webhook : typing.Optional[str]
-            URL to receive a signed completion webhook.
-
-        idempotency_key : typing.Optional[str]
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-
-        Returns
-        -------
-        SubmitResponse
-            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
-
-        Examples
-        --------
-        import asyncio
-
-        from hedra import (
-            AsyncHedra,
-            InputCreatifyAurora,
-            InputCreatifyAuroraAudio_Url,
-            InputCreatifyAuroraStartImage_Url,
-        )
-
-        client = AsyncHedra(
-            api_key="YOUR_API_KEY",
-        )
-
-
-        async def main() -> None:
-            await client.jobs.submit_creatify_aurora(
-                input=InputCreatifyAurora(
-                    resolution="480p",
-                    start_image=InputCreatifyAuroraStartImage_Url(
-                        url="url",
-                    ),
-                    audio=InputCreatifyAuroraAudio_Url(
-                        url="url",
-                    ),
-                ),
-            )
-
-
-        asyncio.run(main())
-        """
-        _response = await self._raw_client.submit_creatify_aurora(
-            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
-        )
-        return _response.data
 
     async def submit_elevenlabs_audio_isolation(
         self,
@@ -7096,7 +7346,7 @@ class AsyncJobsClient:
         request_options: typing.Optional[RequestOptions] = None,
     ) -> SubmitResponse:
         """
-        The most expressive ElevenLabs voice — emotional range and delivery cues for performance, not just narration.
+        Expressive speech with emotional range and delivery cues.
 
         Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
 
@@ -7140,6 +7390,63 @@ class AsyncJobsClient:
         asyncio.run(main())
         """
         _response = await self._raw_client.submit_elevenlabs_v3(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
+    async def submit_elevenlabs_v4(
+        self,
+        *,
+        input: InputElevenlabsV4,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        Speech in 90+ languages with expressive delivery and audio tags.
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputElevenlabsV4
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        import asyncio
+
+        from hedra import AsyncHedra, InputElevenlabsV4
+
+        client = AsyncHedra(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.jobs.submit_elevenlabs_v4(
+                input=InputElevenlabsV4(
+                    text="text",
+                    voice_id="voice_id",
+                ),
+            )
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.submit_elevenlabs_v4(
             input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
         )
         return _response.data
@@ -8255,6 +8562,122 @@ class AsyncJobsClient:
         )
         return _response.data
 
+    async def submit_gpt_image26flare(
+        self,
+        *,
+        input: InputGptImage26Flare,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        OpenAI's GPT Image 2.6 Flare with high rendering quality.
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputGptImage26Flare
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        import asyncio
+
+        from hedra import AsyncHedra, InputGptImage26Flare
+
+        client = AsyncHedra(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.jobs.submit_gpt_image26flare(
+                input=InputGptImage26Flare(
+                    prompt="prompt",
+                    aspect_ratio="16:9",
+                    resolution="1K",
+                ),
+            )
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.submit_gpt_image26flare(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
+    async def submit_gpt_image26sunburst(
+        self,
+        *,
+        input: InputGptImage26Sunburst,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        OpenAI's GPT Image 2.6 Sunburst with high rendering quality.
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputGptImage26Sunburst
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        import asyncio
+
+        from hedra import AsyncHedra, InputGptImage26Sunburst
+
+        client = AsyncHedra(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.jobs.submit_gpt_image26sunburst(
+                input=InputGptImage26Sunburst(
+                    prompt="prompt",
+                    aspect_ratio="16:9",
+                    resolution="1K",
+                ),
+            )
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.submit_gpt_image26sunburst(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
     async def submit_grok_imagine(
         self,
         *,
@@ -8428,6 +8851,124 @@ class AsyncJobsClient:
         )
         return _response.data
 
+    async def submit_happy_wan(
+        self,
+        *,
+        input: InputHappyWan,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        Generate up to 45 seconds of video with optional sound. Guide the shot with a first or last frame, both frames, or a mix of image, video and audio references.
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputHappyWan
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        import asyncio
+
+        from hedra import AsyncHedra, InputHappyWan
+
+        client = AsyncHedra(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.jobs.submit_happy_wan(
+                input=InputHappyWan(
+                    prompt="prompt",
+                    aspect_ratio="1:1",
+                    resolution="480p",
+                    duration_ms=1,
+                ),
+            )
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.submit_happy_wan(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
+    async def submit_happy_wan_prime(
+        self,
+        *,
+        input: InputHappyWanPrime,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        Generate up to 45 seconds of video with optional sound. Guide the shot with a first or last frame, both frames, or a mix of image, video and audio references.
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputHappyWanPrime
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        import asyncio
+
+        from hedra import AsyncHedra, InputHappyWanPrime
+
+        client = AsyncHedra(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.jobs.submit_happy_wan_prime(
+                input=InputHappyWanPrime(
+                    prompt="prompt",
+                    aspect_ratio="1:1",
+                    resolution="480p",
+                    duration_ms=1,
+                ),
+            )
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.submit_happy_wan_prime(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
     async def submit_hedra_avatar(
         self,
         *,
@@ -8437,7 +8978,7 @@ class AsyncJobsClient:
         request_options: typing.Optional[RequestOptions] = None,
     ) -> SubmitResponse:
         """
-        Hedra's latest longform avatar model, audio to video will full multi-language support. Perfect for talking and singing video with speaker selection up to 10 minutes long.
+        Hosted video inference from a starting image and audio, with outputs up to 10 minutes.
 
         Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
 
@@ -8506,7 +9047,7 @@ class AsyncJobsClient:
         request_options: typing.Optional[RequestOptions] = None,
     ) -> SubmitResponse:
         """
-        Hedra's latest longform avatar model, audio to video will full multi-language support. Perfect for talking and singing video with speaker selection up to 10 minutes long.
+        Deprecated. Use Hedra Avatar (hedra-avatar) for new integrations.
 
         Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
 
@@ -8801,118 +9342,6 @@ class AsyncJobsClient:
         asyncio.run(main())
         """
         _response = await self._raw_client.submit_ideogram_v45(
-            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
-        )
-        return _response.data
-
-    async def submit_kling16(
-        self,
-        *,
-        input: InputKling16,
-        webhook: typing.Optional[str] = OMIT,
-        idempotency_key: typing.Optional[str] = None,
-        request_options: typing.Optional[RequestOptions] = None,
-    ) -> SubmitResponse:
-        """
-        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
-
-        Parameters
-        ----------
-        input : InputKling16
-
-        webhook : typing.Optional[str]
-            URL to receive a signed completion webhook.
-
-        idempotency_key : typing.Optional[str]
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-
-        Returns
-        -------
-        SubmitResponse
-            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
-
-        Examples
-        --------
-        import asyncio
-
-        from hedra import AsyncHedra, InputKling16
-
-        client = AsyncHedra(
-            api_key="YOUR_API_KEY",
-        )
-
-
-        async def main() -> None:
-            await client.jobs.submit_kling16(
-                input=InputKling16(
-                    prompt="prompt",
-                ),
-            )
-
-
-        asyncio.run(main())
-        """
-        _response = await self._raw_client.submit_kling16(
-            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
-        )
-        return _response.data
-
-    async def submit_kling21master(
-        self,
-        *,
-        input: InputKling21Master,
-        webhook: typing.Optional[str] = OMIT,
-        idempotency_key: typing.Optional[str] = None,
-        request_options: typing.Optional[RequestOptions] = None,
-    ) -> SubmitResponse:
-        """
-        Cinema-grade video with striking textures and rich depth.
-
-        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
-
-        Parameters
-        ----------
-        input : InputKling21Master
-
-        webhook : typing.Optional[str]
-            URL to receive a signed completion webhook.
-
-        idempotency_key : typing.Optional[str]
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-
-        Returns
-        -------
-        SubmitResponse
-            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
-
-        Examples
-        --------
-        import asyncio
-
-        from hedra import AsyncHedra, InputKling21Master
-
-        client = AsyncHedra(
-            api_key="YOUR_API_KEY",
-        )
-
-
-        async def main() -> None:
-            await client.jobs.submit_kling21master(
-                input=InputKling21Master(
-                    prompt="prompt",
-                    aspect_ratio="16:9",
-                    duration_ms=1,
-                ),
-            )
-
-
-        asyncio.run(main())
-        """
-        _response = await self._raw_client.submit_kling21master(
             input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
         )
         return _response.data
@@ -9764,6 +10193,64 @@ class AsyncJobsClient:
         asyncio.run(main())
         """
         _response = await self._raw_client.submit_kling_v4flash_edit(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
+    async def submit_kling_v45preview(
+        self,
+        *,
+        input: InputKlingV45Preview,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        Generate up to 45 seconds from text or keyframes. Choose 480p for drafts or 1080p for full resolution.
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputKlingV45Preview
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        import asyncio
+
+        from hedra import AsyncHedra, InputKlingV45Preview
+
+        client = AsyncHedra(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.jobs.submit_kling_v45preview(
+                input=InputKlingV45Preview(
+                    prompt="prompt",
+                    resolution="480p",
+                    duration_ms=1,
+                ),
+            )
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.submit_kling_v45preview(
             input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
         )
         return _response.data
@@ -10763,6 +11250,64 @@ class AsyncJobsClient:
         )
         return _response.data
 
+    async def submit_muse_video2(
+        self,
+        *,
+        input: InputMuseVideo2,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        Meta video with native sound at 720p for 4 to 30 seconds. Use a start frame or references named @Image1, @Audio1 and @Video1. For synchronized speech, end the prompt on a separate line with: Copy the audio from @Audio1 as is.
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputMuseVideo2
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        import asyncio
+
+        from hedra import AsyncHedra, InputMuseVideo2
+
+        client = AsyncHedra(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.jobs.submit_muse_video2(
+                input=InputMuseVideo2(
+                    prompt="prompt",
+                    aspect_ratio="16:9",
+                    duration_ms=1,
+                ),
+            )
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.submit_muse_video2(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
     async def submit_nano_banana(
         self,
         *,
@@ -10933,6 +11478,64 @@ class AsyncJobsClient:
         asyncio.run(main())
         """
         _response = await self._raw_client.submit_nano_banana21(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
+    async def submit_nano_banana3(
+        self,
+        *,
+        input: InputNanoBanana3,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        Google's latest Gemini image model for precise creative control, multi-reference edits, typography, and output up to 8K.
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputNanoBanana3
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        import asyncio
+
+        from hedra import AsyncHedra, InputNanoBanana3
+
+        client = AsyncHedra(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.jobs.submit_nano_banana3(
+                input=InputNanoBanana3(
+                    prompt="prompt",
+                    aspect_ratio="adaptive",
+                    resolution="1K",
+                ),
+            )
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.submit_nano_banana3(
             input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
         )
         return _response.data
@@ -11523,8 +12126,8 @@ class AsyncJobsClient:
                 input=InputSeedance25(
                     prompt="prompt",
                     aspect_ratio="1:1",
-                    resolution="480p",
                     duration_ms=1,
+                    resolution="480p",
                 ),
             )
 
@@ -12393,6 +12996,73 @@ class AsyncJobsClient:
         asyncio.run(main())
         """
         _response = await self._raw_client.submit_veed_fabric10(
+            input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
+        )
+        return _response.data
+
+    async def submit_veed_fabric20(
+        self,
+        *,
+        input: InputVeedFabric20,
+        webhook: typing.Optional[str] = OMIT,
+        idempotency_key: typing.Optional[str] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> SubmitResponse:
+        """
+        Lip-synced talking video from an image and up to five minutes of speech.
+
+        Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+
+        Parameters
+        ----------
+        input : InputVeedFabric20
+
+        webhook : typing.Optional[str]
+            URL to receive a signed completion webhook.
+
+        idempotency_key : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        SubmitResponse
+            Accepted. The job runs asynchronously; poll `status_url` / `result_url` from the ack.
+
+        Examples
+        --------
+        import asyncio
+
+        from hedra import (
+            AsyncHedra,
+            InputVeedFabric20,
+            InputVeedFabric20Audio_Url,
+            InputVeedFabric20StartImage_Url,
+        )
+
+        client = AsyncHedra(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.jobs.submit_veed_fabric20(
+                input=InputVeedFabric20(
+                    start_image=InputVeedFabric20StartImage_Url(
+                        url="url",
+                    ),
+                    audio=InputVeedFabric20Audio_Url(
+                        url="url",
+                    ),
+                    resolution="720p",
+                ),
+            )
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.submit_veed_fabric20(
             input=input, webhook=webhook, idempotency_key=idempotency_key, request_options=request_options
         )
         return _response.data

@@ -4,19 +4,22 @@ import typing
 
 import pydantic
 from ..core.pydantic_utilities import IS_PYDANTIC_V2, UniversalBaseModel
+from .modality import Modality
+from .usage_categories import UsageCategories
 
 
 class UsageBucket(UniversalBaseModel):
     """
-    One usage rollup row. `key` is ``"total"`` for the summary, an ISO date
-    (``YYYY-MM-DD``, UTC) for ``group_by=day``, or, for ``group_by=model``, a
-    public model id or ``sandbox/<gpu_model>`` for a GPU sandbox
-    (``sandbox/spot/<gpu_model>`` for a spot one).
+    One usage bucket. ``key`` is ``"total"`` for the summary, a UTC ISO date
+    for ``group_by=day``, or a public model ID or sandbox model bucket key for
+    ``group_by=model``. Sandbox model buckets use ``sandbox/<gpu_model>`` for
+    on-demand, ``sandbox/spot/<gpu_model>`` for spot, or
+    ``sandbox/<pricing_class>/<gpu_model>`` for another pricing class.
     """
 
     key: str = pydantic.Field()
     """
-    What this bucket rolls up: `"total"`, an ISO date (`YYYY-MM-DD`, UTC), or a public model id, or `sandbox/<gpu_model>` for GPU sandboxes (`sandbox/spot/<gpu_model>` for spot ones) — per `group_by`.
+    `"total"` for the summary, a UTC date (`YYYY-MM-DD`) for `group_by=day`, or a public model ID or sandbox model bucket key for `group_by=model`. GPU sandboxes use `sandbox/<gpu_model>` for on-demand, `sandbox/spot/<gpu_model>` for spot, or `sandbox/<pricing_class>/<gpu_model>` for another pricing class.
     """
 
     jobs: int = pydantic.Field()
@@ -27,6 +30,16 @@ class UsageBucket(UniversalBaseModel):
     spent: float = pydantic.Field()
     """
     Net amount spent in this bucket.
+    """
+
+    categories: typing.Optional[UsageCategories] = pydantic.Field(default=None)
+    """
+    Present on every `group_by=day` bucket and absent otherwise: `spent` split into `model_apis`, the day's job spend, chat completions included, and `gpu_sandboxes` and `cpu_sandboxes`, the spend of the sandboxes with and without a GPU created that day. The three add up to `spent` to the micro-dollar.
+    """
+
+    modality: typing.Optional[Modality] = pydantic.Field(default=None)
+    """
+    With `group_by=model`, the modality of the output type each of this model's jobs in the window recorded at submit, whether or not it completed, named as `GET /v3/models` names a model's `modality`. Absent on sandbox buckets, with `group_by=day` and `group_by=total`, and when the model's jobs map to more than one modality or to a type with no published modality.
     """
 
     if IS_PYDANTIC_V2:

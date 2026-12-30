@@ -22,7 +22,7 @@ class JobSummary(UniversalBaseModel):
 
     quality: typing.Optional[str] = pydantic.Field(default=None)
     """
-    The quality level this job ran at; present only for models that offer quality levels.
+    The level this job ran at, present only for models that offer levels. To replay flux-3.1-image, pass this value as input.mode. For other models use input.quality.
     """
 
     status: JobStatus
@@ -34,6 +34,16 @@ class JobSummary(UniversalBaseModel):
     created_by: typing.Optional[SandboxCreator] = pydantic.Field(default=None)
     """
     Who submitted the job: you, another member of your workspace, or its service key. Set on every listed job.
+    """
+
+    cost: typing.Optional[float] = pydantic.Field(default=None)
+    """
+    Net cost of this job, the same value `GET /v3/jobs/{job_id}` returns; 0 when fully refunded; absent until charged and while a chat completion is in progress.
+    """
+
+    currency: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    ISO-4217 currency code for `cost`. Present exactly when `cost` is.
     """
 
     if IS_PYDANTIC_V2:

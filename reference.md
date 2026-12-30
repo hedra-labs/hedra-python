@@ -167,15 +167,18 @@ Delete a finished job's outputs, prompt and logs.
 
 Afterwards `GET /v3/jobs/{job_id}` reports each output `EXPIRED`, with no
 prompt and no logs, and `GET /v3/jobs` still lists the job with its model,
-status, timestamps and cost. Another job whose output this job read by
+status, `created_at` and cost. An accepted delete also cancels any
+undelivered webhook for the job (and its redeliver option), even if a later
+purge step returns 503. Another job whose output this job read by
 `asset_id` is unchanged. Deleting a job again returns 204. Any member of
 the job's workspace can delete it, whoever submitted it; another
 member's job outside your credential's workspace returns 404.
 
-Returns 409 `ALREADY_IN_PROGRESS` while the job, or another job that names
-this job's output by `asset_id`, is `IN_QUEUE` or `IN_PROGRESS`; 400
-`INVALID_ARGUMENT` for a voice clone job; and 503 `UNAVAILABLE` when Hedra
-could not finish deleting the job. Retry the request to finish it.
+Returns 409 `ALREADY_IN_PROGRESS` while the job, or another job that reads
+this job's output or one of its uploaded inputs by `asset_id`, is
+`IN_QUEUE` or `IN_PROGRESS`; 400 `INVALID_ARGUMENT` for a voice clone job;
+and 503 `UNAVAILABLE` when Hedra could not finish deleting the job. Retry
+the request to finish it.
 </dd>
 </dl>
 </dd>
@@ -426,97 +429,6 @@ client.jobs.stream(
 <dd>
 
 **last_event_id:** `typing.Optional[str]` — Resume after this event id — the standard SSE reconnect header; browsers' EventSource sends it automatically.
-    
-</dd>
-</dl>
-
-<dl>
-<dd>
-
-**request_options:** `typing.Optional[RequestOptions]` — Request-specific configuration.
-    
-</dd>
-</dl>
-</dd>
-</dl>
-
-
-</dd>
-</dl>
-</details>
-
-<details><summary><code>client.jobs.<a href="src/hedra/jobs/client.py">submit_creatify_aurora</a>(...) -> SubmitResponse</code></summary>
-<dl>
-<dd>
-
-#### 📝 Description
-
-<dl>
-<dd>
-
-<dl>
-<dd>
-
-Create high-fidelity speaking or singing avatar videos.
-
-Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
-</dd>
-</dl>
-</dd>
-</dl>
-
-#### 🔌 Usage
-
-<dl>
-<dd>
-
-<dl>
-<dd>
-
-```python
-from hedra import Hedra, InputCreatifyAurora, InputCreatifyAuroraStartImage_Url, InputCreatifyAuroraAudio_Url
-from hedra.environment import HedraEnvironment
-
-client = Hedra(
-    api_key="<token>",
-    environment=HedraEnvironment.PRODUCTION,
-)
-
-client.jobs.submit_creatify_aurora(
-    input=InputCreatifyAurora(
-        resolution="480p",
-        start_image=InputCreatifyAuroraStartImage_Url(
-            url="url",
-        ),
-        audio=InputCreatifyAuroraAudio_Url(
-            url="url",
-        ),
-    ),
-)
-
-```
-</dd>
-</dl>
-</dd>
-</dl>
-
-#### ⚙️ Parameters
-
-<dl>
-<dd>
-
-<dl>
-<dd>
-
-**input:** `InputCreatifyAurora` 
-    
-</dd>
-</dl>
-
-<dl>
-<dd>
-
-**webhook:** `typing.Optional[str]` — URL to receive a signed completion webhook.
     
 </dd>
 </dl>
@@ -1237,7 +1149,7 @@ client.jobs.submit_elevenlabs_sound_effects(
 <dl>
 <dd>
 
-The most expressive ElevenLabs voice — emotional range and delivery cues for performance, not just narration.
+Expressive speech with emotional range and delivery cues.
 
 Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
 </dd>
@@ -1284,6 +1196,92 @@ client.jobs.submit_elevenlabs_v3(
 <dd>
 
 **input:** `InputElevenlabsV3` 
+    
+</dd>
+</dl>
+
+<dl>
+<dd>
+
+**webhook:** `typing.Optional[str]` — URL to receive a signed completion webhook.
+    
+</dd>
+</dl>
+
+<dl>
+<dd>
+
+**request_options:** `typing.Optional[RequestOptions]` — Request-specific configuration.
+    
+</dd>
+</dl>
+</dd>
+</dl>
+
+
+</dd>
+</dl>
+</details>
+
+<details><summary><code>client.jobs.<a href="src/hedra/jobs/client.py">submit_elevenlabs_v4</a>(...) -> SubmitResponse</code></summary>
+<dl>
+<dd>
+
+#### 📝 Description
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+Speech in 90+ languages with expressive delivery and audio tags.
+
+Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+</dd>
+</dl>
+</dd>
+</dl>
+
+#### 🔌 Usage
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+```python
+from hedra import Hedra, InputElevenlabsV4
+from hedra.environment import HedraEnvironment
+
+client = Hedra(
+    api_key="<token>",
+    environment=HedraEnvironment.PRODUCTION,
+)
+
+client.jobs.submit_elevenlabs_v4(
+    input=InputElevenlabsV4(
+        text="text",
+        voice_id="voice_id",
+    ),
+)
+
+```
+</dd>
+</dl>
+</dd>
+</dl>
+
+#### ⚙️ Parameters
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+**input:** `InputElevenlabsV4` 
     
 </dd>
 </dl>
@@ -2961,6 +2959,180 @@ client.jobs.submit_gpt_image25sunburst(
 </dl>
 </details>
 
+<details><summary><code>client.jobs.<a href="src/hedra/jobs/client.py">submit_gpt_image26flare</a>(...) -> SubmitResponse</code></summary>
+<dl>
+<dd>
+
+#### 📝 Description
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+OpenAI's GPT Image 2.6 Flare with high rendering quality.
+
+Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+</dd>
+</dl>
+</dd>
+</dl>
+
+#### 🔌 Usage
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+```python
+from hedra import Hedra, InputGptImage26Flare
+from hedra.environment import HedraEnvironment
+
+client = Hedra(
+    api_key="<token>",
+    environment=HedraEnvironment.PRODUCTION,
+)
+
+client.jobs.submit_gpt_image26flare(
+    input=InputGptImage26Flare(
+        prompt="prompt",
+        aspect_ratio="16:9",
+        resolution="1K",
+    ),
+)
+
+```
+</dd>
+</dl>
+</dd>
+</dl>
+
+#### ⚙️ Parameters
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+**input:** `InputGptImage26Flare` 
+    
+</dd>
+</dl>
+
+<dl>
+<dd>
+
+**webhook:** `typing.Optional[str]` — URL to receive a signed completion webhook.
+    
+</dd>
+</dl>
+
+<dl>
+<dd>
+
+**request_options:** `typing.Optional[RequestOptions]` — Request-specific configuration.
+    
+</dd>
+</dl>
+</dd>
+</dl>
+
+
+</dd>
+</dl>
+</details>
+
+<details><summary><code>client.jobs.<a href="src/hedra/jobs/client.py">submit_gpt_image26sunburst</a>(...) -> SubmitResponse</code></summary>
+<dl>
+<dd>
+
+#### 📝 Description
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+OpenAI's GPT Image 2.6 Sunburst with high rendering quality.
+
+Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+</dd>
+</dl>
+</dd>
+</dl>
+
+#### 🔌 Usage
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+```python
+from hedra import Hedra, InputGptImage26Sunburst
+from hedra.environment import HedraEnvironment
+
+client = Hedra(
+    api_key="<token>",
+    environment=HedraEnvironment.PRODUCTION,
+)
+
+client.jobs.submit_gpt_image26sunburst(
+    input=InputGptImage26Sunburst(
+        prompt="prompt",
+        aspect_ratio="16:9",
+        resolution="1K",
+    ),
+)
+
+```
+</dd>
+</dl>
+</dd>
+</dl>
+
+#### ⚙️ Parameters
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+**input:** `InputGptImage26Sunburst` 
+    
+</dd>
+</dl>
+
+<dl>
+<dd>
+
+**webhook:** `typing.Optional[str]` — URL to receive a signed completion webhook.
+    
+</dd>
+</dl>
+
+<dl>
+<dd>
+
+**request_options:** `typing.Optional[RequestOptions]` — Request-specific configuration.
+    
+</dd>
+</dl>
+</dd>
+</dl>
+
+
+</dd>
+</dl>
+</details>
+
 <details><summary><code>client.jobs.<a href="src/hedra/jobs/client.py">submit_grok_imagine</a>(...) -> SubmitResponse</code></summary>
 <dl>
 <dd>
@@ -3221,6 +3393,182 @@ client.jobs.submit_happy_horse(
 </dl>
 </details>
 
+<details><summary><code>client.jobs.<a href="src/hedra/jobs/client.py">submit_happy_wan</a>(...) -> SubmitResponse</code></summary>
+<dl>
+<dd>
+
+#### 📝 Description
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+Generate up to 45 seconds of video with optional sound. Guide the shot with a first or last frame, both frames, or a mix of image, video and audio references.
+
+Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+</dd>
+</dl>
+</dd>
+</dl>
+
+#### 🔌 Usage
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+```python
+from hedra import Hedra, InputHappyWan
+from hedra.environment import HedraEnvironment
+
+client = Hedra(
+    api_key="<token>",
+    environment=HedraEnvironment.PRODUCTION,
+)
+
+client.jobs.submit_happy_wan(
+    input=InputHappyWan(
+        prompt="prompt",
+        aspect_ratio="1:1",
+        resolution="480p",
+        duration_ms=1,
+    ),
+)
+
+```
+</dd>
+</dl>
+</dd>
+</dl>
+
+#### ⚙️ Parameters
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+**input:** `InputHappyWan` 
+    
+</dd>
+</dl>
+
+<dl>
+<dd>
+
+**webhook:** `typing.Optional[str]` — URL to receive a signed completion webhook.
+    
+</dd>
+</dl>
+
+<dl>
+<dd>
+
+**request_options:** `typing.Optional[RequestOptions]` — Request-specific configuration.
+    
+</dd>
+</dl>
+</dd>
+</dl>
+
+
+</dd>
+</dl>
+</details>
+
+<details><summary><code>client.jobs.<a href="src/hedra/jobs/client.py">submit_happy_wan_prime</a>(...) -> SubmitResponse</code></summary>
+<dl>
+<dd>
+
+#### 📝 Description
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+Generate up to 45 seconds of video with optional sound. Guide the shot with a first or last frame, both frames, or a mix of image, video and audio references.
+
+Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+</dd>
+</dl>
+</dd>
+</dl>
+
+#### 🔌 Usage
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+```python
+from hedra import Hedra, InputHappyWanPrime
+from hedra.environment import HedraEnvironment
+
+client = Hedra(
+    api_key="<token>",
+    environment=HedraEnvironment.PRODUCTION,
+)
+
+client.jobs.submit_happy_wan_prime(
+    input=InputHappyWanPrime(
+        prompt="prompt",
+        aspect_ratio="1:1",
+        resolution="480p",
+        duration_ms=1,
+    ),
+)
+
+```
+</dd>
+</dl>
+</dd>
+</dl>
+
+#### ⚙️ Parameters
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+**input:** `InputHappyWanPrime` 
+    
+</dd>
+</dl>
+
+<dl>
+<dd>
+
+**webhook:** `typing.Optional[str]` — URL to receive a signed completion webhook.
+    
+</dd>
+</dl>
+
+<dl>
+<dd>
+
+**request_options:** `typing.Optional[RequestOptions]` — Request-specific configuration.
+    
+</dd>
+</dl>
+</dd>
+</dl>
+
+
+</dd>
+</dl>
+</details>
+
 <details><summary><code>client.jobs.<a href="src/hedra/jobs/client.py">submit_hedra_avatar</a>(...) -> SubmitResponse</code></summary>
 <dl>
 <dd>
@@ -3233,7 +3581,7 @@ client.jobs.submit_happy_horse(
 <dl>
 <dd>
 
-Hedra's latest longform avatar model, audio to video will full multi-language support. Perfect for talking and singing video with speaker selection up to 10 minutes long.
+Hosted video inference from a starting image and audio, with outputs up to 10 minutes.
 
 Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
 </dd>
@@ -3326,7 +3674,7 @@ client.jobs.submit_hedra_avatar(
 <dl>
 <dd>
 
-Hedra's latest longform avatar model, audio to video will full multi-language support. Perfect for talking and singing video with speaker selection up to 10 minutes long.
+Deprecated. Use Hedra Avatar (hedra-avatar) for new integrations.
 
 Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
 </dd>
@@ -3730,176 +4078,6 @@ client.jobs.submit_ideogram_v45(
 <dd>
 
 **input:** `InputIdeogramV45` 
-    
-</dd>
-</dl>
-
-<dl>
-<dd>
-
-**webhook:** `typing.Optional[str]` — URL to receive a signed completion webhook.
-    
-</dd>
-</dl>
-
-<dl>
-<dd>
-
-**request_options:** `typing.Optional[RequestOptions]` — Request-specific configuration.
-    
-</dd>
-</dl>
-</dd>
-</dl>
-
-
-</dd>
-</dl>
-</details>
-
-<details><summary><code>client.jobs.<a href="src/hedra/jobs/client.py">submit_kling16</a>(...) -> SubmitResponse</code></summary>
-<dl>
-<dd>
-
-#### 📝 Description
-
-<dl>
-<dd>
-
-<dl>
-<dd>
-
-Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
-</dd>
-</dl>
-</dd>
-</dl>
-
-#### 🔌 Usage
-
-<dl>
-<dd>
-
-<dl>
-<dd>
-
-```python
-from hedra import Hedra, InputKling16
-from hedra.environment import HedraEnvironment
-
-client = Hedra(
-    api_key="<token>",
-    environment=HedraEnvironment.PRODUCTION,
-)
-
-client.jobs.submit_kling16(
-    input=InputKling16(
-        prompt="prompt",
-    ),
-)
-
-```
-</dd>
-</dl>
-</dd>
-</dl>
-
-#### ⚙️ Parameters
-
-<dl>
-<dd>
-
-<dl>
-<dd>
-
-**input:** `InputKling16` 
-    
-</dd>
-</dl>
-
-<dl>
-<dd>
-
-**webhook:** `typing.Optional[str]` — URL to receive a signed completion webhook.
-    
-</dd>
-</dl>
-
-<dl>
-<dd>
-
-**request_options:** `typing.Optional[RequestOptions]` — Request-specific configuration.
-    
-</dd>
-</dl>
-</dd>
-</dl>
-
-
-</dd>
-</dl>
-</details>
-
-<details><summary><code>client.jobs.<a href="src/hedra/jobs/client.py">submit_kling21master</a>(...) -> SubmitResponse</code></summary>
-<dl>
-<dd>
-
-#### 📝 Description
-
-<dl>
-<dd>
-
-<dl>
-<dd>
-
-Cinema-grade video with striking textures and rich depth.
-
-Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
-</dd>
-</dl>
-</dd>
-</dl>
-
-#### 🔌 Usage
-
-<dl>
-<dd>
-
-<dl>
-<dd>
-
-```python
-from hedra import Hedra, InputKling21Master
-from hedra.environment import HedraEnvironment
-
-client = Hedra(
-    api_key="<token>",
-    environment=HedraEnvironment.PRODUCTION,
-)
-
-client.jobs.submit_kling21master(
-    input=InputKling21Master(
-        prompt="prompt",
-        aspect_ratio="16:9",
-        duration_ms=1,
-    ),
-)
-
-```
-</dd>
-</dl>
-</dd>
-</dl>
-
-#### ⚙️ Parameters
-
-<dl>
-<dd>
-
-<dl>
-<dd>
-
-**input:** `InputKling21Master` 
     
 </dd>
 </dl>
@@ -5134,6 +5312,93 @@ client.jobs.submit_kling_v4flash_edit(
 <dd>
 
 **input:** `InputKlingV4FlashEdit` 
+    
+</dd>
+</dl>
+
+<dl>
+<dd>
+
+**webhook:** `typing.Optional[str]` — URL to receive a signed completion webhook.
+    
+</dd>
+</dl>
+
+<dl>
+<dd>
+
+**request_options:** `typing.Optional[RequestOptions]` — Request-specific configuration.
+    
+</dd>
+</dl>
+</dd>
+</dl>
+
+
+</dd>
+</dl>
+</details>
+
+<details><summary><code>client.jobs.<a href="src/hedra/jobs/client.py">submit_kling_v45preview</a>(...) -> SubmitResponse</code></summary>
+<dl>
+<dd>
+
+#### 📝 Description
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+Generate up to 45 seconds from text or keyframes. Choose 480p for drafts or 1080p for full resolution.
+
+Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+</dd>
+</dl>
+</dd>
+</dl>
+
+#### 🔌 Usage
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+```python
+from hedra import Hedra, InputKlingV45Preview
+from hedra.environment import HedraEnvironment
+
+client = Hedra(
+    api_key="<token>",
+    environment=HedraEnvironment.PRODUCTION,
+)
+
+client.jobs.submit_kling_v45preview(
+    input=InputKlingV45Preview(
+        prompt="prompt",
+        resolution="480p",
+        duration_ms=1,
+    ),
+)
+
+```
+</dd>
+</dl>
+</dd>
+</dl>
+
+#### ⚙️ Parameters
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+**input:** `InputKlingV45Preview` 
     
 </dd>
 </dl>
@@ -6644,6 +6909,93 @@ client.jobs.submit_muse_image(
 </dl>
 </details>
 
+<details><summary><code>client.jobs.<a href="src/hedra/jobs/client.py">submit_muse_video2</a>(...) -> SubmitResponse</code></summary>
+<dl>
+<dd>
+
+#### 📝 Description
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+Meta video with native sound at 720p for 4 to 30 seconds. Use a start frame or references named @Image1, @Audio1 and @Video1. For synchronized speech, end the prompt on a separate line with: Copy the audio from @Audio1 as is.
+
+Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+</dd>
+</dl>
+</dd>
+</dl>
+
+#### 🔌 Usage
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+```python
+from hedra import Hedra, InputMuseVideo2
+from hedra.environment import HedraEnvironment
+
+client = Hedra(
+    api_key="<token>",
+    environment=HedraEnvironment.PRODUCTION,
+)
+
+client.jobs.submit_muse_video2(
+    input=InputMuseVideo2(
+        prompt="prompt",
+        aspect_ratio="16:9",
+        duration_ms=1,
+    ),
+)
+
+```
+</dd>
+</dl>
+</dd>
+</dl>
+
+#### ⚙️ Parameters
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+**input:** `InputMuseVideo2` 
+    
+</dd>
+</dl>
+
+<dl>
+<dd>
+
+**webhook:** `typing.Optional[str]` — URL to receive a signed completion webhook.
+    
+</dd>
+</dl>
+
+<dl>
+<dd>
+
+**request_options:** `typing.Optional[RequestOptions]` — Request-specific configuration.
+    
+</dd>
+</dl>
+</dd>
+</dl>
+
+
+</dd>
+</dl>
+</details>
+
 <details><summary><code>client.jobs.<a href="src/hedra/jobs/client.py">submit_nano_banana</a>(...) -> SubmitResponse</code></summary>
 <dl>
 <dd>
@@ -6878,6 +7230,93 @@ client.jobs.submit_nano_banana21(
 <dd>
 
 **input:** `InputNanoBanana21` 
+    
+</dd>
+</dl>
+
+<dl>
+<dd>
+
+**webhook:** `typing.Optional[str]` — URL to receive a signed completion webhook.
+    
+</dd>
+</dl>
+
+<dl>
+<dd>
+
+**request_options:** `typing.Optional[RequestOptions]` — Request-specific configuration.
+    
+</dd>
+</dl>
+</dd>
+</dl>
+
+
+</dd>
+</dl>
+</details>
+
+<details><summary><code>client.jobs.<a href="src/hedra/jobs/client.py">submit_nano_banana3</a>(...) -> SubmitResponse</code></summary>
+<dl>
+<dd>
+
+#### 📝 Description
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+Google's latest Gemini image model for precise creative control, multi-reference edits, typography, and output up to 8K.
+
+Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+</dd>
+</dl>
+</dd>
+</dl>
+
+#### 🔌 Usage
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+```python
+from hedra import Hedra, InputNanoBanana3
+from hedra.environment import HedraEnvironment
+
+client = Hedra(
+    api_key="<token>",
+    environment=HedraEnvironment.PRODUCTION,
+)
+
+client.jobs.submit_nano_banana3(
+    input=InputNanoBanana3(
+        prompt="prompt",
+        aspect_ratio="adaptive",
+        resolution="1K",
+    ),
+)
+
+```
+</dd>
+</dl>
+</dd>
+</dl>
+
+#### ⚙️ Parameters
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+**input:** `InputNanoBanana3` 
     
 </dd>
 </dl>
@@ -7737,8 +8176,8 @@ client.jobs.submit_seedance25(
     input=InputSeedance25(
         prompt="prompt",
         aspect_ratio="1:1",
-        resolution="480p",
         duration_ms=1,
+        resolution="480p",
     ),
 )
 
@@ -8987,6 +9426,97 @@ client.jobs.submit_veed_fabric10(
 <dd>
 
 **input:** `InputVeedFabric10` 
+    
+</dd>
+</dl>
+
+<dl>
+<dd>
+
+**webhook:** `typing.Optional[str]` — URL to receive a signed completion webhook.
+    
+</dd>
+</dl>
+
+<dl>
+<dd>
+
+**request_options:** `typing.Optional[RequestOptions]` — Request-specific configuration.
+    
+</dd>
+</dl>
+</dd>
+</dl>
+
+
+</dd>
+</dl>
+</details>
+
+<details><summary><code>client.jobs.<a href="src/hedra/jobs/client.py">submit_veed_fabric20</a>(...) -> SubmitResponse</code></summary>
+<dl>
+<dd>
+
+#### 📝 Description
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+Lip-synced talking video from an image and up to five minutes of speech.
+
+Submits an asynchronous job and returns `202` with a job id. Fetch the result at `GET /v3/jobs/{job_id}` — each item in its `outputs[]` follows the `OutputItem` schema — or track progress via `GET /v3/jobs/{job_id}/status` / the SSE stream at `GET /v3/jobs/{job_id}/stream`.
+</dd>
+</dl>
+</dd>
+</dl>
+
+#### 🔌 Usage
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+```python
+from hedra import Hedra, InputVeedFabric20, InputVeedFabric20StartImage_Url, InputVeedFabric20Audio_Url
+from hedra.environment import HedraEnvironment
+
+client = Hedra(
+    api_key="<token>",
+    environment=HedraEnvironment.PRODUCTION,
+)
+
+client.jobs.submit_veed_fabric20(
+    input=InputVeedFabric20(
+        start_image=InputVeedFabric20StartImage_Url(
+            url="url",
+        ),
+        audio=InputVeedFabric20Audio_Url(
+            url="url",
+        ),
+        resolution="720p",
+    ),
+)
+
+```
+</dd>
+</dl>
+</dd>
+</dl>
+
+#### ⚙️ Parameters
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+**input:** `InputVeedFabric20` 
     
 </dd>
 </dl>
@@ -10905,6 +11435,23 @@ client.models.estimate(
 <dl>
 <dd>
 
+#### 📝 Description
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+List visible API keys for a workspace (metadata only).
+
+Workspace-bound API keys are restricted to their own workspace and receive
+403 if a different `workspace_id` is requested.
+</dd>
+</dl>
+</dd>
+</dl>
+
 #### 🔌 Usage
 
 <dl>
@@ -10938,7 +11485,7 @@ client.keys.list()
 <dl>
 <dd>
 
-**workspace_id:** `typing.Optional[str]` — List keys of this workspace; omitted means the authenticating key's workspace.
+**workspace_id:** `typing.Optional[str]` — List keys of this workspace; omitted means the authenticating credential's workspace. Workspace-bound API keys may only list keys in their own workspace (other workspace IDs return 403).
     
 </dd>
 </dl>
@@ -10961,6 +11508,32 @@ client.keys.list()
 <details><summary><code>client.keys.<a href="src/hedra/keys/client.py">revoke</a>(...)</code></summary>
 <dl>
 <dd>
+
+#### 📝 Description
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+Revoke a key, so it no longer authenticates.
+
+Revoking a key also disables the webhook endpoint and the log drains the
+key last changed: each reads `enabled: false` until you enable it again.
+Re-enable a log drain with a PATCH that sends your own `url`, `headers` and
+`secret` with `enabled: true`: the revoked key may have set all three, and
+reads never return the header values or the secret. Re-enable the
+webhook endpoint with a PUT whose `url` you choose, because the stored
+`url` may be the one the revoked key set.
+
+Workspace-bound API keys may only revoke keys bound to their own workspace;
+attempting to revoke a key in another workspace or an unbound personal key
+returns 404.
+</dd>
+</dl>
+</dd>
+</dl>
 
 #### 🔌 Usage
 
@@ -12189,7 +12762,7 @@ client.log_drains.update_log_drain(
 <dl>
 <dd>
 
-**url:** `typing.Optional[str]` — New destination; omitted means unchanged.
+**url:** `typing.Optional[str]` — New destination. If the scheme, host or effective port changes and custom headers are stored, supply headers again or clear them with {}.
     
 </dd>
 </dl>
@@ -12213,7 +12786,7 @@ client.log_drains.update_log_drain(
 <dl>
 <dd>
 
-**headers:** `typing.Optional[typing.Dict[str, typing.Optional[str]]]` — Replaces the full header set; `{}` clears it. Omitted means unchanged.
+**headers:** `typing.Optional[typing.Dict[str, typing.Optional[str]]]` — Replaces all custom headers. Send `{}` to clear them. Required when the destination origin changes and headers are stored. Otherwise omission keeps the existing headers.
     
 </dd>
 </dl>

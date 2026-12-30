@@ -13,7 +13,7 @@ class InputElevenlabsMusic(UniversalBaseModel):
 
     prompt: str = pydantic.Field()
     """
-    Generation prompt.
+    Generation prompt. At most 4100 characters.
     """
 
     duration_ms: int = pydantic.Field()
@@ -23,7 +23,7 @@ class InputElevenlabsMusic(UniversalBaseModel):
 
     lyrics: typing.Optional[str] = pydantic.Field(default=None)
     """
-    Words for the track to sing. Sent to the provider inside the prompt, which reads lyrics from the prompt text and places them across the requested length. Cannot be combined with `force_instrumental`. At most 10000 characters.
+    Words for the track to sing. Sent to the provider inside the prompt, which reads lyrics from the prompt text and places them across the requested length. With `lyrics` set, `prompt` and `lyrics` together hold at most 4090 characters. Cannot be combined with `force_instrumental`. At most 10000 characters.
     """
 
     force_instrumental: typing.Optional[bool] = pydantic.Field(default=None)

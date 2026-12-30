@@ -13,7 +13,7 @@ class InputElevenlabsSoundEffects(UniversalBaseModel):
 
     text: str = pydantic.Field()
     """
-    Generation prompt.
+    Generation prompt. At most 450 characters.
     """
 
     duration_ms: int = pydantic.Field()

@@ -26,7 +26,7 @@ class InputTopazImageUpscalerWonder(UniversalBaseModel):
 
     target_resolution: InputTopazImageUpscalerWonderTargetResolution = pydantic.Field()
     """
-    Short edge of the upscaled image. The long edge follows the source's aspect ratio.
+    Short edge of the upscaled image. The long edge follows the source's aspect ratio. Each edge of the output must be 1x to 6x the source's.
     """
 
     enhancement_strength: typing.Optional[InputTopazImageUpscalerWonderEnhancementStrength] = pydantic.Field(
