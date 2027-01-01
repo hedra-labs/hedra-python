@@ -3041,6 +3041,8 @@ class AsyncSandbox:
                 wait_cancel = await _wait_for_extractor(extractor, _abort_blob_queue)
                 if wait_cancel is not None and cancel_exc is None:
                     cancel_exc = wait_cancel
+                if transfer_cancelled or cancel_exc is not None or put_exc is not None:
+                    extract_err.clear()  # not raised below, and its traceback holds this list
                 if put_exc is not None:
                     raise put_exc
                 if cancel_exc is not None and not transfer_cancelled:
@@ -3051,7 +3053,8 @@ class AsyncSandbox:
                 put_exc = None
 
         if extract_err:
-            raise extract_err[0]
+            # Taken off the list: its traceback holds this frame, which would be a cycle.
+            raise extract_err.pop(0)
         return not download_failed
 
     def port_forward(

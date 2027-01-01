@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import errno
 import gc
 import gzip
 import io
 import json
 import os
+import queue
+import signal
 import subprocess
 import sys
 import tarfile
@@ -17,7 +20,8 @@ import threading
 import time
 import traceback
 import warnings
-from collections.abc import AsyncIterator
+import weakref
+from collections.abc import AsyncIterator, Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -45,6 +49,28 @@ from hedra.sandbox_stream._proto import session_pb2, session_pb2_grpc
 from hedra.sandbox_stream.filesystem import AsyncSandboxFilesystem
 from hedra.sandbox_stream.session import AsyncSandboxSessionManager
 from hedra.sandbox_stream.sync import _SyncLoopRunner
+
+_HANG_LIMIT_S = 120.0
+
+
+@pytest.fixture(autouse=True)
+def _fail_instead_of_hanging() -> Iterator[None]:
+    """Fail a test that runs past ``_HANG_LIMIT_S``, even when it spins without yielding to its event loop."""
+    if not hasattr(signal, "setitimer"):
+        yield
+        return
+
+    def on_alarm(signum: int, frame: Any) -> None:
+        pytest.fail(f"test still running after {_HANG_LIMIT_S:g} s")
+
+    previous = signal.signal(signal.SIGALRM, on_alarm)
+    signal.setitimer(signal.ITIMER_REAL, _HANG_LIMIT_S, 5.0)  # again every 5 s, in case one is swallowed
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
 
 # ------------------------------------------------------------------ 1. Strict FsWrite finish=True protocol
 
@@ -3062,9 +3088,9 @@ assert not errors, f"errors={{errors!r}}"
         )
         assert proc.returncode == 0, f"hook-vs-hook\nstdout={proc.stdout}\nstderr={proc.stderr}"
 
-    # 2. Deterministic package-vs-hook AB-BA probe: pause inside sys.meta_path while the
-    #    package thread holds _ModuleLock('hedra.sandbox_stream') before inserting the package
-    #    into sys.modules, then invoke each client hook from a second thread. Any hook that
+    # 2. Deterministic package-vs-hook AB-BA probe: pause in the package loader's create_module,
+    #    while the package thread holds _ModuleLock('hedra.sandbox_stream') and the package is not
+    #    in sys.modules yet, then invoke each client hook from a second thread. Any hook that
     #    imports a submodule directly acquires _ModuleLock(submodule) first and deadlocks
     #    against __init__.py even if wrapped in an extra lock.
     pkg_vs_hook_cases = (
@@ -3076,12 +3102,21 @@ assert not errors, f"errors={{errors!r}}"
             "from hedra import AsyncSandbox; assert AsyncSandbox is not None",
             'assert a.sandbox_stream("sb_1") is not None',
         ),
+        (
+            "import hedra.sandbox_stream",
+            "assert a.sandboxes is not None",
+        ),
+        (
+            "from hedra import Sandbox; assert Sandbox is not None",
+            "h._get_sandbox_sync_bridge(); h.close_sandbox_streams()",
+        ),
     )
     for pkg_stmt, hook_stmt in pkg_vs_hook_cases:
         pkg_race_script = f"""
 import sys
 import threading
 import time
+from importlib.machinery import PathFinder
 
 sys.path.insert(0, {src_dir!r})
 
@@ -3095,10 +3130,18 @@ errors = []
 
 class _PauseOnSandboxStream:
     def find_spec(self, fullname, path, target=None):
-        if fullname == "hedra.sandbox_stream" and not pkg_locked.is_set():
+        if fullname != "hedra.sandbox_stream":
+            return None
+        spec = PathFinder.find_spec(fullname, path)
+        create_module = spec.loader.create_module
+
+        def paused_create_module(spec):
             pkg_locked.set()
-            time.sleep(0.05)
-        return None
+            time.sleep(0.2)
+            return create_module(spec)
+
+        spec.loader.create_module = paused_create_module
+        return spec
 
 sys.meta_path.insert(0, _PauseOnSandboxStream())
 
@@ -3213,6 +3256,7 @@ async def test_aclose_sandbox_streams_closes_current_before_retired_on_cancel_an
 
     mint_started = asyncio.Event()
     mint_release = asyncio.Event()
+    retired_close_gate = asyncio.Event()
     gate_next_mint = False
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -3254,7 +3298,6 @@ async def test_aclose_sandbox_streams_closes_current_before_retired_on_cancel_an
         assert session_mod._ACTIVE_GRPC_CHANNELS == baseline_ch + 2
 
         retired_close_started = asyncio.Event()
-        retired_close_gate = asyncio.Event()
         current_close_finished = asyncio.Event()
 
         retired_ch = next(iter(mgr_retired._channels.values()))
@@ -3322,6 +3365,7 @@ async def test_aclose_sandbox_streams_closes_current_before_retired_on_cancel_an
         assert session_mod._ACTIVE_GRPC_CHANNELS == baseline_ch
     finally:
         mint_release.set()
+        retired_close_gate.set()
         await client.aclose_sandbox_streams()
         await http_client.aclose()
         await server.stop(grace=0)
@@ -4167,6 +4211,8 @@ async def test_cp_from_preserves_transfer_cancel_and_clears_cancel_frame_refs(
                 await asyncio.sleep(0.01)
                 ref_task.cancel("finally-cancel")
                 await asyncio.sleep(0.02)
+                ref_task.cancel("second-cancel")
+                await asyncio.sleep(0.02)
                 release_copy.set()
                 with pytest.raises(asyncio.CancelledError):
                     await asyncio.wait_for(ref_task, timeout=2.0)
@@ -4226,6 +4272,8 @@ async def test_cp_from_preserves_transfer_cancel_and_clears_cancel_frame_refs(
                     await asyncio.sleep(0.01)
                     ref_task.cancel("finally-cancel")
                     await asyncio.sleep(0.02)
+                    ref_task.cancel("second-cancel")
+                    await asyncio.sleep(0.02)
                     release_copy.set()
                     with pytest.raises(asyncio.CancelledError):
                         await asyncio.wait_for(ref_task, timeout=2.0)
@@ -4241,6 +4289,7 @@ async def test_cp_from_preserves_transfer_cancel_and_clears_cancel_frame_refs(
                 await api_http.aclose()
 
         assert len(caught_ref) == 1
+        assert caught_ref[0].args == ("finally-cancel",), "the first cancel must be the one raised"
         tb = caught_ref[0].__traceback__
         found_frame = False
         while tb is not None:
@@ -4251,3 +4300,259 @@ async def test_cp_from_preserves_transfer_cancel_and_clears_cancel_frame_refs(
                 assert tb.tb_frame.f_locals.get("put_exc") is None
             tb = tb.tb_next
         assert found_frame, f"expected {frame_name} frame in CancelledError traceback"
+
+
+# ------------------------------------------------------------------ 33. Queue backoff, reference cycles, sparse members, late blob cancel
+
+
+def _pkg_tar(*names: str) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w|") as tf:
+        for name in names:
+            info = tarfile.TarInfo(f"pkg/{name}")
+            info.size = 4
+            tf.addfile(info, io.BytesIO(b"data"))
+    return buf.getvalue()
+
+
+def _stream_with_exec(exec_fn: Any) -> AsyncSandboxStream:
+    async def mint(_sb: str, _rep: int) -> SessionCredentials:
+        raise AssertionError("the stubbed exec needs no session")
+
+    stream = AsyncSandboxStream(AsyncSandboxSessionManager(mint, insecure=True), "sb_r16")
+    stream.exec = exec_fn  # type: ignore[method-assign]
+    return stream
+
+
+def _blob_sandbox(monkeypatch: pytest.MonkeyPatch, payload: bytes, *, on_close: Any = None) -> AsyncSandbox:
+    """A sandbox whose blob transfer downloads ``payload``; ``on_close`` runs as the download client closes."""
+    from hedra.sandbox_stream import sandbox as sandbox_mod
+    from hedra.sandbox_stream import stream as stream_mod
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "blob-r16.test":
+            return httpx.Response(200, content=payload)
+        return httpx.Response(
+            201, json={"upload_url": "https://blob-r16.test/up", "download_url": "https://blob-r16.test/down"}
+        )
+
+    class _Transport(httpx.MockTransport):
+        async def aclose(self) -> None:
+            if on_close is not None:
+                await on_close()
+
+    async def ok_exec(*args: Any, **kwargs: Any) -> stream_mod.ExecResult:
+        return stream_mod.ExecResult(exit_code=0, stdout=b"", stderr=b"")
+
+    real_async_client = httpx.AsyncClient
+    api_http = real_async_client(transport=httpx.MockTransport(handler))
+    client = AsyncHedra(api_key="sk_r16", base_url="https://api.hedra.test/v3", httpx_client=api_http)
+    monkeypatch.setattr(
+        sandbox_mod.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_async_client(**{**kwargs, "transport": _Transport(handler)}),
+    )
+    sb = AsyncSandbox(client, {"id": "sb_r16", "status": "active"})
+    sb._stream = client.sandbox_stream("sb_r16")
+    sb._stream.exec = ok_exec  # type: ignore[method-assign]
+    return sb
+
+
+async def test_put_queue_item_backs_off_while_the_queue_is_full(monkeypatch: pytest.MonkeyPatch) -> None:
+    from hedra.sandbox_stream import stream as stream_mod
+
+    q: Any = queue.Queue(maxsize=1)
+    q.put_nowait(b"first")
+    delays: list[float] = []
+
+    async def recording_sleep(delay: float) -> None:
+        delays.append(delay)
+        if len(delays) == 7:
+            q.get_nowait()
+
+    monkeypatch.setattr(stream_mod.asyncio, "sleep", recording_sleep)
+    assert await stream_mod._put_queue_item(q, b"second")
+    assert delays == [0.0005, 0.001, 0.002, 0.004, 0.008, 0.01, 0.01]
+    assert q.get_nowait() == b"second"
+
+
+async def test_wait_for_extractor_keeps_no_reference_to_the_cancel_it_returns() -> None:
+    from hedra.sandbox_stream import stream as stream_mod
+
+    release = threading.Event()
+    worker = threading.Thread(target=release.wait, args=(5.0,), daemon=True)
+    worker.start()
+
+    async def wait() -> weakref.ref[BaseException]:
+        cancel_exc = await stream_mod._wait_for_extractor(worker, release.set)
+        assert cancel_exc is not None
+        return weakref.ref(cancel_exc)
+
+    task = asyncio.create_task(wait())
+    await asyncio.sleep(0.01)
+    gc.collect()
+    gc.disable()
+    try:
+        task.cancel()
+        ref = await asyncio.wait_for(task, timeout=5.0)
+        assert ref() is None, "the cancel is in a reference cycle"
+    finally:
+        gc.enable()
+        release.set()
+
+
+class _LocalWriteError(OSError):
+    """An ``OSError`` that can be weakly referenced."""
+
+
+@pytest.mark.parametrize(
+    "failure", ["extract", "exec", "exec_after_data", "gzip", "cancel", "blob_extract", "blob_cancel"]
+)
+async def test_failed_cp_from_leaves_no_reference_cycle(
+    failure: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hedra.sandbox_stream import sandbox as sandbox_mod
+    from hedra.sandbox_stream import stream as stream_mod
+
+    refs: list[weakref.ref[Any]] = []
+    write_failed = threading.Event()
+
+    def failing_copy(*args: Any) -> None:
+        error = _LocalWriteError(errno.ENOSPC, "No space left on device")
+        refs.append(weakref.ref(error))
+        write_failed.set()
+        try:
+            raise error
+        finally:
+            del error
+
+    async def cancel_after_failed_write() -> None:
+        while not write_failed.is_set():
+            await asyncio.sleep(0.001)
+        raise asyncio.CancelledError
+
+    class _TrackedReader(stream_mod._QueueReader):
+        def __init__(self, recv_q: Any) -> None:
+            super().__init__(recv_q)
+            refs.append(weakref.ref(self))
+
+    monkeypatch.setattr(stream_mod, "_QueueReader", _TrackedReader)
+    monkeypatch.setattr(sandbox_mod, "_QueueReader", _TrackedReader)
+    if failure.endswith(("extract", "cancel")):
+        monkeypatch.setattr(stream_mod.shutil, "copyfileobj", failing_copy)
+
+    async def exec_fn(argv: Any, *, on_stdout: Any, **kwargs: Any) -> Any:
+        if failure == "gzip":
+            await on_stdout(b"\x1f\x8b" + b"\xff" * 64)
+        elif failure != "exec":
+            await on_stdout(_pkg_tar("a.txt"))
+        if failure.startswith("exec"):
+            raise SandboxStreamError("unavailable", "broker went away")
+        if failure == "cancel":
+            await cancel_after_failed_write()
+        return stream_mod.ExecResult(exit_code=0, stdout=b"", stderr=b"")
+
+    async def copy() -> None:
+        if failure.startswith("blob"):
+            on_close = cancel_after_failed_write if failure == "blob_cancel" else None
+            await _blob_sandbox(monkeypatch, _pkg_tar("a.txt"), on_close=on_close)._try_blob_cp_from(
+                "/pkg", tmp_path / "out"
+            )
+        else:
+            await _stream_with_exec(exec_fn).cp_from("/pkg", tmp_path / "out")
+
+    expected: type[BaseException] = SandboxStreamError
+    if failure.endswith("extract"):
+        expected = _LocalWriteError
+    elif failure.endswith("cancel"):
+        expected = asyncio.CancelledError
+    failed = False
+    gc.collect()
+    gc.disable()
+    try:
+        try:
+            await copy()
+        except expected as exc:
+            failed = True
+            cause: BaseException | None = exc
+            while cause is not None:
+                with contextlib.suppress(TypeError):  # builtin errors can't be weakly referenced
+                    refs.append(weakref.ref(cause))
+                cause = cause.__cause__
+        assert failed, "the copy must fail"
+        assert [ref() for ref in refs] == [None] * len(refs), "the error or the reader is in a reference cycle"
+    finally:
+        gc.enable()
+
+
+def test_cancel_stops_a_sparse_member_between_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from hedra.sandbox_stream import stream as stream_mod
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w|", format=tarfile.PAX_FORMAT) as tf:
+        info = tarfile.TarInfo("pkg/hole.bin")
+        info.pax_headers = {"GNU.sparse.map": "0,0", "GNU.sparse.size": str(1 << 20)}
+        tf.addfile(info)
+
+    def extract(dest: Path, cancel: threading.Event) -> None:
+        dest.mkdir()
+        recv_q: Any = queue.Queue()
+        recv_q.put(buf.getvalue())
+        recv_q.put(None)
+        stream_mod._extract_tar(
+            stream_mod._QueueReader(recv_q), str(dest), "pkg", ".", umask=0o022, cancel_event=cancel
+        )
+
+    extract(tmp_path / "whole", threading.Event())
+    assert (tmp_path / "whole" / "hole.bin").read_bytes() == bytes(1 << 20)
+
+    cancel = threading.Event()
+    orig_copy = stream_mod.shutil.copyfileobj
+
+    def cancel_then_copy(fsrc: Any, fdst: Any, length: int = 0) -> None:
+        cancel.set()
+        orig_copy(fsrc, fdst, length)
+
+    monkeypatch.setattr(stream_mod.shutil, "copyfileobj", cancel_then_copy)
+    with pytest.raises(stream_mod._StreamEnded):
+        extract(tmp_path / "cancelled", cancel)
+    assert not (tmp_path / "cancelled" / "hole.bin").exists()
+
+
+async def test_blob_cp_from_cancelled_after_the_last_byte_writes_no_more_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hedra.sandbox_stream import stream as stream_mod
+
+    entered_copy = threading.Event()
+    release_copy = threading.Event()
+    closing = asyncio.Event()
+    orig_copy = stream_mod.shutil.copyfileobj
+
+    def slow_copy(fsrc: Any, fdst: Any, length: int = 0) -> None:
+        entered_copy.set()
+        release_copy.wait(timeout=5.0)
+        orig_copy(fsrc, fdst, length)
+
+    async def hang_while_closing() -> None:
+        while not entered_copy.is_set():
+            await asyncio.sleep(0.001)
+        closing.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(stream_mod.shutil, "copyfileobj", slow_copy)
+    sb = _blob_sandbox(monkeypatch, _pkg_tar("a.txt", "b.txt"), on_close=hang_while_closing)
+    task = asyncio.create_task(sb._try_blob_cp_from("/pkg", tmp_path / "out"))
+    try:
+        # Everything has arrived, and the cancel lands while the download client closes.
+        await asyncio.wait_for(closing.wait(), timeout=5.0)
+        task.cancel()
+        await asyncio.sleep(0.02)
+        assert not task.done()
+        release_copy.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5.0)
+        assert not (tmp_path / "out" / "b.txt").exists()
+    finally:
+        release_copy.set()
+        task.cancel()

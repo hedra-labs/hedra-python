@@ -1091,7 +1091,7 @@ class _QueueReader(io.RawIOBase):
                     break
                 if isinstance(item, _StreamEnded):
                     self._eof = True
-                    raise item
+                    raise _StreamEnded()  # a new one: a raised local is a reference cycle
                 chunks.append(item)
             return b"".join(chunks)
         while not self._buf and not self._eof:
@@ -1101,7 +1101,7 @@ class _QueueReader(io.RawIOBase):
                 break
             if isinstance(item, _StreamEnded):
                 self._eof = True
-                raise item
+                raise _StreamEnded()
             if item:
                 self._buf.extend(item)
         if not self._buf:
@@ -1361,6 +1361,18 @@ def _safe_join(root: str, rel_posix: str) -> str:
     return cur
 
 
+class _CheckedReader:
+    """Calls ``check`` before every read of ``source``."""
+
+    def __init__(self, source: IO[bytes], check: Callable[[], None]) -> None:
+        self._source = source
+        self._check = check
+
+    def read(self, size: int = -1) -> bytes:
+        self._check()
+        return self._source.read(size)
+
+
 def _extract_tar(
     reader: _QueueReader,
     dest_dir: str,
@@ -1412,7 +1424,9 @@ def _extract_tar(
                     fd_stat = os.fstat(fd)
                     try:
                         with os.fdopen(fd, "wb") as sink:
-                            shutil.copyfileobj(extracted, sink, _STDIN_CHUNK)
+                            # A hole needs nothing from the stream, so ending the stream can't stop it.
+                            source = _CheckedReader(extracted, _check_cancelled) if member.issparse() else extracted
+                            shutil.copyfileobj(source, sink, _STDIN_CHUNK)
                     except BaseException:
                         with contextlib.suppress(OSError):
                             cur_stat = os.lstat(target)
@@ -2289,6 +2303,8 @@ class AsyncSandboxStream:
                 wait_cancel = await _wait_for_extractor(extractor, _abort_queue)
                 if wait_cancel is not None and cancel_exc is None:
                     cancel_exc = wait_cancel
+                if transfer_cancelled or cancel_exc is not None or put_exc is not None:
+                    extract_err.clear()  # not raised below, and its traceback holds this list
                 if put_exc is not None:
                     raise put_exc
                 if cancel_exc is not None and not transfer_cancelled:
@@ -2305,54 +2321,61 @@ class AsyncSandboxStream:
                 return f"the copy is incomplete: {reason}; it stopped at {last_member}, which may be partial"
             return f"nothing was copied: {reason}"
 
-        if aborted and extract_err:
-            raise extract_err[0]
-        if aborted and decode_err is not None:
-            raise decode_err
-        if exec_err is not None:
-            if extract_err:
+        try:
+            if aborted and extract_err:
                 raise extract_err[0]
-            if decoder.wire_bytes == 0 and not stderr.any and not last_member:
-                raise exec_err
-            raise _incomplete_error(exec_err, incomplete_msg(_err_reason(exec_err))) from exec_err
-        if not aborted and result is not None and result.exit_code != 0:
-            code = result.exit_code
-            if code < 0:
-                raise SandboxStreamError("internal", "the exec stream ended without an exit code")
-            detail = stderr.text()
-            suffix = f": {detail}" if detail else ""
-            if _no_tar(code, decoder.wire_bytes > 0 or stderr.any):
-                raise SandboxStreamError("invalid_argument", _ERR_NO_TAR)
-            if not last_member and "no such file" in detail.lower():
+            if aborted and decode_err is not None:
+                raise decode_err
+            if exec_err is not None:
+                if extract_err:
+                    raise extract_err[0]
+                if decoder.wire_bytes == 0 and not stderr.any and not last_member:
+                    raise exec_err
+                raise _incomplete_error(exec_err, incomplete_msg(_err_reason(exec_err))) from exec_err
+            if not aborted and result is not None and result.exit_code != 0:
+                code = result.exit_code
+                if code < 0:
+                    raise SandboxStreamError("internal", "the exec stream ended without an exit code")
+                detail = stderr.text()
+                suffix = f": {detail}" if detail else ""
+                if _no_tar(code, decoder.wire_bytes > 0 or stderr.any):
+                    raise SandboxStreamError("invalid_argument", _ERR_NO_TAR)
+                if not last_member and "no such file" in detail.lower():
+                    raise SandboxStreamError(
+                        "not_found",
+                        incomplete_msg(f"tar in the sandbox exited {code}{suffix}"),
+                    )
                 raise SandboxStreamError(
-                    "not_found",
+                    "invalid_argument",
                     incomplete_msg(f"tar in the sandbox exited {code}{suffix}"),
                 )
-            raise SandboxStreamError(
-                "invalid_argument",
-                incomplete_msg(f"tar in the sandbox exited {code}{suffix}"),
-            )
-        if not aborted and stderr.dropped:
-            raise SandboxStreamError(
-                "internal",
-                f"cp_from {remote_path} incomplete: the platform dropped part of the stream",
-            )
-        if decode_err is not None:
-            raise decode_err
-        if extract_err:
-            raise extract_err[0]
-        if stderr.gnu:
-            if stderr.totals is None:
+            if not aborted and stderr.dropped:
                 raise SandboxStreamError(
                     "internal",
-                    f"cp_from {remote_path} incomplete: tar in the sandbox did not report bytes written",
+                    f"cp_from {remote_path} incomplete: the platform dropped part of the stream",
                 )
-            if stderr.totals != decoder.tar_bytes:
-                raise SandboxStreamError(
-                    "internal",
-                    f"cp_from {remote_path} incomplete: tar in the sandbox wrote {stderr.totals} bytes "
-                    f"and {decoder.tar_bytes} arrived",
-                )
+            if decode_err is not None:
+                raise decode_err
+            if extract_err:
+                raise extract_err[0]
+            if stderr.gnu:
+                if stderr.totals is None:
+                    raise SandboxStreamError(
+                        "internal",
+                        f"cp_from {remote_path} incomplete: tar in the sandbox did not report bytes written",
+                    )
+                if stderr.totals != decoder.tar_bytes:
+                    raise SandboxStreamError(
+                        "internal",
+                        f"cp_from {remote_path} incomplete: tar in the sandbox wrote {stderr.totals} bytes "
+                        f"and {decoder.tar_bytes} arrived",
+                    )
+        finally:
+            # A stored error's traceback holds this frame. Drop it, so a failed copy's
+            # buffers are freed without waiting for the garbage collector.
+            extract_err.clear()
+            exec_err = None
+            decode_err = None
 
     def spawn(
         self,

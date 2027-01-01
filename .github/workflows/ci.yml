@@ -28,6 +28,8 @@ jobs:
         run: poetry run mypy .
   test:
     runs-on: ubuntu-24.04
+    # A test that hangs should fail the job here, not after the default six hours.
+    timeout-minutes: 15
     steps:
       - name: Checkout repo
         uses: actions/checkout@v7

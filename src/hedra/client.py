@@ -795,7 +795,7 @@ class AsyncHedra(AsyncBaseHedra):
     async def aclose_sandbox_streams(self) -> None:
         """Await any pending create-recovery tasks and close open sandbox broker gRPC channels on this loop.
 
-        Every call also cancels any in-flight session mint on another loop's
-        retired handle.
+        A sandbox call on another event loop that is still waiting for its session
+        token normally raises ``SandboxStreamError`` with code ``cancelled``.
         """
         await self._aclose_sandbox_streams_internal(close_other_loops=False)
