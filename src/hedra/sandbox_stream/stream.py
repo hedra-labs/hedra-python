@@ -1473,28 +1473,58 @@ def _extract_tar(
         os.utime(dir_path, (dir_mtime, dir_mtime))
 
 
+async def _put_queue_item(
+    q: queue.Queue[bytes | _StreamEnded | None],
+    item: bytes | _StreamEnded | None,
+    *,
+    stop_event: threading.Event | None = None,
+    initial_poll: float = 0.0005,
+    max_poll: float = 0.01,
+) -> bool:
+    """Enqueue ``item`` into ``q`` without using the loop's default executor.
+
+    Returns ``False`` if ``stop_event`` becomes set while waiting for queue space.
+    """
+    delay = initial_poll
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            return False
+        try:
+            q.put_nowait(item)
+            return True
+        except queue.Full:
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, max_poll)
+
+
 async def _wait_for_extractor(
     extractor: threading.Thread,
     on_cancel: Callable[[], None],
     *,
-    poll_interval: float = 0.01,
-) -> bool:
+    initial_poll: float = 0.0005,
+    max_poll: float = 0.01,
+) -> asyncio.CancelledError | None:
     """Wait until ``extractor`` exits without scheduling on the default executor.
 
-    Returns True if a ``CancelledError`` arrived while waiting. Polling
-    ``extractor.is_alive()`` yields to the event loop on every iteration, avoids
+    Returns the first ``CancelledError`` received while waiting (or ``None``) so
+    callers can re-raise the original cancellation instance for cancel scopes
+    such as ``anyio.move_on_after``. Polling ``extractor.is_alive()`` with
+    exponential backoff avoids fixed poll latency on fast transfers, prevents
     task-wide cancel spin loops, and still finishes when the loop's default
     executor is saturated or shut down.
     """
-    cancelled = False
+    cancel_exc: asyncio.CancelledError | None = None
+    delay = initial_poll
     while extractor.is_alive():
         try:
-            await asyncio.sleep(poll_interval)
-        except asyncio.CancelledError:
-            cancelled = True
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError as exc:
+            if cancel_exc is None:
+                cancel_exc = exc
             on_cancel()
+        delay = min(delay * 2, max_poll)
     extractor.join(timeout=0)
-    return cancelled
+    return cancel_exc
 
 
 class AsyncSandboxStream:
@@ -2161,14 +2191,8 @@ class AsyncSandboxStream:
         async def _enqueue(data: bytes) -> None:
             if not data:
                 return
-            while True:
-                if extract_failed.is_set():
-                    raise _CopyAborted()
-                try:
-                    recv_q.put_nowait(data)
-                    break
-                except queue.Full:
-                    await asyncio.sleep(0.005)
+            if not await _put_queue_item(recv_q, data, stop_event=extract_failed):
+                raise _CopyAborted()
             if extract_failed.is_set():
                 raise _CopyAborted()
 
@@ -2213,7 +2237,7 @@ class AsyncSandboxStream:
                     )
                 else:
                     if tail and not extract_failed.is_set():
-                        await asyncio.to_thread(recv_q.put, tail)
+                        await _put_queue_item(recv_q, tail, stop_event=extract_failed)
                     if not extract_failed.is_set():
                         completed = True
         except _CopyAborted:
@@ -2239,13 +2263,13 @@ class AsyncSandboxStream:
                     with contextlib.suppress(queue.Full):
                         recv_q.put_nowait(_StreamEnded())
 
-            cancelled_in_finally = False
+            cancel_exc: asyncio.CancelledError | None = None
             put_exc: BaseException | None = None
             if completed:
                 try:
-                    await asyncio.to_thread(recv_q.put, None)
-                except asyncio.CancelledError:
-                    cancelled_in_finally = True
+                    await _put_queue_item(recv_q, None, stop_event=extract_failed)
+                except asyncio.CancelledError as exc:
+                    cancel_exc = exc
                     _abort_queue()
                 except BaseException as exc:
                     put_exc = exc
@@ -2253,12 +2277,13 @@ class AsyncSandboxStream:
             else:
                 _abort_queue()
 
-            if await _wait_for_extractor(extractor, _abort_queue):
-                cancelled_in_finally = True
+            wait_cancel = await _wait_for_extractor(extractor, _abort_queue)
+            if wait_cancel is not None and cancel_exc is None:
+                cancel_exc = wait_cancel
             if put_exc is not None:
                 raise put_exc
-            if cancelled_in_finally:
-                raise asyncio.CancelledError
+            if cancel_exc is not None:
+                raise cancel_exc
 
         stderr.flush()
 

@@ -771,19 +771,15 @@ class AsyncHedra(AsyncBaseHedra):
             self._sandbox_session_manager = None
             if manager is not None:
                 self._retired_sandbox_session_managers.add(manager)
-        running_loop: typing.Optional[asyncio.AbstractEventLoop]
+        managers: typing.List["AsyncSandboxSessionManager"] = []
+        if manager is not None:
+            managers.append(manager)
+        for retired_manager in retired:
+            if retired_manager not in managers:
+                managers.append(retired_manager)
         try:
-            running_loop = asyncio.get_running_loop()
-        except RuntimeError:
-            running_loop = None
-        try:
-            for retired_manager in retired:
-                if close_other_loops:
-                    await retired_manager.aclose(close_other_loops=True)
-                elif running_loop is not None:
-                    await retired_manager.aclose_for_loop(running_loop)
-            if manager is not None:
-                await manager.aclose(close_other_loops=close_other_loops)
+            for mgr in managers:
+                await mgr.aclose(close_other_loops=close_other_loops)
         finally:
             with self._sandbox_managers_lock:
                 if manager is not None:

@@ -52,6 +52,7 @@ from .stream import (
     _extract_tar,
     _local_target,
     _process_umask,
+    _put_queue_item,
     _QueueReader,
     _StreamEnded,
     _validate_remote,
@@ -2990,11 +2991,12 @@ class AsyncSandbox:
                             break
                         decoded = decoder.feed(chunk)
                         if decoded:
-                            await asyncio.to_thread(recv_q.put, decoded)
+                            if not await _put_queue_item(recv_q, decoded, stop_event=extract_failed):
+                                break
                     if not extract_failed.is_set():
                         tail = decoder.finish()
                         if tail:
-                            await asyncio.to_thread(recv_q.put, tail)
+                            await _put_queue_item(recv_q, tail, stop_event=extract_failed)
                     if not extract_failed.is_set():
                         completed = True
         except (httpx.HTTPError, zlib.error):
@@ -3016,13 +3018,13 @@ class AsyncSandbox:
                     with contextlib.suppress(queue.Full):
                         recv_q.put_nowait(_StreamEnded())
 
-            cancelled_in_finally = False
+            cancel_exc: asyncio.CancelledError | None = None
             put_exc: BaseException | None = None
             if completed and not download_failed:
                 try:
-                    await asyncio.to_thread(recv_q.put, None)
-                except asyncio.CancelledError:
-                    cancelled_in_finally = True
+                    await _put_queue_item(recv_q, None, stop_event=extract_failed)
+                except asyncio.CancelledError as exc:
+                    cancel_exc = exc
                     _abort_blob_queue()
                 except BaseException as exc:
                     put_exc = exc
@@ -3030,12 +3032,13 @@ class AsyncSandbox:
             else:
                 _abort_blob_queue()
 
-            if await _wait_for_extractor(extractor, _abort_blob_queue):
-                cancelled_in_finally = True
+            wait_cancel = await _wait_for_extractor(extractor, _abort_blob_queue)
+            if wait_cancel is not None and cancel_exc is None:
+                cancel_exc = wait_cancel
             if put_exc is not None:
                 raise put_exc
-            if cancelled_in_finally:
-                raise asyncio.CancelledError
+            if cancel_exc is not None:
+                raise cancel_exc
 
         if extract_err:
             raise extract_err[0]
