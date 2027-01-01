@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import errno
 import gc
 import gzip
 import io
@@ -3713,3 +3714,540 @@ async def test_blob_cp_from_put_none_cancel_aborts_queue_and_retired_manager_gc_
         await ext_async.aclose_sandbox_streams()
         await ext_http.aclose()
         await server.stop(grace=0)
+
+
+# ------------------------------------------------------------------ 32. cp_from end-marker hang, transfer cancel preservation, and cancel frame refs
+
+
+async def test_stream_cp_from_extract_failure_during_full_queue_end_marker_put(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hedra.sandbox_stream import stream as stream_mod
+
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w|") as tf:
+        data = b"stream-payload"
+        info = tarfile.TarInfo("pkg/a.txt")
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+    raw_tar = tar_buf.getvalue()
+
+    entered_copy = threading.Event()
+    trigger_fail = threading.Event()
+    extractor_done = threading.Event()
+    put_none_entered = asyncio.Event()
+    orig_extract_tar = stream_mod._extract_tar
+    orig_put_queue_item = stream_mod._put_queue_item
+
+    def failing_copy(fsrc: Any, fdst: Any, length: int = 0) -> None:
+        entered_copy.set()
+        trigger_fail.wait(timeout=5.0)
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    def tracked_extract(*args: Any, **kwargs: Any) -> None:
+        try:
+            orig_extract_tar(*args, **kwargs)
+        finally:
+            extractor_done.set()
+
+    async def tracked_put_queue_item(q: Any, item: Any, **kwargs: Any) -> bool:
+        if item is None:
+            assert q.full(), "queue must be full when end-marker put starts"
+            put_none_entered.set()
+        return await orig_put_queue_item(q, item, **kwargs)
+
+    monkeypatch.setattr(stream_mod.shutil, "copyfileobj", failing_copy)
+    monkeypatch.setattr(stream_mod, "_extract_tar", tracked_extract)
+    monkeypatch.setattr(stream_mod, "_put_queue_item", tracked_put_queue_item)
+
+    async def mint(_sb: str, _rep: int) -> SessionCredentials:
+        return SessionCredentials(
+            token="tok-stream-end-marker",
+            broker_url="127.0.0.1:1",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+    mgr = AsyncSandboxSessionManager(mint, insecure=True)
+    stream = AsyncSandboxStream(mgr, "sb_stream_end_marker")
+
+    async def full_queue_exec(
+        argv: Any,
+        *,
+        on_stdout: Any = None,
+        on_stderr: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        assert on_stdout is not None
+        await on_stdout(raw_tar)
+        for _ in range(100):
+            if entered_copy.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered_copy.is_set()
+        for _ in range(stream_mod._QUEUE_DEPTH):
+            await on_stdout(b"\x00" * 512)
+        return stream_mod.ExecResult(exit_code=0, stdout=b"", stderr=b"")
+
+    stream.exec = full_queue_exec  # type: ignore[method-assign]
+
+    async def fail_while_put_waits() -> None:
+        await asyncio.wait_for(put_none_entered.wait(), timeout=2.0)
+        await asyncio.sleep(0.02)
+        trigger_fail.set()
+
+    watcher = asyncio.create_task(fail_while_put_waits())
+    cp_task = asyncio.create_task(stream.cp_from("/pkg", tmp_path / "dest_stream", compress=False))
+    try:
+
+        async def expect_extract_err() -> OSError:
+            with pytest.raises(OSError, match="No space left on device") as exc_info:
+                await cp_task
+            return exc_info.value
+
+        err = await asyncio.wait_for(expect_extract_err(), timeout=2.0)
+        assert err.errno == errno.ENOSPC
+        await asyncio.wait_for(watcher, timeout=2.0)
+        assert put_none_entered.is_set()
+        assert extractor_done.is_set()
+    finally:
+        trigger_fail.set()
+        if not watcher.done():
+            watcher.cancel()
+        if not cp_task.done():
+            cp_task.cancel()
+        for pending_task in (watcher, cp_task):
+            try:
+                await asyncio.wait_for(pending_task, timeout=2.0)
+            except BaseException:
+                pass
+
+
+async def test_blob_cp_from_extract_failure_during_full_queue_end_marker_put(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hedra.sandbox_stream import sandbox as sandbox_mod
+    from hedra.sandbox_stream import stream as stream_mod
+
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w|") as tf:
+        data = b"blob-payload"
+        info = tarfile.TarInfo("pkg/a.txt")
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+    raw_tar = tar_buf.getvalue()
+
+    entered_copy = threading.Event()
+    trigger_fail = threading.Event()
+    extractor_done = threading.Event()
+    put_none_entered = asyncio.Event()
+    orig_extract_tar = sandbox_mod._extract_tar
+    orig_put_queue_item = sandbox_mod._put_queue_item
+
+    def failing_copy(fsrc: Any, fdst: Any, length: int = 0) -> None:
+        entered_copy.set()
+        trigger_fail.wait(timeout=5.0)
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    def tracked_extract(*args: Any, **kwargs: Any) -> None:
+        try:
+            orig_extract_tar(*args, **kwargs)
+        finally:
+            extractor_done.set()
+
+    async def tracked_put_queue_item(q: Any, item: Any, **kwargs: Any) -> bool:
+        if item is None:
+            assert q.full(), "queue must be full when end-marker put starts"
+            put_none_entered.set()
+        return await orig_put_queue_item(q, item, **kwargs)
+
+    class _FullQueueBlobStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield raw_tar.ljust(65536, b"\x00")
+            for _ in range(100):
+                if entered_copy.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert entered_copy.is_set()
+            for _ in range(stream_mod._QUEUE_DEPTH):
+                yield b"\x00" * 65536
+
+    def blob_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/transfers"):
+            return httpx.Response(
+                201,
+                json={"upload_url": "https://blob-hang.test/up", "download_url": "https://blob-hang.test/down"},
+            )
+        if request.url.host == "blob-hang.test":
+            return httpx.Response(200, stream=_FullQueueBlobStream())
+        return httpx.Response(404, json={"error": {"code": "not_found", "message": "not found"}})
+
+    real_async_client = httpx.AsyncClient
+
+    def patched_blob_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        kwargs.setdefault("transport", httpx.MockTransport(blob_handler))
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(stream_mod.shutil, "copyfileobj", failing_copy)
+    monkeypatch.setattr(sandbox_mod, "_extract_tar", tracked_extract)
+    monkeypatch.setattr(sandbox_mod, "_put_queue_item", tracked_put_queue_item)
+    monkeypatch.setattr(sandbox_mod.httpx, "AsyncClient", patched_blob_client)
+
+    api_http = real_async_client(transport=httpx.MockTransport(blob_handler))
+    try:
+        client = AsyncHedra(api_key="sk_blob_em", base_url="https://api.hedra.test/v3", httpx_client=api_http)
+        sb = AsyncSandbox(client, {"id": "sb_blob_em", "status": "active"})
+
+        async def ok_exec(*args: Any, **kwargs: Any) -> stream_mod.ExecResult:
+            return stream_mod.ExecResult(exit_code=0, stdout=b"", stderr=b"")
+
+        sb._stream = client.sandbox_stream("sb_blob_em")
+        sb._stream.exec = ok_exec  # type: ignore[method-assign]
+
+        async def fail_while_put_waits() -> None:
+            await asyncio.wait_for(put_none_entered.wait(), timeout=2.0)
+            await asyncio.sleep(0.02)
+            trigger_fail.set()
+
+        watcher = asyncio.create_task(fail_while_put_waits())
+        cp_task = asyncio.create_task(sb.cp_from("/pkg", tmp_path / "dest_blob", use_blob_transfer=True))
+        try:
+
+            async def expect_extract_err() -> OSError:
+                with pytest.raises(OSError, match="No space left on device") as exc_info:
+                    await cp_task
+                return exc_info.value
+
+            err = await asyncio.wait_for(expect_extract_err(), timeout=2.0)
+            assert err.errno == errno.ENOSPC
+            await asyncio.wait_for(watcher, timeout=2.0)
+            assert put_none_entered.is_set()
+            assert extractor_done.is_set()
+        finally:
+            trigger_fail.set()
+            if not watcher.done():
+                watcher.cancel()
+            if not cp_task.done():
+                cp_task.cancel()
+            for pending_task in (watcher, cp_task):
+                try:
+                    await asyncio.wait_for(pending_task, timeout=2.0)
+                except BaseException:
+                    pass
+    finally:
+        await api_http.aclose()
+
+
+async def test_cp_from_preserves_transfer_cancel_and_clears_cancel_frame_refs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hedra.sandbox_stream import sandbox as sandbox_mod
+    from hedra.sandbox_stream import stream as stream_mod
+
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w|") as tf:
+        data = b"cancel-payload"
+        info = tarfile.TarInfo("pkg/a.txt")
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+    raw_tar = tar_buf.getvalue()
+
+    orig_copy = stream_mod.shutil.copyfileobj
+    orig_stream_wait = stream_mod._wait_for_extractor
+    orig_blob_wait = sandbox_mod._wait_for_extractor
+    real_async_client = httpx.AsyncClient
+
+    # Part 1: When a CancelledError is already propagating from the transfer and a second
+    # CancelledError arrives during the extractor wait, cp_from preserves the original cancel.
+    for mode in ("stream", "blob"):
+        entered_copy = threading.Event()
+        release_copy = threading.Event()
+        wait_started = asyncio.Event()
+        first_cancel = asyncio.CancelledError("outer-transfer-cancel")
+        caught_in_coro: list[asyncio.CancelledError] = []
+
+        def slow_copy(fsrc: Any, fdst: Any, length: int = 0) -> None:
+            entered_copy.set()
+            release_copy.wait(timeout=5.0)
+            orig_copy(fsrc, fdst, length)
+
+        async def tracked_wait(extractor: Any, on_cancel: Any, **kwargs: Any) -> asyncio.CancelledError | None:
+            wait_started.set()
+            return await orig_stream_wait(extractor, on_cancel, **kwargs)
+
+        monkeypatch.setattr(stream_mod.shutil, "copyfileobj", slow_copy)
+        monkeypatch.setattr(stream_mod, "_wait_for_extractor", tracked_wait)
+        monkeypatch.setattr(sandbox_mod, "_wait_for_extractor", tracked_wait)
+
+        if mode == "stream":
+
+            async def mint_cancel(_sb: str, _rep: int) -> SessionCredentials:
+                return SessionCredentials(
+                    token="tok-cancel-keep",
+                    broker_url="127.0.0.1:1",
+                    expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+                )
+
+            mgr = AsyncSandboxSessionManager(mint_cancel, insecure=True)
+            s = AsyncSandboxStream(mgr, "sb_cancel_keep")
+
+            async def cancelling_exec(
+                argv: Any,
+                *,
+                on_stdout: Any = None,
+                on_stderr: Any = None,
+                **kwargs: Any,
+            ) -> Any:
+                assert on_stdout is not None
+                await on_stdout(raw_tar)
+                for _ in range(100):
+                    if entered_copy.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                assert entered_copy.is_set()
+                raise first_cancel
+
+            s.exec = cancelling_exec  # type: ignore[method-assign]
+
+            async def run_copy() -> None:
+                try:
+                    await s.cp_from("/pkg", tmp_path / "cancel_keep_stream", compress=False)
+                except asyncio.CancelledError as exc:
+                    caught_in_coro.append(exc)
+                    raise
+
+            cp_task = asyncio.create_task(run_copy())
+            try:
+                await asyncio.wait_for(wait_started.wait(), timeout=2.0)
+                await asyncio.sleep(0.01)
+                cp_task.cancel("inner-deadline-cancel")
+                await asyncio.sleep(0.02)
+                release_copy.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(cp_task, timeout=2.0)
+            finally:
+                release_copy.set()
+                if not cp_task.done():
+                    cp_task.cancel()
+                    try:
+                        await asyncio.wait_for(cp_task, timeout=2.0)
+                    except BaseException:
+                        pass
+        else:
+
+            class _CancellingBlobStream(httpx.AsyncByteStream):
+                async def __aiter__(self) -> AsyncIterator[bytes]:
+                    yield raw_tar.ljust(65536, b"\x00")
+                    for _ in range(100):
+                        if entered_copy.is_set():
+                            break
+                        await asyncio.sleep(0.01)
+                    assert entered_copy.is_set()
+                    raise first_cancel
+
+            def cancel_blob_handler(request: httpx.Request) -> httpx.Response:
+                if request.method == "POST" and request.url.path.endswith("/transfers"):
+                    return httpx.Response(
+                        201,
+                        json={
+                            "upload_url": "https://blob-cancel.test/up",
+                            "download_url": "https://blob-cancel.test/down",
+                        },
+                    )
+                if request.url.host == "blob-cancel.test":
+                    return httpx.Response(200, stream=_CancellingBlobStream())
+                return httpx.Response(404, json={"error": {"code": "not_found", "message": "not found"}})
+
+            def patched_cancel_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+                kwargs.setdefault("transport", httpx.MockTransport(cancel_blob_handler))
+                return real_async_client(*args, **kwargs)
+
+            monkeypatch.setattr(sandbox_mod.httpx, "AsyncClient", patched_cancel_client)
+            api_http = real_async_client(transport=httpx.MockTransport(cancel_blob_handler))
+            try:
+                client = AsyncHedra(api_key="sk_ck", base_url="https://api.hedra.test/v3", httpx_client=api_http)
+                sb = AsyncSandbox(client, {"id": "sb_ck_blob", "status": "active"})
+
+                async def ok_exec(*args: Any, **kwargs: Any) -> stream_mod.ExecResult:
+                    return stream_mod.ExecResult(exit_code=0, stdout=b"", stderr=b"")
+
+                sb._stream = client.sandbox_stream("sb_ck_blob")
+                sb._stream.exec = ok_exec  # type: ignore[method-assign]
+
+                async def run_blob_copy() -> None:
+                    try:
+                        await sb._try_blob_cp_from("/pkg", tmp_path / "cancel_keep_blob")
+                    except asyncio.CancelledError as exc:
+                        caught_in_coro.append(exc)
+                        raise
+
+                cp_task = asyncio.create_task(run_blob_copy())
+                try:
+                    await asyncio.wait_for(wait_started.wait(), timeout=2.0)
+                    await asyncio.sleep(0.01)
+                    cp_task.cancel("inner-deadline-cancel")
+                    await asyncio.sleep(0.02)
+                    release_copy.set()
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(cp_task, timeout=2.0)
+                finally:
+                    release_copy.set()
+                    if not cp_task.done():
+                        cp_task.cancel()
+                        try:
+                            await asyncio.wait_for(cp_task, timeout=2.0)
+                        except BaseException:
+                            pass
+            finally:
+                await api_http.aclose()
+
+        assert len(caught_in_coro) == 1
+        assert caught_in_coro[0] is first_cancel, (
+            f"{mode} path replaced propagating transfer CancelledError with extractor-wait cancel"
+        )
+
+    # Part 2: When cp_from raises a stored cancel_exc from finally, frame locals are cleared
+    # so the traceback does not create a reference cycle retaining copy buffers.
+    monkeypatch.setattr(stream_mod, "_wait_for_extractor", orig_stream_wait)
+    monkeypatch.setattr(sandbox_mod, "_wait_for_extractor", orig_blob_wait)
+
+    for mode, frame_name in (("stream", "cp_from"), ("blob", "_try_blob_cp_from")):
+        entered_copy = threading.Event()
+        release_copy = threading.Event()
+        wait_started = asyncio.Event()
+        caught_ref: list[asyncio.CancelledError] = []
+
+        def slow_copy_ref(fsrc: Any, fdst: Any, length: int = 0) -> None:
+            entered_copy.set()
+            release_copy.wait(timeout=5.0)
+            orig_copy(fsrc, fdst, length)
+
+        async def tracked_wait_ref(extractor: Any, on_cancel: Any, **kwargs: Any) -> asyncio.CancelledError | None:
+            wait_started.set()
+            return await orig_stream_wait(extractor, on_cancel, **kwargs)
+
+        monkeypatch.setattr(stream_mod.shutil, "copyfileobj", slow_copy_ref)
+        monkeypatch.setattr(stream_mod, "_wait_for_extractor", tracked_wait_ref)
+        monkeypatch.setattr(sandbox_mod, "_wait_for_extractor", tracked_wait_ref)
+
+        if mode == "stream":
+
+            async def mint_ref(_sb: str, _rep: int) -> SessionCredentials:
+                return SessionCredentials(
+                    token="tok-ref",
+                    broker_url="127.0.0.1:1",
+                    expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+                )
+
+            mgr = AsyncSandboxSessionManager(mint_ref, insecure=True)
+            s = AsyncSandboxStream(mgr, "sb_ref")
+
+            async def ok_stream_exec(
+                argv: Any,
+                *,
+                on_stdout: Any = None,
+                on_stderr: Any = None,
+                **kwargs: Any,
+            ) -> Any:
+                assert on_stdout is not None
+                await on_stdout(raw_tar)
+                return stream_mod.ExecResult(exit_code=0, stdout=b"", stderr=b"")
+
+            s.exec = ok_stream_exec  # type: ignore[method-assign]
+
+            async def run_stream_ref() -> None:
+                try:
+                    await s.cp_from("/pkg", tmp_path / "ref_stream", compress=False)
+                except asyncio.CancelledError as exc:
+                    caught_ref.append(exc)
+                    raise
+
+            ref_task = asyncio.create_task(run_stream_ref())
+            try:
+                await asyncio.wait_for(wait_started.wait(), timeout=2.0)
+                await asyncio.sleep(0.01)
+                ref_task.cancel("finally-cancel")
+                await asyncio.sleep(0.02)
+                release_copy.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(ref_task, timeout=2.0)
+            finally:
+                release_copy.set()
+                if not ref_task.done():
+                    ref_task.cancel()
+                    try:
+                        await asyncio.wait_for(ref_task, timeout=2.0)
+                    except BaseException:
+                        pass
+        else:
+
+            class _OkBlobStream(httpx.AsyncByteStream):
+                async def __aiter__(self) -> AsyncIterator[bytes]:
+                    yield raw_tar.ljust(65536, b"\x00")
+
+            def ref_blob_handler(request: httpx.Request) -> httpx.Response:
+                if request.method == "POST" and request.url.path.endswith("/transfers"):
+                    return httpx.Response(
+                        201,
+                        json={
+                            "upload_url": "https://blob-ref.test/up",
+                            "download_url": "https://blob-ref.test/down",
+                        },
+                    )
+                if request.url.host == "blob-ref.test":
+                    return httpx.Response(200, stream=_OkBlobStream())
+                return httpx.Response(404, json={"error": {"code": "not_found", "message": "not found"}})
+
+            def patched_ref_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+                kwargs.setdefault("transport", httpx.MockTransport(ref_blob_handler))
+                return real_async_client(*args, **kwargs)
+
+            monkeypatch.setattr(sandbox_mod.httpx, "AsyncClient", patched_ref_client)
+            api_http = real_async_client(transport=httpx.MockTransport(ref_blob_handler))
+            try:
+                client = AsyncHedra(api_key="sk_ref", base_url="https://api.hedra.test/v3", httpx_client=api_http)
+                sb = AsyncSandbox(client, {"id": "sb_ref_blob", "status": "active"})
+
+                async def ok_exec(*args: Any, **kwargs: Any) -> stream_mod.ExecResult:
+                    return stream_mod.ExecResult(exit_code=0, stdout=b"", stderr=b"")
+
+                sb._stream = client.sandbox_stream("sb_ref_blob")
+                sb._stream.exec = ok_exec  # type: ignore[method-assign]
+
+                async def run_blob_ref() -> None:
+                    try:
+                        await sb._try_blob_cp_from("/pkg", tmp_path / "ref_blob")
+                    except asyncio.CancelledError as exc:
+                        caught_ref.append(exc)
+                        raise
+
+                ref_task = asyncio.create_task(run_blob_ref())
+                try:
+                    await asyncio.wait_for(wait_started.wait(), timeout=2.0)
+                    await asyncio.sleep(0.01)
+                    ref_task.cancel("finally-cancel")
+                    await asyncio.sleep(0.02)
+                    release_copy.set()
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(ref_task, timeout=2.0)
+                finally:
+                    release_copy.set()
+                    if not ref_task.done():
+                        ref_task.cancel()
+                        try:
+                            await asyncio.wait_for(ref_task, timeout=2.0)
+                        except BaseException:
+                            pass
+            finally:
+                await api_http.aclose()
+
+        assert len(caught_ref) == 1
+        tb = caught_ref[0].__traceback__
+        found_frame = False
+        while tb is not None:
+            if tb.tb_frame.f_code.co_name == frame_name:
+                found_frame = True
+                assert tb.tb_frame.f_locals.get("cancel_exc") is None
+                assert tb.tb_frame.f_locals.get("wait_cancel") is None
+                assert tb.tb_frame.f_locals.get("put_exc") is None
+            tb = tb.tb_next
+        assert found_frame, f"expected {frame_name} frame in CancelledError traceback"

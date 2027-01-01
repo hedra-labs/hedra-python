@@ -2978,6 +2978,7 @@ class AsyncSandbox:
         decoder = _AutoGunzipDecoder()
         download_failed = False
         completed = False
+        transfer_cancelled = False
         try:
             async with (
                 httpx.AsyncClient(timeout=300.0) as dl_client,
@@ -3001,6 +3002,9 @@ class AsyncSandbox:
                         completed = True
         except (httpx.HTTPError, zlib.error):
             download_failed = True
+        except asyncio.CancelledError:
+            transfer_cancelled = True
+            raise
         finally:
 
             def _abort_blob_queue() -> None:
@@ -3020,25 +3024,31 @@ class AsyncSandbox:
 
             cancel_exc: asyncio.CancelledError | None = None
             put_exc: BaseException | None = None
-            if completed and not download_failed:
-                try:
-                    await _put_queue_item(recv_q, None, stop_event=extract_failed)
-                except asyncio.CancelledError as exc:
-                    cancel_exc = exc
+            wait_cancel: asyncio.CancelledError | None = None
+            try:
+                if completed and not download_failed and not transfer_cancelled:
+                    try:
+                        await _put_queue_item(recv_q, None)
+                    except asyncio.CancelledError as exc:
+                        cancel_exc = exc
+                        _abort_blob_queue()
+                    except BaseException as exc:
+                        put_exc = exc
+                        _abort_blob_queue()
+                else:
                     _abort_blob_queue()
-                except BaseException as exc:
-                    put_exc = exc
-                    _abort_blob_queue()
-            else:
-                _abort_blob_queue()
 
-            wait_cancel = await _wait_for_extractor(extractor, _abort_blob_queue)
-            if wait_cancel is not None and cancel_exc is None:
-                cancel_exc = wait_cancel
-            if put_exc is not None:
-                raise put_exc
-            if cancel_exc is not None:
-                raise cancel_exc
+                wait_cancel = await _wait_for_extractor(extractor, _abort_blob_queue)
+                if wait_cancel is not None and cancel_exc is None:
+                    cancel_exc = wait_cancel
+                if put_exc is not None:
+                    raise put_exc
+                if cancel_exc is not None and not transfer_cancelled:
+                    raise cancel_exc
+            finally:
+                cancel_exc = None
+                wait_cancel = None
+                put_exc = None
 
         if extract_err:
             raise extract_err[0]

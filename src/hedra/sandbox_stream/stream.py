@@ -1515,16 +1515,19 @@ async def _wait_for_extractor(
     """
     cancel_exc: asyncio.CancelledError | None = None
     delay = initial_poll
-    while extractor.is_alive():
-        try:
-            await asyncio.sleep(delay)
-        except asyncio.CancelledError as exc:
-            if cancel_exc is None:
-                cancel_exc = exc
-            on_cancel()
-        delay = min(delay * 2, max_poll)
-    extractor.join(timeout=0)
-    return cancel_exc
+    try:
+        while extractor.is_alive():
+            try:
+                await asyncio.sleep(delay)
+            except asyncio.CancelledError as exc:
+                if cancel_exc is None:
+                    cancel_exc = exc
+                on_cancel()
+            delay = min(delay * 2, max_poll)
+        extractor.join(timeout=0)
+        return cancel_exc
+    finally:
+        cancel_exc = None
 
 
 class AsyncSandboxStream:
@@ -2218,6 +2221,7 @@ class AsyncSandboxStream:
 
         aborted = False
         completed = False
+        transfer_cancelled = False
         result: ExecResult | None = None
         exec_err: SandboxStreamError | None = None
         download_script = _DOWNLOAD_SCRIPT_GZ if compress else _DOWNLOAD_SCRIPT
@@ -2244,6 +2248,9 @@ class AsyncSandboxStream:
             aborted = True
         except SandboxStreamError as exc:
             exec_err = exc
+        except asyncio.CancelledError:
+            transfer_cancelled = True
+            raise
         finally:
 
             def _abort_queue() -> None:
@@ -2265,25 +2272,31 @@ class AsyncSandboxStream:
 
             cancel_exc: asyncio.CancelledError | None = None
             put_exc: BaseException | None = None
-            if completed:
-                try:
-                    await _put_queue_item(recv_q, None, stop_event=extract_failed)
-                except asyncio.CancelledError as exc:
-                    cancel_exc = exc
+            wait_cancel: asyncio.CancelledError | None = None
+            try:
+                if completed and not transfer_cancelled:
+                    try:
+                        await _put_queue_item(recv_q, None)
+                    except asyncio.CancelledError as exc:
+                        cancel_exc = exc
+                        _abort_queue()
+                    except BaseException as exc:
+                        put_exc = exc
+                        _abort_queue()
+                else:
                     _abort_queue()
-                except BaseException as exc:
-                    put_exc = exc
-                    _abort_queue()
-            else:
-                _abort_queue()
 
-            wait_cancel = await _wait_for_extractor(extractor, _abort_queue)
-            if wait_cancel is not None and cancel_exc is None:
-                cancel_exc = wait_cancel
-            if put_exc is not None:
-                raise put_exc
-            if cancel_exc is not None:
-                raise cancel_exc
+                wait_cancel = await _wait_for_extractor(extractor, _abort_queue)
+                if wait_cancel is not None and cancel_exc is None:
+                    cancel_exc = wait_cancel
+                if put_exc is not None:
+                    raise put_exc
+                if cancel_exc is not None and not transfer_cancelled:
+                    raise cancel_exc
+            finally:
+                cancel_exc = None
+                wait_cancel = None
+                put_exc = None
 
         stderr.flush()
 

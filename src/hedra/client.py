@@ -793,5 +793,9 @@ class AsyncHedra(AsyncBaseHedra):
                         self._retired_active_session_managers.discard(m)
 
     async def aclose_sandbox_streams(self) -> None:
-        """Await any pending create-recovery tasks and close open sandbox broker gRPC channels on this loop."""
+        """Await any pending create-recovery tasks and close open sandbox broker gRPC channels on this loop.
+
+        Every call also cancels any in-flight session mint on another loop's
+        retired handle.
+        """
         await self._aclose_sandbox_streams_internal(close_other_loops=False)
