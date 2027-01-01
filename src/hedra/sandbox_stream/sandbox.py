@@ -55,6 +55,7 @@ from .stream import (
     _QueueReader,
     _StreamEnded,
     _validate_remote,
+    _wait_for_extractor,
 )
 from .volume import Volume
 
@@ -2999,6 +3000,7 @@ class AsyncSandbox:
         except (httpx.HTTPError, zlib.error):
             download_failed = True
         finally:
+
             def _abort_blob_queue() -> None:
                 cancel_extract.set()
                 while True:
@@ -3028,17 +3030,8 @@ class AsyncSandbox:
             else:
                 _abort_blob_queue()
 
-            loop = asyncio.get_running_loop()
-            join_fut = loop.run_in_executor(None, extractor.join)
-            while True:
-                try:
-                    await asyncio.shield(join_fut)
-                    break
-                except asyncio.CancelledError:
-                    cancelled_in_finally = True
-                    _abort_blob_queue()
-                    if join_fut.cancelled():
-                        join_fut = loop.run_in_executor(None, extractor.join)
+            if await _wait_for_extractor(extractor, _abort_blob_queue):
+                cancelled_in_finally = True
             if put_exc is not None:
                 raise put_exc
             if cancelled_in_finally:

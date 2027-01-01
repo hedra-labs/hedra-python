@@ -144,6 +144,7 @@ class AsyncSandboxSessionManager:
         self._lock_loops: dict[tuple[_SessionCacheKey, int], asyncio.AbstractEventLoop | None] = {}
         self._unsupported_exec_timeout: set[tuple[str, int]] = set()
         self._close_generation: int = 0
+        self._on_channel_opened: Callable[[AsyncSandboxSessionManager], None] | None = None
 
     def is_exec_timeout_unsupported(self, sandbox: str, replica: int = 0) -> bool:
         """Return True if ``(sandbox, replica)`` previously rejected ``ExecStart.timeout_seconds``."""
@@ -245,6 +246,9 @@ class AsyncSandboxSessionManager:
         with self._state_lock:
             self._channels[ch_key] = channel
             self._channel_loops[ch_key] = loop
+        on_opened = self._on_channel_opened
+        if on_opened is not None:
+            on_opened(self)
         return channel
 
     async def get_session(

@@ -1473,6 +1473,30 @@ def _extract_tar(
         os.utime(dir_path, (dir_mtime, dir_mtime))
 
 
+async def _wait_for_extractor(
+    extractor: threading.Thread,
+    on_cancel: Callable[[], None],
+    *,
+    poll_interval: float = 0.01,
+) -> bool:
+    """Wait until ``extractor`` exits without scheduling on the default executor.
+
+    Returns True if a ``CancelledError`` arrived while waiting. Polling
+    ``extractor.is_alive()`` yields to the event loop on every iteration, avoids
+    task-wide cancel spin loops, and still finishes when the loop's default
+    executor is saturated or shut down.
+    """
+    cancelled = False
+    while extractor.is_alive():
+        try:
+            await asyncio.sleep(poll_interval)
+        except asyncio.CancelledError:
+            cancelled = True
+            on_cancel()
+    extractor.join(timeout=0)
+    return cancelled
+
+
 class AsyncSandboxStream:
     """Async streaming handle bound to one sandbox replica."""
 
@@ -2197,6 +2221,7 @@ class AsyncSandboxStream:
         except SandboxStreamError as exc:
             exec_err = exc
         finally:
+
             def _abort_queue() -> None:
                 # Signal cancellation before draining so the extractor stops before
                 # os.utime or any buffered next member / pending symlink.
@@ -2228,21 +2253,8 @@ class AsyncSandboxStream:
             else:
                 _abort_queue()
 
-            # Never return while the extractor thread is still alive: even under
-            # repeated cancellations or task-wide shutdown (all_tasks() / runner.close()),
-            # wait on an executor future (not a Task) so task-wide cancels cannot turn
-            # the shielded wait into a busy spin loop.
-            loop = asyncio.get_running_loop()
-            join_fut = loop.run_in_executor(None, extractor.join)
-            while True:
-                try:
-                    await asyncio.shield(join_fut)
-                    break
-                except asyncio.CancelledError:
-                    cancelled_in_finally = True
-                    _abort_queue()
-                    if join_fut.cancelled():
-                        join_fut = loop.run_in_executor(None, extractor.join)
+            if await _wait_for_extractor(extractor, _abort_queue):
+                cancelled_in_finally = True
             if put_exc is not None:
                 raise put_exc
             if cancelled_in_finally:

@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import gc
+import gzip
 import io
 import json
 import os
+import subprocess
+import sys
 import tarfile
 import threading
+import time
 import traceback
 import warnings
+from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -800,7 +806,9 @@ async def test_image_build_retries_transient_poll_errors_and_preserves_build_id(
     http1 = httpx.AsyncClient(transport=httpx.MockTransport(flaky_handler))
     c1 = AsyncHedra(api_key="sk_test", base_url="https://api.hedra.test/v3", httpx_client=http1, max_retries=0)
     try:
-        ref = await Image.from_registry("alpine:3.20").run_commands("echo ok").build(c1, poll_interval=0.01, timeout=5.0)
+        ref = (
+            await Image.from_registry("alpine:3.20").run_commands("echo ok").build(c1, poll_interval=0.01, timeout=5.0)
+        )
         assert ref == "registry.hedra.local/img:ok"
         assert poll_count == 2
     finally:
@@ -824,7 +832,9 @@ async def test_image_build_retries_transient_poll_errors_and_preserves_build_id(
     c2 = AsyncHedra(api_key="sk_test", base_url="https://api.hedra.test/v3", httpx_client=http2, max_retries=0)
     try:
         with pytest.raises(SandboxBuildError) as timeout_err:
-            await Image.from_registry("alpine:3.20").run_commands("echo down").build(c2, poll_interval=0.02, timeout=0.35)
+            await (
+                Image.from_registry("alpine:3.20").run_commands("echo down").build(c2, poll_interval=0.02, timeout=0.35)
+            )
         assert timeout_err.value.code == "timeout"
         assert timeout_err.value.build_id == "bld_down"
         assert cancelled is True
@@ -1446,7 +1456,9 @@ async def test_image_build_b9_and_b14_poll_error_handling(monkeypatch: pytest.Mo
     c_501 = AsyncHedra(api_key="sk_test", base_url="https://api.hedra.test/v3", httpx_client=http_501, max_retries=0)
     try:
         with pytest.raises(SandboxStreamError) as err_501:
-            await Image.from_registry("alpine:3.20").run_commands("echo 1").build(c_501, poll_interval=0.01, timeout=5.0)
+            await (
+                Image.from_registry("alpine:3.20").run_commands("echo 1").build(c_501, poll_interval=0.01, timeout=5.0)
+            )
         assert polls_501 == 1
         assert err_501.value.code == "unimplemented"
         assert err_501.value.details["build_id"] == "bld_501"
@@ -1483,8 +1495,10 @@ async def test_image_build_b9_and_b14_poll_error_handling(monkeypatch: pytest.Mo
     http_429 = httpx.AsyncClient(transport=httpx.MockTransport(handler_429))
     c_429 = AsyncHedra(api_key="sk_test", base_url="https://api.hedra.test/v3", httpx_client=http_429, max_retries=0)
     try:
-        ref = await Image.from_registry("alpine:3.20").run_commands("echo 429").build(
-            c_429, poll_interval=0.01, timeout=60.0
+        ref = (
+            await Image.from_registry("alpine:3.20")
+            .run_commands("echo 429")
+            .build(c_429, poll_interval=0.01, timeout=60.0)
         )
         assert ref == "registry.hedra.local/img:429"
         assert polls_429 == 2
@@ -1512,8 +1526,10 @@ async def test_image_build_b9_and_b14_poll_error_handling(monkeypatch: pytest.Mo
     c_cap = AsyncHedra(api_key="sk_test", base_url="https://api.hedra.test/v3", httpx_client=http_cap, max_retries=0)
     try:
         with pytest.raises(SandboxStreamError) as err_cap:
-            await Image.from_registry("alpine:3.20").run_commands("echo cap").build(
-                c_cap, poll_interval=0.01, timeout=None
+            await (
+                Image.from_registry("alpine:3.20")
+                .run_commands("echo cap")
+                .build(c_cap, poll_interval=0.01, timeout=None)
             )
         assert polls_cap == 5
         assert cancelled_cap is True
@@ -1749,9 +1765,7 @@ async def test_p10_cpjoinr_double_cancel_stops_extractor_before_next_member_and_
     assert not any(p.endswith("a.txt") for p in utime_calls)
 
 
-async def test_p10_cpjoinr_success_path_cancel_and_loop_checks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_p10_cpjoinr_success_path_cancel_and_loop_checks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import queue as queue_mod
 
     from hedra.sandbox_stream import stream as stream_mod
@@ -2236,8 +2250,6 @@ async def test_p11_b13_external_sandbox_async_client_streams_survive_sync_wrappe
 async def test_p13_spin_all_tasks_cancel_and_sync_runner_close_do_not_spin(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import time
-
     from hedra.sandbox_stream import stream as stream_mod
 
     tar_buf = io.BytesIO()
@@ -2261,6 +2273,7 @@ async def test_p13_spin_all_tasks_cancel_and_sync_runner_close_do_not_spin(
     entered_copy = threading.Event()
     release_copy = threading.Event()
     extractor_done = threading.Event()
+    exec_returned = threading.Event()
     orig_copy = stream_mod.shutil.copyfileobj
     orig_extract_tar = stream_mod._extract_tar
 
@@ -2287,17 +2300,22 @@ async def test_p13_spin_all_tasks_cancel_and_sync_runner_close_do_not_spin(
     ) -> Any:
         assert on_stdout is not None
         await on_stdout(full_tar)
-        await asyncio.sleep(60.0)
+        # Return immediately after on_stdout so cp_from enters finally and starts waiting
+        # for the extractor BEFORE all_tasks() / runner.close() cancels every task.
+        exec_returned.set()
+        return stream_mod.ExecResult(exit_code=0, stdout=b"", stderr=b"")
 
     stream.exec = fake_exec  # type: ignore[method-assign]
     dest = tmp_path / "dest_all_tasks"
     cp_task = asyncio.create_task(stream.cp_from("/pkg", dest, compress=False))
 
     for _ in range(100):
-        if entered_copy.is_set():
+        if entered_copy.is_set() and exec_returned.is_set():
             break
         await asyncio.sleep(0.01)
-    assert entered_copy.is_set()
+    assert entered_copy.is_set() and exec_returned.is_set()
+    # Let cp_from finish put(None) and enter the extractor wait before cancelling all tasks.
+    await asyncio.sleep(0.05)
 
     # 1. Cancel every task in asyncio.all_tasks() (simulating asyncio.run shutdown / _drain_loop)
     cpu_before = time.process_time()
@@ -2323,6 +2341,7 @@ async def test_p13_spin_all_tasks_cancel_and_sync_runner_close_do_not_spin(
     entered_copy.clear()
     release_copy.clear()
     extractor_done.clear()
+    exec_returned.clear()
     runner = _SyncLoopRunner()
     dest_sync = tmp_path / "dest_sync_close"
 
@@ -2333,6 +2352,8 @@ async def test_p13_spin_all_tasks_cancel_and_sync_runner_close_do_not_spin(
     cp_thread = threading.Thread(target=run_sync_cp)
     cp_thread.start()
     assert await asyncio.to_thread(entered_copy.wait, 5.0)
+    assert await asyncio.to_thread(exec_returned.wait, 5.0)
+    await asyncio.sleep(0.05)
 
     def release_soon() -> None:
         time.sleep(0.15)
@@ -2417,13 +2438,16 @@ async def test_r13_keyboard_interrupt_skip_and_b17_b19_session_loop_hygiene(
         # Wrapper closes -> closes its channel on the retired manager -> back to exact baseline!
         await asyncio.to_thread(h.close_sandbox_streams)
         assert session_mod._ACTIVE_GRPC_CHANNELS == baseline_ch
-        assert ext_async._retired_sandbox_session_managers == []
+        assert ext_async._retired_active_session_managers == set()
+        del sb_owner
+        gc.collect()
+        assert len(ext_async._retired_sandbox_session_managers) == 0
     finally:
         await asyncio.to_thread(h.close_sandbox_streams)
         await ext_async.aclose_sandbox_streams()
         await ext_http.aclose()
 
-    # 3. B19: repeated asyncio.run() calls prune closed-loop channels AND closed-loop _key_locks
+    # 3. B19 + closed-loop un-count: both _drop_closed_loop_channels() and aclose() decrement closed loops
     async def mint_loop(_sb: str, _rep: int) -> SessionCredentials:
         return SessionCredentials(
             token="tok-loop",
@@ -2442,13 +2466,568 @@ async def test_r13_keyboard_interrupt_skip_and_b17_b19_session_loop_hygiene(
 
             asyncio.run(one_call())
 
+    mgr_direct_aclose = AsyncSandboxSessionManager(mint_loop, insecure=True)
+
+    def run_one_short_loop() -> None:
+        async def one_call() -> None:
+            ch, _ = await mgr_direct_aclose.get_session("sb_loop_aclose", 0)
+            assert ch is not None
+
+        asyncio.run(one_call())
+
     try:
         await asyncio.to_thread(run_many_short_loops)
+        assert session_mod._ACTIVE_GRPC_CHANNELS == baseline_ch + 1
         mgr._drop_closed_loop_channels()
         assert len(mgr._channels) == 0
         assert len(mgr._key_locks) == 0
         assert len(mgr._lock_loops) == 0
         assert session_mod._ACTIVE_GRPC_CHANNELS == baseline_ch
+
+        # Calling aclose() directly (without _drop_closed_loop_channels first) must also un-count closed loops.
+        await asyncio.to_thread(run_one_short_loop)
+        assert session_mod._ACTIVE_GRPC_CHANNELS == baseline_ch + 1
+        await mgr_direct_aclose.aclose()
+        assert len(mgr_direct_aclose._channels) == 0
+        assert session_mod._ACTIVE_GRPC_CHANNELS == baseline_ch
     finally:
         await mgr.aclose()
+        await mgr_direct_aclose.aclose()
         await server.stop(grace=0)
+
+
+# ------------------------------------------------------------------ 24. Blob cp_from guards & B21 executor shutdown
+
+
+async def test_blob_cp_from_guards_and_b21_executor_shutdown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from hedra.sandbox_stream import sandbox as sandbox_mod
+    from hedra.sandbox_stream import stream as stream_mod
+
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w|") as tf:
+        for name, data in (("pkg/a.txt", b"v1-a"), ("pkg/b.txt", b"v1-b")):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    raw_tar = tar_buf.getvalue()
+    gz_tar = gzip.compress(raw_tar)
+
+    class _YieldOnceStream(httpx.AsyncByteStream):
+        def __init__(
+            self,
+            payload: bytes,
+            finished: threading.Event,
+            hold_after_yield: asyncio.Event | None = None,
+        ) -> None:
+            self._payload = payload
+            self._finished = finished
+            self._hold_after_yield = hold_after_yield
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield self._payload
+            if self._hold_after_yield is not None:
+                await self._hold_after_yield.wait()
+            self._finished.set()
+
+    def api_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/sandboxes/sb_blob/transfers"):
+            return httpx.Response(
+                201,
+                json={"upload_url": "https://blob.test/up", "download_url": "https://blob.test/down"},
+            )
+        return httpx.Response(404, json={"error": {"code": "not_found", "message": "not found"}})
+
+    real_async_client = httpx.AsyncClient
+    dl_finished = threading.Event()
+    blob_hold_event: list[asyncio.Event | None] = [None]
+    blob_payload: list[bytes] = [gz_tar]
+
+    def blob_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "blob.test":
+            return httpx.Response(200, stream=_YieldOnceStream(blob_payload[0], dl_finished, blob_hold_event[0]))
+        return api_handler(request)
+
+    def make_sandbox() -> tuple[httpx.AsyncClient, AsyncSandbox]:
+        api_http = real_async_client(transport=httpx.MockTransport(api_handler))
+        client = AsyncHedra(api_key="sk_blob", base_url="https://api.hedra.test/v3", httpx_client=api_http)
+        sb = AsyncSandbox(client, {"id": "sb_blob", "status": "active"})
+
+        async def ok_exec(*args: Any, **kwargs: Any) -> stream_mod.ExecResult:
+            return stream_mod.ExecResult(exit_code=0, stdout=b"", stderr=b"")
+
+        sb._stream = client.sandbox_stream("sb_blob")
+        sb._stream.exec = ok_exec  # type: ignore[method-assign]
+        return api_http, sb
+
+    def patched_async_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        kwargs.setdefault("transport", httpx.MockTransport(blob_handler))
+        return real_async_client(*args, **kwargs)
+
+    orig_copy = stream_mod.shutil.copyfileobj
+    orig_extract_tar = sandbox_mod._extract_tar
+    orig_to_thread = sandbox_mod.asyncio.to_thread
+
+    api_http, sb = make_sandbox()
+    monkeypatch.setattr(sandbox_mod.httpx, "AsyncClient", patched_async_client)
+    try:
+        # 1. `completed` guard: slow first file waits until download finishes so `finally` runs before b.txt.
+        #    Dropping `completed = True` aborts b.txt and still returns True.
+        first_file_done = False
+
+        def wait_for_dl_then_copy(fsrc: Any, fdst: Any, length: int = 0) -> None:
+            nonlocal first_file_done
+            if not first_file_done:
+                first_file_done = True
+                dl_finished.wait(timeout=5.0)
+                time.sleep(0.03)
+            orig_copy(fsrc, fdst, length)
+
+        monkeypatch.setattr(stream_mod.shutil, "copyfileobj", wait_for_dl_then_copy)
+        dest_ok = tmp_path / "blob_ok"
+        ok = await sb._try_blob_cp_from("/pkg", dest_ok)
+        assert ok is True
+        assert (dest_ok / "a.txt").read_bytes() == b"v1-a"
+        assert (dest_ok / "b.txt").read_bytes() == b"v1-b"
+
+        # 2. Shield/wait loop, all_tasks() no-spin, cancel re-raise, and cancel_extract.set() on blob path
+        dl_finished.clear()
+        entered_copy = threading.Event()
+        release_copy = threading.Event()
+        extractor_done = threading.Event()
+
+        def slow_copy(fsrc: Any, fdst: Any, length: int = 0) -> None:
+            entered_copy.set()
+            release_copy.wait(timeout=5.0)
+            orig_copy(fsrc, fdst, length)
+
+        def tracked_extract(*args: Any, **kwargs: Any) -> None:
+            try:
+                orig_extract_tar(*args, **kwargs)
+            finally:
+                extractor_done.set()
+
+        monkeypatch.setattr(stream_mod.shutil, "copyfileobj", slow_copy)
+        monkeypatch.setattr(sandbox_mod, "_extract_tar", tracked_extract)
+
+        dest_cancel = tmp_path / "blob_cancel"
+        blob_task = asyncio.create_task(sb._try_blob_cp_from("/pkg", dest_cancel))
+        for _ in range(100):
+            if entered_copy.is_set() and dl_finished.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered_copy.is_set() and dl_finished.is_set()
+        await asyncio.sleep(0.05)
+
+        blob_task.cancel()
+        await asyncio.sleep(0.03)
+        assert not blob_task.done()
+        assert not extractor_done.is_set()
+
+        cpu_before = time.process_time()
+        me = asyncio.current_task()
+        for t in list(asyncio.all_tasks()):
+            if t is not me:
+                t.cancel()
+        ticks = 0
+        for _ in range(5):
+            await asyncio.sleep(0.02)
+            ticks += 1
+        assert ticks == 5
+        assert not blob_task.done()
+        assert not extractor_done.is_set()
+        assert time.process_time() - cpu_before < 0.5
+
+        release_copy.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(blob_task, timeout=5.0)
+        assert extractor_done.is_set()
+        assert not (dest_cancel / "b.txt").exists()
+
+        # 3. `raise put_exc` guard on blob path
+        dl_finished.clear()
+        extractor_done.clear()
+        monkeypatch.setattr(stream_mod.shutil, "copyfileobj", orig_copy)
+
+        async def fail_put_none(func: Any, *args: Any, **kwargs: Any) -> Any:
+            if args == (None,):
+                raise RuntimeError("blob-put-none-boom")
+            return await orig_to_thread(func, *args, **kwargs)
+
+        monkeypatch.setattr(sandbox_mod.asyncio, "to_thread", fail_put_none)
+        dest_put_exc = tmp_path / "blob_put_exc"
+        with pytest.raises(RuntimeError, match="blob-put-none-boom"):
+            await sb._try_blob_cp_from("/pkg", dest_put_exc)
+        assert extractor_done.is_set()
+
+        # 4. B21: default executor shut down while extractor is alive must still wait and preserve real error
+        monkeypatch.setattr(sandbox_mod.asyncio, "to_thread", orig_to_thread)
+        monkeypatch.setattr(stream_mod.shutil, "copyfileobj", slow_copy)
+        monkeypatch.setattr(stream_mod, "_extract_tar", tracked_extract)
+
+        def run_b21_stream_and_blob_isolated() -> None:
+            # 4a. stream.cp_from with default executor shut down before exec error hits finally
+            async def probe_stream() -> None:
+                loop = asyncio.get_running_loop()
+                pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                loop.set_default_executor(pool)
+                entered_copy.clear()
+                release_copy.clear()
+                extractor_done.clear()
+                fail_now = asyncio.Event()
+
+                async def mint_b21(_sb: str, _rep: int) -> SessionCredentials:
+                    return SessionCredentials(
+                        token="tok-b21",
+                        broker_url="127.0.0.1:1",
+                        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+                    )
+
+                mgr = AsyncSandboxSessionManager(mint_b21, insecure=True)
+                s = AsyncSandboxStream(mgr, "sb_b21")
+
+                async def failing_exec(argv: Any, *, on_stdout: Any = None, **kwargs: Any) -> Any:
+                    assert on_stdout is not None
+                    await on_stdout(raw_tar)
+                    await fail_now.wait()
+                    raise SandboxStreamError("unavailable", "real-stream-err")
+
+                s.exec = failing_exec  # type: ignore[method-assign]
+                task = asyncio.create_task(s.cp_from("/pkg", tmp_path / "b21_stream", compress=False))
+                for _ in range(100):
+                    if entered_copy.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                assert entered_copy.is_set()
+                pool.shutdown(wait=False, cancel_futures=True)
+                fail_now.set()
+                await asyncio.sleep(0.05)
+                assert not task.done(), "cp_from must wait for extractor even after default executor shutdown"
+                assert not extractor_done.is_set()
+                release_copy.set()
+                with pytest.raises(SandboxStreamError, match="real-stream-err"):
+                    await asyncio.wait_for(task, timeout=5.0)
+                assert extractor_done.is_set()
+
+            # 4b. sandbox._try_blob_cp_from with default executor shut down before cancel enters finally
+            async def probe_blob() -> None:
+                loop = asyncio.get_running_loop()
+                pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                loop.set_default_executor(pool)
+                dl_finished.clear()
+                entered_copy.clear()
+                release_copy.clear()
+                extractor_done.clear()
+                blob_payload[0] = raw_tar + (bytes(65536))
+                blob_hold_event[0] = asyncio.Event()
+                b21_http, b21_sb = make_sandbox()
+                try:
+                    task = asyncio.create_task(b21_sb._try_blob_cp_from("/pkg", tmp_path / "b21_blob"))
+                    for _ in range(100):
+                        if entered_copy.is_set():
+                            break
+                        await asyncio.sleep(0.01)
+                    assert entered_copy.is_set()
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    task.cancel()
+                    await asyncio.sleep(0.05)
+                    assert not task.done(), "blob cp_from must wait for extractor even after default executor shutdown"
+                    assert not extractor_done.is_set()
+                    release_copy.set()
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(task, timeout=5.0)
+                    assert extractor_done.is_set()
+                finally:
+                    blob_hold_event[0] = None
+                    blob_payload[0] = gz_tar
+                    await b21_http.aclose()
+
+            asyncio.run(probe_stream())
+            asyncio.run(probe_blob())
+
+        await asyncio.to_thread(run_b21_stream_and_blob_isolated)
+    finally:
+        await api_http.aclose()
+
+
+# ------------------------------------------------------------------ 25. R13 gaps: put(None) cancel abort, put_exc, per-loop locks
+
+
+async def test_r13_gaps_cp_from_put_none_abort_and_put_exc_and_per_loop_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hedra.sandbox_stream import stream as stream_mod
+
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w|") as tf:
+        for name, data in (("pkg/a.txt", b"v1-a"), ("pkg/b.txt", b"v1-b")):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    full_tar = tar_buf.getvalue()
+
+    async def mint(_sb: str, _rep: int) -> SessionCredentials:
+        return SessionCredentials(
+            token="tok-r13gaps",
+            broker_url="127.0.0.1:1",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+    manager = AsyncSandboxSessionManager(mint, insecure=True)
+    stream = AsyncSandboxStream(manager, "sb_r13gaps")
+
+    entered_copy = threading.Event()
+    release_copy = threading.Event()
+    extractor_done = threading.Event()
+    put_none_entered = threading.Event()
+    orig_copy = stream_mod.shutil.copyfileobj
+    orig_extract_tar = stream_mod._extract_tar
+    orig_to_thread = stream_mod.asyncio.to_thread
+
+    def slow_copy(fsrc: Any, fdst: Any, length: int = 0) -> None:
+        entered_copy.set()
+        release_copy.wait(timeout=5.0)
+        orig_copy(fsrc, fdst, length)
+
+    def tracked_extract(*args: Any, **kwargs: Any) -> None:
+        try:
+            orig_extract_tar(*args, **kwargs)
+        finally:
+            extractor_done.set()
+
+    # 1. `_abort_queue()` after a cancelled `put(None)` on a full queue must abort buffered b.txt
+    async def tracked_to_thread(func: Any, *args: Any, **kwargs: Any) -> Any:
+        if args == (None,):
+            put_none_entered.set()
+        return await orig_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(stream_mod.shutil, "copyfileobj", slow_copy)
+    monkeypatch.setattr(stream_mod, "_extract_tar", tracked_extract)
+    monkeypatch.setattr(stream_mod.asyncio, "to_thread", tracked_to_thread)
+
+    async def full_queue_exec(argv: Any, *, on_stdout: Any = None, **kwargs: Any) -> Any:
+        assert on_stdout is not None
+        await on_stdout(full_tar)
+        for _ in range(100):
+            if entered_copy.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered_copy.is_set()
+        # Fill recv_q to maxsize=_QUEUE_DEPTH so `await asyncio.to_thread(recv_q.put, None)` blocks.
+        for _ in range(stream_mod._QUEUE_DEPTH):
+            await on_stdout(b"Z" * 16)
+        return stream_mod.ExecResult(exit_code=0, stdout=b"", stderr=b"")
+
+    stream.exec = full_queue_exec  # type: ignore[method-assign]
+    dest_full = tmp_path / "dest_full_put_none"
+    cp_task = asyncio.create_task(stream.cp_from("/pkg", dest_full, compress=False))
+    for _ in range(100):
+        if put_none_entered.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert put_none_entered.is_set()
+    await asyncio.sleep(0.03)
+
+    # Cancel ONCE while blocked in recv_q.put(None); without `_abort_queue()` here, b.txt would still extract!
+    cp_task.cancel()
+    await asyncio.sleep(0.03)
+    assert not cp_task.done()
+    release_copy.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(cp_task, timeout=5.0)
+    assert extractor_done.is_set()
+    assert not (dest_full / "b.txt").exists()
+
+    # 2. `raise put_exc` in stream.cp_from
+    extractor_done.clear()
+    monkeypatch.setattr(stream_mod.shutil, "copyfileobj", orig_copy)
+
+    async def fail_put_none(func: Any, *args: Any, **kwargs: Any) -> Any:
+        if args == (None,):
+            raise RuntimeError("stream-put-none-boom")
+        return await orig_to_thread(func, *args, **kwargs)
+
+    async def ok_exec(argv: Any, *, on_stdout: Any = None, **kwargs: Any) -> Any:
+        assert on_stdout is not None
+        await on_stdout(full_tar)
+        return stream_mod.ExecResult(exit_code=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(stream_mod.asyncio, "to_thread", fail_put_none)
+    stream.exec = ok_exec  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="stream-put-none-boom"):
+        await stream.cp_from("/pkg", tmp_path / "dest_put_exc", compress=False)
+    assert extractor_done.is_set()
+
+    # 3. Per-loop lock keys in AsyncSandboxSessionManager._lock_for
+    loop_a = asyncio.get_running_loop()
+    mgr_locks = AsyncSandboxSessionManager(mint, insecure=True)
+    lock_a = mgr_locks._lock_for(("sb_lock", 0))
+    loop_b_info: dict[str, Any] = {}
+
+    def run_on_loop_b() -> None:
+        async def work() -> None:
+            loop_b = asyncio.get_running_loop()
+            lock_b = mgr_locks._lock_for(("sb_lock", 0))
+            loop_b_info["loop_id"] = id(loop_b)
+            loop_b_info["lock"] = lock_b
+            # Must not block on loop_a's held lock or raise "bound to a different event loop"
+            ch, creds = await asyncio.wait_for(mgr_locks.get_session("sb_lock", 0), timeout=2.0)
+            assert ch is not None and creds.token == "tok-r13gaps"
+            await mgr_locks.aclose_for_loop(loop_b)
+
+        asyncio.run(work())
+
+    try:
+        async with lock_a:
+            await asyncio.to_thread(run_on_loop_b)
+        assert loop_b_info["lock"] is not lock_a
+        assert (("sb_lock", 0), id(loop_a)) in mgr_locks._key_locks
+        assert (("sb_lock", 0), loop_b_info["loop_id"]) not in mgr_locks._key_locks
+    finally:
+        await mgr_locks.aclose()
+
+
+# ------------------------------------------------------------------ 26. B17r: always retire manager (WeakSet) + owner-loop close
+
+
+async def test_b17r_always_retire_manager_weakset_and_owner_loop_close() -> None:
+    server = grpc.aio.server()
+    session_pb2_grpc.add_SessionServiceServicer_to_server(_SlowStreamExecBroker(), server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+    addr = f"127.0.0.1:{port}"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/sandboxes/sb_b17r/session"):
+            return httpx.Response(
+                200,
+                json={
+                    "token": "tok-b17r",
+                    "broker_url": addr,
+                    "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
+                },
+            )
+        if request.url.path.endswith("/sandboxes/sb_b17r"):
+            return httpx.Response(200, json={"id": "sb_b17r", "status": "active"})
+        return httpx.Response(404, json={"error": {"code": "not_found", "message": "not found"}})
+
+    baseline_ch = session_mod._ACTIVE_GRPC_CHANNELS
+    ext_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    ext_async = AsyncHedra(
+        api_key="sk_b17r",
+        base_url="https://api.hedra.test/v3",
+        httpx_client=ext_http,
+        sandbox_broker_insecure=True,
+    )
+    h = Hedra(api_key="sk_b17r", base_url="https://api.hedra.test/v3", sandbox_async_client=ext_async)
+    try:
+        # Part 1: wrapper handle bound to manager BEFORE owner aclose (0 channels yet) opens one later
+        sb_holder: list[Any] = []
+
+        def bind_wrapper_without_channel() -> None:
+            sb_w = h.sandboxes.from_id("sb_b17r")
+            _ = sb_w.fs  # binds manager without opening a gRPC channel yet
+            sb_holder.append(sb_w)
+
+        await asyncio.to_thread(bind_wrapper_without_channel)
+        assert session_mod._ACTIVE_GRPC_CHANNELS == baseline_ch
+
+        await ext_async.aclose_sandbox_streams()
+        assert ext_async._sandbox_session_manager is None
+        assert len(ext_async._retired_sandbox_session_managers) == 1
+
+        def use_then_drop_wrapper_handle() -> None:
+            sb_w = sb_holder.pop()
+            assert sb_w.exec(["late-wrapper"]).exit_code == 0
+            del sb_w
+            gc.collect()
+
+        await asyncio.to_thread(use_then_drop_wrapper_handle)
+        assert session_mod._ACTIVE_GRPC_CHANNELS == baseline_ch + 1
+
+        # Wrapper close finds the retired manager even after handle GC and closes its channel!
+        await asyncio.to_thread(h.close_sandbox_streams)
+        assert session_mod._ACTIVE_GRPC_CHANNELS == baseline_ch
+        assert ext_async._retired_active_session_managers == set()
+        gc.collect()
+        assert len(ext_async._retired_sandbox_session_managers) == 0
+
+        # Part 2: owner handle bound to retired manager opens a channel on owner's loop later;
+        # a subsequent owner aclose_sandbox_streams() closes it via aclose_for_loop on retired managers.
+        sb_owner = AsyncSandbox(ext_async, {"id": "sb_b17r", "status": "active"})
+        assert sb_owner.fs is not None  # binds new manager without leaving a local reference
+        await ext_async.aclose_sandbox_streams()
+        assert session_mod._ACTIVE_GRPC_CHANNELS == baseline_ch
+
+        assert (await sb_owner.exec(["late-owner"])).exit_code == 0
+        assert session_mod._ACTIVE_GRPC_CHANNELS == baseline_ch + 1
+
+        await ext_async.aclose_sandbox_streams()
+        assert session_mod._ACTIVE_GRPC_CHANNELS == baseline_ch
+        assert ext_async._retired_active_session_managers == set()
+        del sb_owner
+        gc.collect()
+        assert len(ext_async._retired_sandbox_session_managers) == 0
+    finally:
+        await asyncio.to_thread(h.close_sandbox_streams)
+        await ext_async.aclose_sandbox_streams()
+        await ext_http.aclose()
+        await server.stop(grace=0)
+
+
+# ------------------------------------------------------------------ 27. B20r: concurrent package vs client hook imports
+
+
+def test_b20r_concurrent_package_and_client_hook_imports_do_not_deadlock() -> None:
+    src_dir = str(Path(__file__).resolve().parents[2] / "src")
+    script = f"""
+import sys
+import threading
+
+sys.path.insert(0, {src_dir!r})
+
+from hedra import AsyncHedra, Hedra
+
+assert "hedra.sandbox_stream" not in sys.modules
+a = AsyncHedra(api_key="k")
+h = Hedra(api_key="k")
+barrier = threading.Barrier(4)
+errors = []
+
+def run(fn):
+    try:
+        barrier.wait(timeout=5.0)
+        fn()
+    except BaseException as exc:
+        errors.append(exc)
+
+def t1():
+    from hedra import AsyncSandbox
+    assert AsyncSandbox is not None
+
+def t2():
+    from hedra.sandbox_stream import AsyncSandbox
+    assert AsyncSandbox is not None
+
+def t3():
+    assert a.sandbox_stream("sb_1") is not None
+
+def t4():
+    assert h.sandboxes is not None
+
+threads = [threading.Thread(target=run, args=(fn,)) for fn in (t1, t2, t3, t4)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join(timeout=10.0)
+    assert not t.is_alive(), "concurrent import deadlocked"
+assert not errors, f"errors={{errors!r}}"
+"""
+    for _ in range(3):
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
