@@ -3643,3 +3643,374 @@ async def test_tty_reconnect_shields_shared_caller_future_on_timeout() -> None:
     finally:
         await channel.close()
         await server.stop(grace=0.5)
+
+
+async def test_tty_reconnect_caller_future_timeout_error_propagates_and_deadline_preserves_shared_future() -> None:
+    """A caller-owned Future failing with TimeoutError propagates as an error rather than exit code 124."""
+    received_tokens: list[str] = []
+
+    class _Servicer(session_pb2_grpc.SessionServiceServicer):
+        async def Exec(self, request_iterator: Any, context: Any) -> AsyncIterator[Any]:
+            await request_iterator.__anext__()
+            auth = dict(context.invocation_metadata()).get("authorization", "")
+            received_tokens.append(auth)
+            if auth == "Bearer stale-tok":
+                await context.abort(grpc.StatusCode.UNAUTHENTICATED, "expired")
+            yield session_pb2.ExecServerFrame(
+                data=session_pb2.ExecData(stream=session_pb2.STREAM_STDOUT, chunk=b"shared-ok")
+            )
+            yield session_pb2.ExecServerFrame(exit_code=0)
+
+    server = grpc.aio.server()
+    session_pb2_grpc.add_SessionServiceServicer_to_server(_Servicer(), server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+
+    channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
+    loop = asyncio.get_running_loop()
+    mode = "fail_timeout"
+    timeout_exc_cls: type[Exception] = TimeoutError
+    shared_fut: asyncio.Future[tuple[Any, SessionCredentials]] = loop.create_future()
+    both_waiting = asyncio.Event()
+
+    class _FutureManager:
+        def __init__(self) -> None:
+            self.shared_refresh_calls = 0
+
+        def get_session(
+            self,
+            sandbox_id: str,
+            replica: int = 0,
+            *,
+            force_refresh: bool = False,
+            stale_token: str | None = None,
+            scopes: Any = None,
+        ) -> asyncio.Future[tuple[Any, SessionCredentials]]:
+            if force_refresh:
+                if mode == "fail_timeout":
+                    err_fut: asyncio.Future[tuple[Any, SessionCredentials]] = loop.create_future()
+                    err_fut.set_exception(timeout_exc_cls("upstream session minter timed out"))
+                    return err_fut
+                self.shared_refresh_calls += 1
+                if self.shared_refresh_calls >= 2:
+                    both_waiting.set()
+                return shared_fut
+            fut: asyncio.Future[tuple[Any, SessionCredentials]] = loop.create_future()
+            creds = SessionCredentials(
+                token="stale-tok",
+                broker_url=f"127.0.0.1:{port}",
+                expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            )
+            fut.set_result((channel, creds))
+            return fut
+
+        def invalidate(self, sandbox_id: str, replica: int = 0, *, token: str | None = None) -> None:
+            return
+
+    mgr = _FutureManager()
+    stream = AsyncSandboxStream(mgr, "sb_caller_fut_timeout")  # type: ignore[arg-type]
+
+    try:
+        # 1. With a client deadline active, a caller Future failing with TimeoutError or asyncio.TimeoutError
+        #    propagates as SandboxStreamError instead of returning exit code 124.
+        for exc_cls in (TimeoutError, asyncio.TimeoutError):
+            timeout_exc_cls = exc_cls
+            with pytest.raises(SandboxStreamError) as exc_with_deadline:
+                async with stream.exec_tty(["sh"], timeout=5.0) as tty:
+                    tty._client_deadline = time.monotonic() + 5.0
+                    async for _ in tty.read_output():
+                        pass
+            assert exc_with_deadline.value.code == "internal"
+            assert isinstance(exc_with_deadline.value.__cause__, exc_cls)
+            assert tty.timed_out is False
+            assert tty.exit_code is None
+
+        # 2. Without a client deadline, a caller Future failing with TimeoutError also propagates cleanly.
+        timeout_exc_cls = TimeoutError
+        with pytest.raises(SandboxStreamError) as exc_no_deadline:
+            async with stream.exec_tty(["sh"]) as tty_nd:
+                assert tty_nd._client_deadline is None
+                async for _ in tty_nd.read_output():
+                    pass
+        assert exc_no_deadline.value.code == "internal"
+        assert isinstance(exc_no_deadline.value.__cause__, TimeoutError)
+        assert tty_nd.timed_out is False
+        assert tty_nd.exit_code is None
+
+        # 3. A client deadline expiry still leaves a shared caller Future uncancelled for another waiter.
+        mode = "shared"
+
+        async def run_shared(timeout_s: float) -> tuple[bytes, int | None, bool]:
+            async with stream.exec_tty(["sh"], timeout=timeout_s) as tty_shared:
+                tty_shared._client_deadline = time.monotonic() + timeout_s
+                chunks = [c async for c in tty_shared.read_output()]
+                return b"".join(chunks), tty_shared.exit_code, tty_shared.timed_out
+
+        task_a = asyncio.create_task(run_shared(0.15))
+        task_b = asyncio.create_task(run_shared(5.0))
+        await asyncio.wait_for(both_waiting.wait(), timeout=2.0)
+
+        out_a, code_a, timed_out_a = await task_a
+        assert out_a == b""
+        assert code_a == 124
+        assert timed_out_a is True
+        assert not shared_fut.cancelled()
+        assert not shared_fut.done()
+
+        shared_fut.set_result(
+            (
+                channel,
+                SessionCredentials(
+                    token="fresh-shared-tok",
+                    broker_url=f"127.0.0.1:{port}",
+                    expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+                ),
+            )
+        )
+        out_b, code_b, timed_out_b = await task_b
+        assert out_b == b"shared-ok"
+        assert code_b == 0
+        assert timed_out_b is False
+        assert "Bearer fresh-shared-tok" in received_tokens
+    finally:
+        await channel.close()
+        await server.stop(grace=0.5)
+
+
+def test_blob_pull_gnu_tar_passes_preserve_permissions_under_restrictive_umask(tmp_path: Path) -> None:
+    """GNU tar merge path passes -p alongside --no-overwrite-dir and preserves modes under a restrictive umask."""
+    real_tar = shutil.which("tar")
+    real_mv = shutil.which("mv")
+    if real_tar is None or real_mv is None:
+        pytest.skip("tar/mv not installed")
+    probe = subprocess.run(
+        [real_tar, "--no-overwrite-dir", "--version"],
+        capture_output=True,
+        check=False,
+    )
+    if probe.returncode != 0:
+        pytest.skip("GNU tar with --no-overwrite-dir not available")
+
+    def build_tar(tf: tarfile.TarFile) -> None:
+        root_dir = tarfile.TarInfo("pkg")
+        root_dir.type = tarfile.DIRTYPE
+        root_dir.mode = 0o775
+        tf.addfile(root_dir)
+        sub_dir = tarfile.TarInfo("pkg/sub")
+        sub_dir.type = tarfile.DIRTYPE
+        sub_dir.mode = 0o775
+        tf.addfile(sub_dir)
+        script_info = tarfile.TarInfo("pkg/script.sh")
+        script_info.mode = 0o775
+        script_info.size = 4
+        tf.addfile(script_info, io.BytesIO(b"#!/x"))
+        group_info = tarfile.TarInfo("pkg/group.txt")
+        group_info.mode = 0o664
+        group_info.size = 5
+        tf.addfile(group_info, io.BytesIO(b"group"))
+
+    payload = gzip.compress(_make_tar_bytes(build_tar))
+    fetch_started = threading.Event()
+    release_fetch = threading.Event()
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/race":
+                fetch_started.set()
+                release_fetch.wait(timeout=5.0)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    tar_log = tmp_path / "gnu_tar_argv.log"
+    fake_bin = tmp_path / "gnu_tar_wrap"
+    fake_bin.mkdir()
+    tar_wrap = fake_bin / "tar"
+    tar_wrap.write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{tar_log}"\nexec "{real_tar}" "$@"\n',
+        encoding="utf-8",
+    )
+    tar_wrap.chmod(0o755)
+
+    mv_wrap = fake_bin / "mv"
+    mv_wrap.write_text(
+        f'#!/bin/sh\nfor arg in "$@"; do\n  if [ "$arg" = "-T" ]; then exit 1; fi\ndone\nexec "{real_mv}" "$@"\n',
+        encoding="utf-8",
+    )
+    mv_wrap.chmod(0o755)
+
+    env_base = {
+        **os.environ,
+        "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+    }
+
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+
+        # 1. Existing 0700 target dir stays 0700 while merged subdirs/files preserve 0775/0664 under umask 0022.
+        parent1 = tmp_path / "merge_existing"
+        parent1.mkdir()
+        target1 = parent1 / "dest"
+        fetch_started.clear()
+        release_fetch.clear()
+        proc1 = subprocess.Popen(
+            ["sh", "-c", sandbox_mod._BLOB_PULL_SCRIPT, "cp", str(target1), str(parent1), "pkg", "dest"],
+            env={**env_base, "_HEDRA_TRANSFER_URL": f"{base_url}/race"},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            umask=0o022,
+        )
+        assert fetch_started.wait(timeout=5.0)
+        target1.mkdir(mode=0o700)
+        target1.chmod(0o700)
+        (target1 / "keep.txt").write_bytes(b"keep")
+        release_fetch.set()
+        _out1, err1 = proc1.communicate(timeout=10.0)
+        assert proc1.returncode == 0, err1
+        assert stat.S_IMODE(target1.stat().st_mode) == 0o700
+        assert stat.S_IMODE((target1 / "sub").stat().st_mode) == 0o775
+        assert stat.S_IMODE((target1 / "script.sh").stat().st_mode) == 0o775
+        assert stat.S_IMODE((target1 / "group.txt").stat().st_mode) == 0o664
+        assert (target1 / "keep.txt").read_bytes() == b"keep"
+
+        tar_calls_1 = tar_log.read_text(encoding="utf-8").splitlines()
+        assert any(
+            "--no-overwrite-dir" in line.split() and "-p" in line.split() and "-xf" in line.split()
+            for line in tar_calls_1
+        ), f"expected GNU tar extract with --no-overwrite-dir and -p, got {tar_calls_1}"
+
+        # 2. Fresh target dir with mv -T unavailable preserves 0775/0664 even under restrictive umask 0077.
+        tar_log.write_text("", encoding="utf-8")
+        parent2 = tmp_path / "merge_fresh"
+        parent2.mkdir()
+        target2 = parent2 / "dest"
+        proc2 = subprocess.run(
+            ["sh", "-c", sandbox_mod._BLOB_PULL_SCRIPT, "cp", str(target2), str(parent2), "pkg", "dest"],
+            env={**env_base, "_HEDRA_TRANSFER_URL": f"{base_url}/fresh"},
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+            umask=0o077,
+        )
+        assert proc2.returncode == 0, proc2.stderr
+        assert stat.S_IMODE(target2.stat().st_mode) == 0o775
+        assert stat.S_IMODE((target2 / "sub").stat().st_mode) == 0o775
+        assert stat.S_IMODE((target2 / "script.sh").stat().st_mode) == 0o775
+        assert stat.S_IMODE((target2 / "group.txt").stat().st_mode) == 0o664
+        tar_calls_2 = tar_log.read_text(encoding="utf-8").splitlines()
+        assert any(
+            "--no-overwrite-dir" in line.split() and "-p" in line.split() and "-xf" in line.split()
+            for line in tar_calls_2
+        ), f"expected GNU tar extract with --no-overwrite-dir and -p, got {tar_calls_2}"
+    finally:
+        release_fetch.set()
+        server.shutdown()
+        server.server_close()
+
+
+def test_extract_tar_rollback_skips_reused_inode_with_different_ctime_and_preserves_backup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Matching (st_dev, st_ino) with a different st_ctime_ns skips overwriting a foreign file and preserves backup."""
+
+    class _ReusedInodeStat:
+        def __init__(self, base: os.stat_result, *, st_mode: int, st_dev: int, st_ino: int, st_ctime_ns: int) -> None:
+            self._base = base
+            self.st_mode = st_mode
+            self.st_dev = st_dev
+            self.st_ino = st_ino
+            self.st_ctime_ns = st_ctime_ns
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._base, name)
+
+    def build_links_tar(tf: tarfile.TarFile) -> None:
+        target = tarfile.TarInfo("pkg/target.txt")
+        data = b"target-data"
+        target.size = len(data)
+        tf.addfile(target, io.BytesIO(data))
+        for link_name in ("pkg/link1", "pkg/link2"):
+            sym = tarfile.TarInfo(link_name)
+            sym.type = tarfile.SYMTYPE
+            sym.linkname = "target.txt"
+            tf.addfile(sym)
+
+    archive_bytes = _make_tar_bytes(build_links_tar)
+    dest = tmp_path / "rollback_inode_reuse"
+    pkg_dir = dest / "pkg"
+    pkg_dir.mkdir(parents=True)
+    link1_path = pkg_dir / "link1"
+    link2_path = pkg_dir / "link2"
+    link1_path.write_bytes(b"original-1")
+    link2_path.write_bytes(b"original-2")
+
+    real_symlink = os.symlink
+    real_lstat = os.lstat
+    symlink_calls = 0
+    link1_created_stat: os.stat_result | None = None
+    foreign_replaced = False
+
+    def racing_symlink(src: str, dst: str) -> None:
+        nonlocal symlink_calls, foreign_replaced
+        symlink_calls += 1
+        if symlink_calls == 1:
+            real_symlink(src, dst)
+            return
+        # Simulate another process replacing link1 before rollback runs.
+        link1_path.unlink()
+        link1_path.write_bytes(b"foreign-process-file")
+        foreign_replaced = True
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    def reused_inode_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal link1_created_stat
+        st = real_lstat(path, *args, **kwargs)
+        if os.fspath(path) == str(link1_path):
+            if symlink_calls == 1 and not foreign_replaced and link1_created_stat is None:
+                link1_created_stat = st
+            elif foreign_replaced and link1_created_stat is not None:
+                return _ReusedInodeStat(
+                    st,
+                    st_mode=link1_created_stat.st_mode,
+                    st_dev=link1_created_stat.st_dev,
+                    st_ino=link1_created_stat.st_ino,
+                    st_ctime_ns=link1_created_stat.st_ctime_ns + 1,
+                )
+        return st
+
+    monkeypatch.setattr(os, "symlink", racing_symlink)
+    monkeypatch.setattr(os, "lstat", reused_inode_lstat)
+    with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.stream"):
+        with pytest.raises(OSError, match="No space left on device"):
+            _extract_tar(_make_queue_reader(archive_bytes), str(dest), "pkg", "pkg", umask=0o022)
+    monkeypatch.setattr(os, "symlink", real_symlink)
+    monkeypatch.setattr(os, "lstat", real_lstat)
+
+    assert link1_created_stat is not None
+    # Foreign file at link1 was NOT overwritten or unlinked.
+    assert not link1_path.is_symlink()
+    assert link1_path.read_bytes() == b"foreign-process-file"
+    # link2 was rolled back normally.
+    assert not link2_path.is_symlink()
+    assert link2_path.read_bytes() == b"original-2"
+    # Stashed backup for link1 was preserved on disk and logged in a warning.
+    backups = sorted(p for p in pkg_dir.iterdir() if p.name.startswith(".hedra-link-bak."))
+    assert len(backups) == 1
+    assert backups[0].read_bytes() == b"original-1"
+    warning_messages = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING]
+    assert any(str(link1_path) in msg and str(backups[0]) in msg for msg in warning_messages), (
+        f"expected warning naming {link1_path} and preserved backup {backups[0]}, got {warning_messages}"
+    )

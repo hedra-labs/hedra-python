@@ -640,7 +640,9 @@ class AsyncTTYSession:
                 force_refresh=force_refresh,
                 stale_token=stale_token,
             )
-            caller_owned_future = isinstance(get_session_awaitable, asyncio.Future)
+            caller_future: asyncio.Future[tuple[Any, Any]] | None = (
+                get_session_awaitable if isinstance(get_session_awaitable, asyncio.Future) else None
+            )
             if self._client_deadline is not None:
                 mint_remaining = self._client_deadline - time.monotonic()
                 if mint_remaining <= 0:
@@ -649,16 +651,13 @@ class AsyncTTYSession:
                     self._timed_out = True
                     self._exit_code = 124
                     return False
-                if caller_owned_future:
-                    try:
-                        channel, creds = await asyncio.wait_for(
-                            asyncio.shield(get_session_awaitable),
-                            timeout=mint_remaining,
-                        )
-                    except asyncio.TimeoutError:
+                if caller_future is not None:
+                    done, _ = await asyncio.wait({caller_future}, timeout=mint_remaining)
+                    if not done:
                         self._timed_out = True
                         self._exit_code = 124
                         return False
+                    channel, creds = caller_future.result()
                 else:
                     mint_task: asyncio.Future[tuple[Any, Any]] = asyncio.ensure_future(get_session_awaitable)
                     try:
@@ -675,8 +674,9 @@ class AsyncTTYSession:
                         self._exit_code = 124
                         return False
                     channel, creds = mint_task.result()
-            elif caller_owned_future:
-                channel, creds = await asyncio.shield(get_session_awaitable)
+            elif caller_future is not None:
+                await asyncio.wait({caller_future})
+                channel, creds = caller_future.result()
             else:
                 channel, creds = await get_session_awaitable
             if self._closed or self._any_input_sent:
@@ -1558,10 +1558,10 @@ def _stash_existing_non_dir(path: str) -> str | None:
 
 
 def _rollback_symlink(link_target: str, created_stat: os.stat_result, backup_path: str | None) -> bool:
-    """Remove a newly-created symlink (if still the same inode) and restore any stashed entry.
+    """Remove a newly-created symlink (if still the same inode and ctime) and restore any stashed entry.
 
     Returns True if any stashed backup was restored or is no longer needed, and False if
-    restoring the backup failed and the backup file was preserved on disk.
+    restoring the backup failed or was skipped and the backup file was preserved on disk.
     """
     try:
         cur_stat = os.lstat(link_target)
@@ -1575,7 +1575,12 @@ def _rollback_symlink(link_target: str, created_stat: os.stat_result, backup_pat
             )
             return False
         return True
-    if cur_stat.st_dev == created_stat.st_dev and cur_stat.st_ino == created_stat.st_ino:
+    if (
+        stat.S_ISLNK(cur_stat.st_mode)
+        and cur_stat.st_dev == created_stat.st_dev
+        and cur_stat.st_ino == created_stat.st_ino
+        and cur_stat.st_ctime_ns == created_stat.st_ctime_ns
+    ):
         if backup_path is not None:
             try:
                 os.replace(backup_path, link_target)
@@ -1592,8 +1597,12 @@ def _rollback_symlink(link_target: str, created_stat: os.stat_result, backup_pat
             os.unlink(link_target)
         return True
     if backup_path is not None:
-        with contextlib.suppress(OSError):
-            os.unlink(backup_path)
+        _logger.warning(
+            "skipping rollback of %r because it was modified concurrently; preserving backup file %r",
+            link_target,
+            backup_path,
+        )
+        return False
     return True
 
 
