@@ -13,6 +13,7 @@ import json
 import os
 import queue
 import signal
+import socket
 import subprocess
 import sys
 import tarfile
@@ -48,7 +49,15 @@ from hedra.sandbox_stream import session as session_mod
 from hedra.sandbox_stream._proto import session_pb2, session_pb2_grpc
 from hedra.sandbox_stream.filesystem import AsyncSandboxFilesystem
 from hedra.sandbox_stream.session import AsyncSandboxSessionManager
-from hedra.sandbox_stream.sync import SyncPortForward, SyncSandboxFile, SyncSandboxFilesystem, _SyncLoopRunner
+from hedra.sandbox_stream.sync import (
+    SyncPortForward,
+    SyncProcess,
+    SyncSandbox,
+    SyncSandboxFile,
+    SyncSandboxFilesystem,
+    _run_on_exit,
+    _SyncLoopRunner,
+)
 
 _HANG_LIMIT_S = 120.0
 
@@ -511,6 +520,9 @@ class _PortForwardAuthAndErrorBroker(session_pb2_grpc.SessionServiceServicer):
         elif self.mode == "stall_mid_response":
             yield session_pb2.PortServerFrame(data=b"partial-data")
             await asyncio.Event().wait()
+        elif self.mode == "complete_response":
+            yield session_pb2.PortServerFrame(data=b"complete-data")
+            yield session_pb2.PortServerFrame(eof=True)
 
 
 async def test_port_forward_client_first_auth_retries_and_mid_transfer_error_aborts() -> None:
@@ -4592,6 +4604,52 @@ async def test_closing_port_forward_mid_response_resets_the_client() -> None:
         await server.stop(grace=0)
 
 
+async def test_closing_port_forward_after_remote_ended_closes_cleanly() -> None:
+    servicer = _PortForwardAuthAndErrorBroker()
+    servicer.mode = "complete_response"
+    server = grpc.aio.server()
+    session_pb2_grpc.add_SessionServiceServicer_to_server(servicer, server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+
+    async def mint(_sb: str, _rep: int) -> SessionCredentials:
+        return SessionCredentials(
+            token="jwt", broker_url=f"127.0.0.1:{port}", expires_at=datetime.now(timezone.utc) + timedelta(minutes=5)
+        )
+
+    manager = AsyncSandboxSessionManager(mint, insecure=True)
+    loop = asyncio.get_running_loop()
+    client_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    client_sock.setblocking(False)
+    try:
+        pf = AsyncSandboxStream(manager, "sb_pf_clean").port_forward(8080)
+        orig_pump = pf._pump_bidirectional
+        remote_ended = asyncio.Event()
+
+        async def hold_after_remote_end(*args: Any, **kwargs: Any) -> None:
+            await orig_pump(*args, **kwargs)
+            remote_ended.set()
+            await asyncio.Event().wait()
+
+        pf._pump_bidirectional = hold_after_remote_end  # type: ignore[method-assign]
+        async with pf:
+            await asyncio.wait_for(loop.sock_connect(client_sock, pf.address), timeout=5.0)
+            await asyncio.wait_for(remote_ended.wait(), timeout=5.0)
+            assert len(pf._tasks) == 1
+        received = bytearray()
+        while True:
+            chunk = await asyncio.wait_for(loop.sock_recv(client_sock, 1024), timeout=5.0)
+            if not chunk:
+                break
+            received.extend(chunk)
+        assert bytes(received) == b"complete-data"
+        assert client_sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0
+    finally:
+        client_sock.close()
+        await manager.aclose()
+        await server.stop(grace=0)
+
+
 @pytest.mark.parametrize("when", ["already_closed", "before_the_bridge_starts"])
 async def test_connection_accepted_as_the_port_forward_closes_is_reset(when: str) -> None:
     async def mint(_sb: str, _rep: int) -> SessionCredentials:
@@ -4615,7 +4673,7 @@ async def test_connection_accepted_as_the_port_forward_closes_is_reset(when: str
         server.close()
 
 
-@pytest.mark.parametrize("handle", ["file", "port_forward"])
+@pytest.mark.parametrize("handle", ["file", "port_forward", "sandbox", "process"])
 def test_with_block_error_wins_over_a_closed_client(handle: str) -> None:
     http_client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(404, json={})))
     client = Hedra(
@@ -4628,10 +4686,22 @@ def test_with_block_error_wins_over_a_closed_client(handle: str) -> None:
     runner, async_client = client._get_sandbox_sync_bridge()
     stream = async_client.sandbox_stream("sb_exit")
 
+    class _FakeRunningProcess:
+        stdout: Any = object()
+        stderr: Any = object()
+        returncode: int | None = None
+
+        async def kill(self) -> None:
+            self.returncode = -9
+
     def open_handle() -> Any:
         if handle == "file":
             return SyncSandboxFilesystem(runner, AsyncSandboxFilesystem(stream._manager, "sb_exit")).open("/x", "wb")
-        return SyncPortForward(runner, stream.port_forward(8080))
+        if handle == "port_forward":
+            return SyncPortForward(runner, stream.port_forward(8080))
+        if handle == "sandbox":
+            return SyncSandbox(client, runner, AsyncSandbox(async_client, {"id": "sb_exit", "status": "active"}))
+        return SyncProcess(runner, _FakeRunningProcess())  # type: ignore[arg-type]
 
     try:
         idle = open_handle()
@@ -4641,12 +4711,146 @@ def test_with_block_error_wins_over_a_closed_client(handle: str) -> None:
             client.close_sandbox_streams()
             raise ValueError("from the body")
         notes = getattr(raised.value, "__notes__", [])
-        assert [("'/x'" in n and "may be lost" in n) for n in notes] == ([True] if handle == "file" else [])
+        if handle == "file":
+            assert [("'/x'" in n and "may be lost" in n) for n in notes] == [True]
+        elif handle == "sandbox":
+            assert [("'sb_exit'" in n and "not terminated" in n and "billed" in n) for n in notes] == [True]
+        else:
+            assert notes == []
         # With no error of its own to report, the block still says that the client is closed.
         with pytest.raises(RuntimeError, match="closed"):
             idle.__exit__(None, None, None)
+        if handle == "process":
+            finished = _FakeRunningProcess()
+            finished.returncode = 0
+            # An already-exited process needs no kill() on exit even when the client is closed.
+            SyncProcess(runner, finished).__exit__(None, None, None)  # type: ignore[arg-type]
     finally:
         client.close_sandbox_streams()
+
+
+@pytest.mark.parametrize("handle", ["sandbox", "process"])
+def test_sandbox_and_process_with_block_error_wins_when_client_closes_during_exit(handle: str) -> None:
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(404, json={})))
+    client = Hedra(
+        api_key="sk_exit_race",
+        base_url="https://api.hedra.test/v3",
+        sandbox_async_client=AsyncHedra(
+            api_key="sk_exit_race", base_url="https://api.hedra.test/v3", httpx_client=http_client
+        ),
+    )
+    runner, async_client = client._get_sandbox_sync_bridge()
+    exiting = threading.Event()
+
+    class _SlowSandbox:
+        id = "sb_race_exit"
+
+        async def terminate(self) -> None:
+            exiting.set()
+            await asyncio.Event().wait()
+
+    class _SlowProcess:
+        stdout: Any = object()
+        stderr: Any = object()
+        returncode: int | None = None
+
+        async def kill(self) -> None:
+            exiting.set()
+            await asyncio.Event().wait()
+
+    def close_during_exit() -> None:
+        exiting.wait(timeout=5.0)
+        runner.close()
+
+    closer = threading.Thread(target=close_during_exit)
+    closer.start()
+    try:
+        cm: Any = (
+            SyncSandbox(client, runner, _SlowSandbox())  # type: ignore[arg-type]
+            if handle == "sandbox"
+            else SyncProcess(runner, _SlowProcess())  # type: ignore[arg-type]
+        )
+        with pytest.raises(ValueError, match="from the body") as raised, cm:
+            raise ValueError("from the body")
+        notes = getattr(raised.value, "__notes__", [])
+        if handle == "sandbox":
+            assert [("'sb_race_exit'" in n and "not terminated" in n and "billed" in n) for n in notes] == [True]
+        else:
+            assert notes == []
+    finally:
+        exiting.set()
+        closer.join(timeout=10.0)
+        client.close_sandbox_streams()
+
+
+def test_run_on_exit_reraises_cleanup_failures_when_runner_is_open_or_error_not_from_close() -> None:
+    runner = _SyncLoopRunner()
+    try:
+        # 1. Runner still open: RuntimeError from cleanup/flush must still propagate over the body error.
+        async def fail_runtime() -> None:
+            raise RuntimeError("cleanup boom")
+
+        with pytest.raises(RuntimeError, match="cleanup boom"):
+            _run_on_exit(runner, fail_runtime(), ValueError("from the body"))
+
+        # 2. Runner still open: SandboxStreamError("cancelled") from an RPC must still propagate.
+        async def fail_cancelled() -> None:
+            raise SandboxStreamError("cancelled", "rpc cancelled")
+
+        with pytest.raises(SandboxStreamError, match="rpc cancelled") as cancelled_exc:
+            _run_on_exit(runner, fail_cancelled(), ValueError("from the body"))
+        assert cancelled_exc.value.code == "cancelled"
+
+        # 3. Runner still open: SyncSandboxFile flush failure must still propagate over the body error.
+        class _FailingFile:
+            path = "/x"
+            _write_buf = bytearray(b"unsent")
+            _append_error: BaseException | None = None
+
+            def __init__(self, err: BaseException) -> None:
+                self._err = err
+
+            async def __aexit__(self, *exc_info: Any) -> None:
+                raise self._err
+
+        with pytest.raises(SandboxStreamError, match="broker down") as flush_exc:
+            with SyncSandboxFile(runner, _FailingFile(SandboxStreamError("unavailable", "broker down"))):  # type: ignore[arg-type]
+                raise ValueError("from the body")
+        assert flush_exc.value.code == "unavailable"
+
+        # 4. Even when runner._closed is True, a non-close SandboxStreamError (not by_close) must still re-raise.
+        closing_started = threading.Event()
+        release_err = asyncio.Event()
+
+        class _FailNotByCloseFile:
+            path = "/y"
+            _write_buf = bytearray(b"unsent")
+            _append_error: BaseException | None = None
+
+            async def __aexit__(self, *exc_info: Any) -> None:
+                closing_started.set()
+                try:
+                    await release_err.wait()
+                except asyncio.CancelledError:
+                    raise SandboxStreamError("unavailable", "flush failed before close") from None
+
+        def close_runner() -> None:
+            closing_started.wait(timeout=5.0)
+            runner.close()
+
+        closer = threading.Thread(target=close_runner)
+        closer.start()
+        try:
+            with pytest.raises(SandboxStreamError, match="flush failed before close") as non_close_exc:
+                with SyncSandboxFile(runner, _FailNotByCloseFile()):  # type: ignore[arg-type]
+                    raise ValueError("from the body")
+            assert non_close_exc.value.code == "unavailable"
+            assert runner._closed is True
+        finally:
+            closing_started.set()
+            closer.join(timeout=10.0)
+    finally:
+        runner.close()
 
 
 @pytest.mark.parametrize("append_cut_off", [False, True])

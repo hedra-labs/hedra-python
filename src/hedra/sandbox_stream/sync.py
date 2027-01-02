@@ -98,11 +98,14 @@ def _caller_site() -> tuple[str, int, dict[str, Any]] | None:
     absolute fails once the working directory is deleted.
     """
     frame = inspect.currentframe()
-    while frame is not None:
-        if str(frame.f_globals.get("__name__")).partition(".")[0] != "hedra":
-            return frame.f_code.co_filename, frame.f_lineno, frame.f_globals
-        frame = frame.f_back
-    return None
+    try:
+        while frame is not None:
+            if str(frame.f_globals.get("__name__")).partition(".")[0] != "hedra":
+                return frame.f_code.co_filename, frame.f_lineno, frame.f_globals
+            frame = frame.f_back
+        return None
+    finally:
+        del frame
 
 
 def _warn_caller(message: str, category: type[Warning]) -> None:
@@ -1008,7 +1011,7 @@ class SyncProcess:
         exc_tb: TracebackType | None,
     ) -> None:
         if self.returncode is None:
-            self.kill()
+            _run_on_exit(self._runner, self._inner.kill(), exc_val)
 
 
 class SyncSandbox:
@@ -2339,7 +2342,13 @@ class SyncSandbox:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        self.terminate()
+        terminated = _run_on_exit(self._runner, self._inner.terminate(), exc_val)
+        if not terminated and exc_val is not None:
+            _add_note(
+                exc_val,
+                f"sandbox {self.id!r} was not terminated because the client was closed; "
+                "it may still be running and billed",
+            )
 
     def __repr__(self) -> str:
         return f"<SyncSandbox id={self.id!r} name={self.name!r} status={self.status!r}>"
