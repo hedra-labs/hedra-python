@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import gzip
 import http.server
 import io
+import json
 import logging
 import os
 import queue
@@ -872,13 +874,21 @@ async def test_blob_cp_from_falls_back_mid_stream_without_nesting(
     sb2, _ = await make_sb(_CorruptGzipHeader, good_tar)
     assert await sb2._try_blob_cp_from("/pkg", tmp_path / "pre_zlib") is False
 
+    async def _wait_dir_created(path: Path) -> None:
+        deadline = time.monotonic() + 5.0
+        while not path.is_dir():
+            assert time.monotonic() < deadline, f"extractor never created {path}"
+            await asyncio.sleep(0.005)
+
     # 3. Mid-stream HTTPError AFTER destination dir was created -> falls back to gRPC WITHOUT nesting!
+    dest_mid_http = tmp_path / "mid_http"
+
     class _FailMidStream(httpx.AsyncByteStream):
         async def __aiter__(self) -> AsyncIterator[bytes]:
             yield good_tar[:90_000]
+            await _wait_dir_created(dest_mid_http)
             raise httpx.ReadError("connection dropped mid-stream")
 
-    dest_mid_http = tmp_path / "mid_http"
     sb3, fb3 = await make_sb(_FailMidStream, good_tar)
     await sb3.cp_from("/pkg", dest_mid_http, compress=False, use_blob_transfer=True)
     assert fb3 == [True]
@@ -887,11 +897,13 @@ async def test_blob_cp_from_falls_back_mid_stream_without_nesting(
     assert not (dest_mid_http / "pkg").exists(), "mid-stream gRPC fallback must not nest into dest/pkg"
 
     # 4. Mid-stream zlib.error (truncated gzip AFTER bytes queued) -> falls back to gRPC WITHOUT nesting!
+    dest_mid_zlib = tmp_path / "mid_zlib"
+
     class _TruncatedGzipMidStream(httpx.AsyncByteStream):
         async def __aiter__(self) -> AsyncIterator[bytes]:
             yield good_gz[:70_000]
+            await _wait_dir_created(dest_mid_zlib)
 
-    dest_mid_zlib = tmp_path / "mid_zlib"
     sb4, fb4 = await make_sb(_TruncatedGzipMidStream, random_tar)
     await sb4.cp_from("/pkg", dest_mid_zlib, compress=False, use_blob_transfer=True)
     assert fb4 == [True]
@@ -2633,3 +2645,598 @@ async def test_list_tunnels_request_callable_override_uses_request_options_timeo
     res2 = await sandbox_mod._list_tunnels_request(c2, "sb_fb", timeout=25.0)
     assert 9001 in res2
     assert recorded_calls[-1] == ("sb_fb", {"replica": 0, "timeout": 25.0})
+
+
+def test_blob_pull_script_non_gnu_tar_streams_dot_and_preserves_dir_mode(tmp_path: Path) -> None:
+    """Non-GNU tar merge streams '.' without per-entry argv, restores existing dir mode, and skips chmod when fresh."""
+    real_tar = shutil.which("tar")
+    real_mv = shutil.which("mv")
+    real_chmod = shutil.which("chmod")
+    assert real_tar is not None and real_mv is not None and real_chmod is not None
+
+    def build_tar_with_mode(dir_mode: int) -> bytes:
+        def _add(tf: tarfile.TarFile) -> None:
+            d = tarfile.TarInfo("pkg")
+            d.type = tarfile.DIRTYPE
+            d.mode = dir_mode
+            tf.addfile(d)
+            for fname, content in (
+                ("pkg/alpha.txt", b"a"),
+                ("pkg/beta.txt", b"b"),
+                ("pkg/.hidden", b"h"),
+            ):
+                ti = tarfile.TarInfo(fname)
+                ti.size = len(content)
+                tf.addfile(ti, io.BytesIO(content))
+
+        return gzip.compress(_make_tar_bytes(_add))
+
+    tar_existing = build_tar_with_mode(0o755)
+    tar_fresh = build_tar_with_mode(0o750)
+    fetch_started = threading.Event()
+    release_fetch = threading.Event()
+    payloads = {"/existing": tar_existing, "/fresh": tar_fresh}
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/existing":
+                fetch_started.set()
+                release_fetch.wait(timeout=5.0)
+            body = payloads[self.path]
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    tar_log = tmp_path / "tar_argv.log"
+    chmod_log = tmp_path / "chmod_argv.log"
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+
+    tar_wrap = fake_bin / "tar"
+    tar_wrap.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$*" >> "{tar_log}"\n'
+        'for arg in "$@"; do\n'
+        '  if [ "$arg" = "--no-overwrite-dir" ]; then exit 1; fi\n'
+        "done\n"
+        f'exec "{real_tar}" "$@"\n',
+        encoding="utf-8",
+    )
+    tar_wrap.chmod(0o755)
+
+    mv_wrap = fake_bin / "mv"
+    mv_wrap.write_text(
+        f'#!/bin/sh\nfor arg in "$@"; do\n  if [ "$arg" = "-T" ]; then exit 1; fi\ndone\nexec "{real_mv}" "$@"\n',
+        encoding="utf-8",
+    )
+    mv_wrap.chmod(0o755)
+
+    chmod_wrap = fake_bin / "chmod"
+    chmod_wrap.write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{chmod_log}"\nexec "{real_chmod}" "$@"\n',
+        encoding="utf-8",
+    )
+    chmod_wrap.chmod(0o755)
+
+    env_base = {
+        **os.environ,
+        "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+    }
+
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+
+        # Case 1: Target directory appears concurrently with mode 0700 -> streams '.' and restores 0700 via chmod.
+        parent1 = tmp_path / "existing_case"
+        parent1.mkdir()
+        target1 = parent1 / "dest"
+        fetch_started.clear()
+        release_fetch.clear()
+        proc1 = subprocess.Popen(
+            ["sh", "-c", sandbox_mod._BLOB_PULL_SCRIPT, "cp", str(target1), str(parent1), "pkg", "dest"],
+            env={**env_base, "_HEDRA_TRANSFER_URL": f"{base_url}/existing"},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert fetch_started.wait(timeout=5.0)
+        target1.mkdir(mode=0o700)
+        target1.chmod(0o700)
+        (target1 / "keep.txt").write_bytes(b"keep")
+        release_fetch.set()
+        _out1, err1 = proc1.communicate(timeout=10.0)
+        assert proc1.returncode == 0, err1
+        assert stat.S_IMODE(target1.stat().st_mode) == 0o700
+        assert (target1 / "keep.txt").read_bytes() == b"keep"
+        assert (target1 / "alpha.txt").read_bytes() == b"a"
+        assert (target1 / "beta.txt").read_bytes() == b"b"
+        assert (target1 / ".hidden").read_bytes() == b"h"
+
+        tar_calls = tar_log.read_text(encoding="utf-8").splitlines()
+        pack_calls = [line for line in tar_calls if line.startswith("-cf - -C ")]
+        assert len(pack_calls) == 1
+        assert pack_calls[0].endswith(" .")
+        assert "alpha.txt" not in pack_calls[0]
+        assert ".hidden" not in pack_calls[0]
+        chmod_calls_1 = chmod_log.read_text(encoding="utf-8").splitlines()
+        assert any("700" in line and str(target1) in line for line in chmod_calls_1)
+
+        # Case 2: Target directory is freshly created (mv -T unsupported) -> skips chmod and keeps archive mode 0750.
+        tar_log.write_text("", encoding="utf-8")
+        chmod_log.write_text("", encoding="utf-8")
+        parent2 = tmp_path / "fresh_case"
+        parent2.mkdir()
+        target2 = parent2 / "dest"
+        proc2 = subprocess.run(
+            ["sh", "-c", sandbox_mod._BLOB_PULL_SCRIPT, "cp", str(target2), str(parent2), "pkg", "dest"],
+            env={**env_base, "_HEDRA_TRANSFER_URL": f"{base_url}/fresh"},
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+            umask=0o022,
+        )
+        assert proc2.returncode == 0, proc2.stderr
+        assert stat.S_IMODE(target2.stat().st_mode) == 0o750
+        assert (target2 / "alpha.txt").read_bytes() == b"a"
+        assert (target2 / ".hidden").read_bytes() == b"h"
+        assert chmod_log.read_text(encoding="utf-8").strip() == ""
+        pack_calls_2 = [
+            line for line in tar_log.read_text(encoding="utf-8").splitlines() if line.startswith("-cf - -C ")
+        ]
+        assert len(pack_calls_2) == 1
+        assert pack_calls_2[0].endswith(" .")
+    finally:
+        release_fetch.set()
+        server.shutdown()
+        server.server_close()
+
+
+async def test_stream_never_retries_after_first_frame_arrives() -> None:
+    """Neither TTY nor exec streams retry or re-mint once a first server frame has arrived."""
+    abort_code = grpc.StatusCode.UNAUTHENTICATED
+    exec_calls = 0
+
+    class _Servicer(session_pb2_grpc.SessionServiceServicer):
+        async def Exec(self, request_iterator: Any, context: Any) -> AsyncIterator[Any]:
+            nonlocal exec_calls
+            exec_calls += 1
+            await request_iterator.__anext__()
+            yield session_pb2.ExecServerFrame(
+                data=session_pb2.ExecData(stream=session_pb2.STREAM_STDOUT, chunk=b"partial")
+            )
+            if abort_code == grpc.StatusCode.UNIMPLEMENTED:
+                info = status_pb2.ErrorInfo(reason="unsupported", domain="sandbox.hedra.dev")
+                st = status_pb2.Status(code=int(grpc.StatusCode.UNIMPLEMENTED.value[0]), message="no timeout")
+                d = st.details.add()
+                d.type_url = "type.googleapis.com/google.rpc.ErrorInfo"
+                d.value = info.SerializeToString()
+                context.set_trailing_metadata((("grpc-status-details-bin", st.SerializeToString()),))
+            await context.abort(abort_code, "mid-stream failure")
+
+    server = grpc.aio.server()
+    session_pb2_grpc.add_SessionServiceServicer_to_server(_Servicer(), server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+
+    mints = 0
+
+    async def mint(_sb: str, _rep: int) -> SessionCredentials:
+        nonlocal mints
+        mints += 1
+        return SessionCredentials(
+            token=f"tok-{mints}",
+            broker_url=f"127.0.0.1:{port}",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+    manager = AsyncSandboxSessionManager(mint, insecure=True)
+    stream = AsyncSandboxStream(manager, "sb_no_retry")
+    try:
+        # 1. TTY stream receiving UNAUTHENTICATED after first data frame does not retry.
+        abort_code = grpc.StatusCode.UNAUTHENTICATED
+        exec_calls = 0
+        mints = 0
+        seen_tty_auth: list[bytes] = []
+        with pytest.raises(SandboxStreamError) as exc_tty_auth:
+            async with stream.exec_tty(["sh"]) as tty:
+                async for chunk in tty.read_output():
+                    seen_tty_auth.append(chunk)
+        assert exc_tty_auth.value.code == "unauthenticated"
+        assert seen_tty_auth == [b"partial"]
+        assert exec_calls == 1
+        assert mints == 1
+
+        # 2. TTY stream receiving UNIMPLEMENTED with timeout after first data frame does not retry.
+        abort_code = grpc.StatusCode.UNIMPLEMENTED
+        exec_calls = 0
+        seen_tty_unimpl: list[bytes] = []
+        with pytest.raises(SandboxStreamError) as exc_tty_unimpl:
+            async with stream.exec_tty(["sh"], timeout=5.0) as tty:
+                async for chunk in tty.read_output():
+                    seen_tty_unimpl.append(chunk)
+        assert exc_tty_unimpl.value.code == "unsupported"
+        assert seen_tty_unimpl == [b"partial"]
+        assert exec_calls == 1
+        assert mints == 1
+
+        # 3. Non-TTY exec receiving UNAUTHENTICATED after first data frame does not retry.
+        abort_code = grpc.StatusCode.UNAUTHENTICATED
+        exec_calls = 0
+        seen_exec: list[bytes] = []
+        with pytest.raises(SandboxStreamError) as exc_exec:
+            await stream.exec(["sh"], on_stdout=seen_exec.append)
+        assert exc_exec.value.code == "unauthenticated"
+        assert seen_exec == [b"partial"]
+        assert exec_calls == 1
+        assert mints == 1
+    finally:
+        await manager.aclose()
+        await server.stop(grace=0.5)
+
+
+def test_extract_tar_rolls_back_replaced_files_on_oserror_and_cancelled_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_extract_tar restores stashed backups on OSError, CancelledError, and cancel_event."""
+
+    def build_links_tar(tf: tarfile.TarFile) -> None:
+        target = tarfile.TarInfo("pkg/target.txt")
+        data = b"target-data"
+        target.size = len(data)
+        tf.addfile(target, io.BytesIO(data))
+        for link_name in ("pkg/link1", "pkg/link2"):
+            sym = tarfile.TarInfo(link_name)
+            sym.type = tarfile.SYMTYPE
+            sym.linkname = "target.txt"
+            tf.addfile(sym)
+
+    archive_bytes = _make_tar_bytes(build_links_tar)
+    real_symlink = os.symlink
+
+    for label, exc_to_raise in (
+        ("oserror", OSError(errno.ENOSPC, "No space left on device")),
+        ("cancelled", asyncio.CancelledError()),
+    ):
+        dest = tmp_path / f"rollback_{label}"
+        pkg_dir = dest / "pkg"
+        pkg_dir.mkdir(parents=True)
+        (pkg_dir / "link1").write_bytes(b"original-1")
+        (pkg_dir / "link2").write_bytes(b"original-2")
+
+        calls = 0
+
+        def failing_symlink(
+            src: str,
+            dst: str,
+            *,
+            _exc: BaseException = exc_to_raise,
+        ) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                real_symlink(src, dst)
+                return
+            raise _exc
+
+        monkeypatch.setattr(os, "symlink", failing_symlink)
+        with pytest.raises(type(exc_to_raise)):
+            _extract_tar(_make_queue_reader(archive_bytes), str(dest), "pkg", "pkg", umask=0o022)
+        monkeypatch.setattr(os, "symlink", real_symlink)
+
+        assert not (pkg_dir / "link1").is_symlink()
+        assert (pkg_dir / "link1").read_bytes() == b"original-1"
+        assert not (pkg_dir / "link2").is_symlink()
+        assert (pkg_dir / "link2").read_bytes() == b"original-2"
+        assert sorted(p.name for p in pkg_dir.iterdir()) == ["link1", "link2", "target.txt"]
+
+    # Also verify cancel_event raising _StreamEnded between symlink creations rolls back link1.
+    dest_cancel = tmp_path / "rollback_stream_ended"
+    pkg_cancel = dest_cancel / "pkg"
+    pkg_cancel.mkdir(parents=True)
+    (pkg_cancel / "link1").write_bytes(b"original-1")
+    (pkg_cancel / "link2").write_bytes(b"original-2")
+    cancel_ev = threading.Event()
+    cancel_calls = 0
+
+    def cancelling_symlink(src: str, dst: str) -> None:
+        nonlocal cancel_calls
+        cancel_calls += 1
+        real_symlink(src, dst)
+        cancel_ev.set()
+
+    monkeypatch.setattr(os, "symlink", cancelling_symlink)
+    with pytest.raises(stream_mod._StreamEnded):
+        _extract_tar(
+            _make_queue_reader(archive_bytes),
+            str(dest_cancel),
+            "pkg",
+            "pkg",
+            umask=0o022,
+            cancel_event=cancel_ev,
+        )
+    monkeypatch.setattr(os, "symlink", real_symlink)
+    assert not (pkg_cancel / "link1").is_symlink()
+    assert (pkg_cancel / "link1").read_bytes() == b"original-1"
+    assert not (pkg_cancel / "link2").is_symlink()
+    assert (pkg_cancel / "link2").read_bytes() == b"original-2"
+    assert sorted(p.name for p in pkg_cancel.iterdir()) == ["link1", "link2", "target.txt"]
+
+
+async def test_tty_reconnect_supports_future_returning_session_minter() -> None:
+    """AsyncTTYSession reconnect handles custom session managers whose get_session returns an asyncio.Future."""
+    exec_calls = 0
+
+    class _Servicer(session_pb2_grpc.SessionServiceServicer):
+        async def Exec(self, request_iterator: Any, context: Any) -> AsyncIterator[Any]:
+            nonlocal exec_calls
+            exec_calls += 1
+            await request_iterator.__anext__()
+            if exec_calls == 1:
+                await context.abort(grpc.StatusCode.UNAUTHENTICATED, "expired")
+            yield session_pb2.ExecServerFrame(
+                data=session_pb2.ExecData(stream=session_pb2.STREAM_STDOUT, chunk=b"reconnected")
+            )
+            yield session_pb2.ExecServerFrame(exit_code=0)
+
+    server = grpc.aio.server()
+    session_pb2_grpc.add_SessionServiceServicer_to_server(_Servicer(), server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+
+    channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
+    loop = asyncio.get_running_loop()
+
+    class _FutureManager:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.invalidated: list[str | None] = []
+            self.pending_future: asyncio.Future[tuple[Any, SessionCredentials]] | None = None
+            self.return_pending = False
+
+        def get_session(
+            self,
+            sandbox_id: str,
+            replica: int = 0,
+            *,
+            force_refresh: bool = False,
+            stale_token: str | None = None,
+            scopes: Any = None,
+        ) -> asyncio.Future[tuple[Any, SessionCredentials]]:
+            self.calls += 1
+            fut: asyncio.Future[tuple[Any, SessionCredentials]] = loop.create_future()
+            if self.return_pending:
+                self.pending_future = fut
+                return fut
+            creds = SessionCredentials(
+                token=f"fut-tok-{self.calls}",
+                broker_url=f"127.0.0.1:{port}",
+                expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            )
+            loop.call_soon(fut.set_result, (channel, creds))
+            return fut
+
+        def invalidate(self, sandbox_id: str, replica: int = 0, *, token: str | None = None) -> None:
+            self.invalidated.append(token)
+
+    mgr = _FutureManager()
+    stream = AsyncSandboxStream(mgr, "sb_future")  # type: ignore[arg-type]
+    try:
+        # 1. Auth retry with active client deadline awaits a Future returned by get_session.
+        async with stream.exec_tty(["sh"], timeout=5.0) as tty:
+            tty._client_deadline = time.monotonic() + 5.0
+            chunks = [c async for c in tty.read_output()]
+            assert b"".join(chunks) == b"reconnected"
+            assert tty.exit_code == 0
+        assert exec_calls == 2
+        assert mgr.calls == 2
+        assert mgr.invalidated == ["fut-tok-1"]
+
+        # 2. Already-expired deadline cancels a pending Future cleanly without AttributeError.
+        mgr.return_pending = True
+        stub = session_pb2_grpc.SessionServiceStub(channel)
+        call = stub.Exec(metadata=(("authorization", "Bearer fut-tok-2"),))
+        tty_expired = stream_mod.AsyncTTYSession(
+            call,
+            manager=mgr,  # type: ignore[arg-type]
+            sandbox="sb_future",
+            replica=0,
+            token="fut-tok-2",
+            client_timeout=0.0,
+            start_kwargs={"argv": ["sh"], "tty": True},
+        )
+        try:
+            tty_expired._client_deadline = time.monotonic() - 1.0
+            ok = await tty_expired._reconnect_without_timeout(
+                {"argv": ["sh"], "tty": True},
+                None,
+                session_pb2,
+                session_pb2_grpc,
+                force_refresh=True,
+                stale_token="fut-tok-2",
+            )
+            assert ok is False
+            assert tty_expired.timed_out is True
+            assert tty_expired.exit_code == 124
+            assert mgr.pending_future is not None and mgr.pending_future.cancelled()
+        finally:
+            await tty_expired.aclose()
+    finally:
+        await channel.close()
+        await server.stop(grace=0.5)
+
+
+async def test_blob_cp_to_grpc_fallback_does_not_nest_after_target_dir_appears(
+    tmp_path: Path,
+) -> None:
+    """When blob cp_to fails after the destination dir appears, gRPC fallback merges without nesting into data/data."""
+    src_data = tmp_path / "data"
+    src_data.mkdir()
+    (src_data / "a.txt").write_bytes(b"alpha-" * 20)
+    (src_data / "b.txt").write_bytes(b"beta-" * 20)
+
+    work = tmp_path / "work"
+    work.mkdir()
+    target = work / "data"
+
+    blob_storage: dict[str, bytes] = {}
+    fail_blob_get = True
+
+    class _StoreHandler(http.server.BaseHTTPRequestHandler):
+        def do_PUT(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            blob_storage[self.path] = self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            if fail_blob_get:
+                # Simulate the destination directory appearing while blob pull is running, then failing.
+                target.mkdir(exist_ok=True)
+                (target / "concurrent.txt").write_bytes(b"from-concurrent")
+                self.send_response(500)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            body = blob_storage.get(self.path, b"")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StoreHandler)
+    store_url = f"http://127.0.0.1:{httpd.server_address[1]}"
+    http_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    http_thread.start()
+
+    exec_argvs: list[list[str]] = []
+
+    class _RealShServicer(session_pb2_grpc.SessionServiceServicer):
+        async def Exec(self, request_iterator: Any, context: Any) -> AsyncIterator[Any]:
+            first = await request_iterator.__anext__()
+            argv = list(first.start.argv)
+            exec_argvs.append(argv)
+            env = {**os.environ, **dict(first.start.env)}
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+            out_q: asyncio.Queue[Any] = asyncio.Queue()
+
+            async def pump_stdin() -> None:
+                assert proc.stdin is not None
+                try:
+                    async for req in request_iterator:
+                        which = req.WhichOneof("frame")
+                        if which == "stdin":
+                            proc.stdin.write(req.stdin)
+                            await proc.stdin.drain()
+                        elif which == "stdin_eof":
+                            break
+                except Exception:
+                    pass
+                finally:
+                    with contextlib.suppress(Exception):
+                        proc.stdin.close()
+
+            async def pump_stream(sr: asyncio.StreamReader, kind: int) -> None:
+                while True:
+                    chunk = await sr.read(16384)
+                    if not chunk:
+                        return
+                    await out_q.put(session_pb2.ExecServerFrame(data=session_pb2.ExecData(stream=kind, chunk=chunk)))
+
+            assert proc.stdout is not None and proc.stderr is not None
+            t_in = asyncio.create_task(pump_stdin())
+            t_out = asyncio.create_task(pump_stream(proc.stdout, session_pb2.STREAM_STDOUT))
+            t_err = asyncio.create_task(pump_stream(proc.stderr, session_pb2.STREAM_STDERR))
+
+            async def waiter() -> None:
+                await asyncio.gather(t_out, t_err)
+                rc = await proc.wait()
+                await out_q.put(session_pb2.ExecServerFrame(exit_code=rc))
+                await out_q.put(None)
+
+            t_wait = asyncio.create_task(waiter())
+            try:
+                while True:
+                    item = await out_q.get()
+                    if item is None:
+                        break
+                    yield item
+            finally:
+                for t in (t_in, t_out, t_err, t_wait):
+                    if not t.done():
+                        t.cancel()
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+                await asyncio.gather(t_in, t_out, t_err, t_wait, return_exceptions=True)
+
+    grpc_server = grpc.aio.server()
+    session_pb2_grpc.add_SessionServiceServicer_to_server(_RealShServicer(), grpc_server)
+    grpc_port = grpc_server.add_insecure_port("127.0.0.1:0")
+    await grpc_server.start()
+    broker_url = f"127.0.0.1:{grpc_port}"
+
+    def api_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/session"):
+            return httpx.Response(
+                200,
+                json={
+                    "token": "jwt",
+                    "broker_url": f"http://{broker_url}",
+                    "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
+                },
+            )
+        if request.url.path.endswith("/transfers"):
+            body = json.loads(request.content.decode())
+            key = f"/b/{body['sha256']}"
+            return httpx.Response(
+                200,
+                json={
+                    "reused": False,
+                    "upload_url": f"{store_url}{key}",
+                    "download_url": f"{store_url}{key}",
+                },
+            )
+        raise AssertionError(request.url)
+
+    client = AsyncHedra(
+        api_key="test-key",
+        sandbox_broker_insecure=True,
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(api_handler)),
+    )
+    sb = AsyncSandbox(client, {"id": "sb_cp_to_fb", "name": "fb", "status": "active"})
+    try:
+        assert not target.exists()
+        await sb.cp_to(src_data, str(target), use_blob_transfer=True, blob_threshold_bytes=16)
+
+        assert len(exec_argvs) == 2
+        assert exec_argvs[-1][-1] == "new"
+        assert (target / "a.txt").read_bytes() == b"alpha-" * 20
+        assert (target / "b.txt").read_bytes() == b"beta-" * 20
+        assert (target / "concurrent.txt").read_bytes() == b"from-concurrent"
+        assert not (target / "data").exists(), "gRPC fallback after target appeared must not nest into data/data"
+    finally:
+        await client.aclose_sandbox_streams()
+        httpd.shutdown()
+        httpd.server_close()
+        await grpc_server.stop(grace=0.5)

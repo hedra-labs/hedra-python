@@ -1416,6 +1416,7 @@ async def test_t1_mutation_survivors_post_loop_r30_r12_i8_secret_env(
     try:
         # TTY send_eof invalidates token
         async with s_r12.exec_tty(["sh"]) as tty_eof:
+            await asyncio.wait_for(asyncio.shield(tty_eof._pump_task), timeout=5.0)
             await _wait_rpc_done(tty_eof._call)
             with pytest.raises(SandboxStreamError) as e_eof:
                 await tty_eof.send_eof()
@@ -1424,6 +1425,7 @@ async def test_t1_mutation_survivors_post_loop_r30_r12_i8_secret_env(
 
         # TTY resize invalidates token
         async with s_r12.exec_tty(["sh"]) as tty_rsz:
+            await asyncio.wait_for(asyncio.shield(tty_rsz._pump_task), timeout=5.0)
             await _wait_rpc_done(tty_rsz._call)
             with pytest.raises(SandboxStreamError) as e_rsz:
                 await tty_rsz.resize(40, 120)

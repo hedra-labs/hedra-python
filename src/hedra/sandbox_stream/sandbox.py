@@ -2712,15 +2712,23 @@ class AsyncSandbox:
         falling back to gRPC streaming if transfers are unavailable or egress is
         blocked.
         """
+        resolved_mode: str | None = None
         if use_blob_transfer:
+            resolved_mode_out: list[str] = []
             transferred = await self._try_blob_cp_to(
                 local_path,
                 remote_path,
                 blob_threshold_bytes=blob_threshold_bytes,
+                _resolved_mode_out=resolved_mode_out,
             )
             if transferred:
                 return
-        await self.stream.cp_to(local_path, remote_path, compress=compress)
+            if resolved_mode_out:
+                resolved_mode = resolved_mode_out[0]
+        if resolved_mode is not None:
+            await self.stream.cp_to(local_path, remote_path, compress=compress, _resolved_mode=resolved_mode)
+        else:
+            await self.stream.cp_to(local_path, remote_path, compress=compress)
 
     async def cp_from(
         self,
@@ -2824,6 +2832,7 @@ class AsyncSandbox:
         remote_path: str,
         *,
         blob_threshold_bytes: int,
+        _resolved_mode_out: _List[str] | None = None,
     ) -> bool:
         local_str = os.fspath(local_path)
         abs_local = os.path.abspath(local_str)
@@ -2928,6 +2937,24 @@ class AsyncSandbox:
         if download_headers:
             pull_env["_HEDRA_TRANSFER_HEADERS"] = json.dumps(download_headers)
 
+        mode_buf = bytearray()
+
+        def _capture_mode(chunk: bytes) -> None:
+            if _resolved_mode_out is None or _resolved_mode_out:
+                return
+            remaining = 64 - len(mode_buf)
+            if remaining > 0:
+                mode_buf.extend(chunk[:remaining])
+            nl = mode_buf.find(b"\n")
+            if nl >= 0:
+                line = mode_buf[:nl].decode("utf-8", "replace").strip()
+                if line in ("__hedra_cp_mode:dir", "__hedra_cp_mode:new"):
+                    _resolved_mode_out.append(line.split(":", 1)[1])
+
+        exec_kwargs: dict[str, Any] = {"env": pull_env}
+        if _resolved_mode_out is not None:
+            exec_kwargs["on_stdout"] = _capture_mode
+
         try:
             res = await self.stream.exec(
                 [
@@ -2940,10 +2967,12 @@ class AsyncSandbox:
                     top_name,
                     target_basename,
                 ],
-                env=pull_env,
+                **exec_kwargs,
             )
         except SandboxStreamError:
             return False
+        if _resolved_mode_out is not None and not _resolved_mode_out and res.stdout:
+            _capture_mode(res.stdout)
         return res.exit_code == 0
 
     async def _try_blob_cp_from(
@@ -4145,9 +4174,10 @@ def _is_safe_transfer_url(url: Any) -> bool:
 
 _BLOB_PULL_SCRIPT = (
     'if [ -d "$1" ]; then target_dir="$1"; mode=dir\n'
-    'elif [ "${1%/}" != "$1" ]; then exit 2\n'
+    'elif [ "${1%/}" != "$1" ]; then echo "__hedra_cp_mode:new"; exit 2\n'
     'else target_dir="$2"; mode=new; fi\n'
     'cd -- "$target_dir" || exit $?\n'
+    'echo "__hedra_cp_mode:$mode"\n'
     'errf=$(mktemp "${TMPDIR:-/tmp}/.hedra-xfer-err.XXXXXX") || exit 1\n'
     "tmp=\n"
     'cleanup() { rm -f "$errf"; [ -n "$tmp" ] && rm -rf "$tmp"; }\n'
@@ -4192,10 +4222,13 @@ _BLOB_PULL_SCRIPT = (
     "  tar_rc=$?\n"
     '  if [ -s "$errf" ]; then exit "$(cat "$errf")"; fi\n'
     '  if [ "$tar_rc" -ne 0 ]; then exit "$tar_rc"; fi\n'
+    "  fresh=\n"
     '  if [ ! -d "$1" ]; then\n'
     '    if [ -L "$1" ] || [ -e "$1" ]; then rm -f -- "$1" 2>/dev/null; fi\n'
     '    mv -T -- "$staged" "$1" 2>/dev/null && exit 0\n'
-    '    if [ -d "$staged" ]; then mkdir -p -- "$1" || exit $?\n'
+    '    if [ -d "$staged" ]; then\n'
+    '      if mkdir -- "$1" 2>/dev/null; then fresh=1\n'
+    '      elif [ ! -d "$1" ]; then mkdir -p -- "$1" || exit $?; fi\n'
     '    elif [ ! -d "$1" ]; then mv -- "$staged" "$1"; exit $?; fi\n'
     "  fi\n"
     "  tar_x_opts=\n"
@@ -4204,13 +4237,12 @@ _BLOB_PULL_SCRIPT = (
     '    if [ -n "$tar_x_opts" ]; then\n'
     '      (tar -cf - -C "$staged" -- . || echo $? > "$errf") | tar $tar_x_opts -xf - -C "$1"\n'
     "    else\n"
-    '      dest="$1"\n'
-    "      set --\n"
-    '      for entry in "$staged"/* "$staged"/.[!.]* "$staged"/..?*; do\n'
-    '        if [ -e "$entry" ] || [ -L "$entry" ]; then set -- "$@" "./${entry#"$staged"/}"; fi\n'
-    "      done\n"
-    '      if [ "$#" -eq 0 ]; then exit 0; fi\n'
-    '      (tar -cf - -C "$staged" "$@" || echo $? > "$errf") | tar -xf - -C "$dest"\n'
+    "      perm=\n"
+    '      if [ -z "$fresh" ]; then perm=$(stat -L -c %a -- "$1" 2>/dev/null); fi\n'
+    '      (tar -cf - -C "$staged" . || echo $? > "$errf") | tar -xf - -C "$1"\n'
+    "      merge_rc=$?\n"
+    '      if [ -n "$perm" ]; then chmod "$perm" -- "$1"; fi\n'
+    '      (exit "$merge_rc")\n'
     "    fi\n"
     "  else\n"
     '    (tar -cf - -C "$tmp" -- "$3" || echo $? > "$errf") | tar $tar_x_opts -xf - -C "$1"\n'

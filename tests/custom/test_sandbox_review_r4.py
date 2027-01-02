@@ -284,6 +284,7 @@ async def test_n2_tty_write_after_the_call_finished_reports_the_broker_status(
     servicer.mode = "expire_all"
     stream = AsyncSandboxStream(new_manager(), "sb_n2_done")
     async with stream.exec_tty(["sh"]) as tty:
+        await asyncio.wait_for(asyncio.shield(tty._pump_task), timeout=5.0)
         await _wait_rpc_done(tty._call)
         with pytest.raises(SandboxStreamError) as err:
             await tty.resize(40, 120)

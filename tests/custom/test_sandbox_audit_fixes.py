@@ -1956,7 +1956,8 @@ async def test_p10_cpjoinr_success_path_cancel_and_loop_checks(tmp_path: Path, m
             umask=0o022,
             cancel_event=ev_sym,
         )
-    assert (dest_sym / "pkg" / "l1").is_symlink()
+    assert sym_calls == 1
+    assert not (dest_sym / "pkg" / "l1").is_symlink()
     assert not (dest_sym / "pkg" / "l2").is_symlink()
 
 

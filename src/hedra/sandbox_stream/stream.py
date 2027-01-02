@@ -71,9 +71,14 @@ _TTY_READ_AHEAD_BYTES = 16 << 20
 _TTY_CHUNK_OVERHEAD = 64
 
 # Tar streaming helper scripts for cp_to / cp_from.
-_UPLOAD_SCRIPT = 'if [ -d "$1" ]; then cd -- "$1" && echo dir; else cd -- "$2" && echo new; fi && exec tar -xf -'
+_UPLOAD_SCRIPT = (
+    'if [ -n "${3:-}" ]; then mode="$3"; elif [ -d "$1" ]; then mode=dir; else mode=new; fi && '
+    'if [ "$mode" = dir ]; then cd -- "$1"; else cd -- "$2"; fi && '
+    'echo "$mode" && exec tar -xf -'
+)
 _UPLOAD_SCRIPT_GZ = (
-    'if [ -d "$1" ]; then cd -- "$1" && mode=dir; else cd -- "$2" && mode=new; fi && '
+    'if [ -n "${3:-}" ]; then mode="$3"; elif [ -d "$1" ]; then mode=dir; else mode=new; fi && '
+    'if [ "$mode" = dir ]; then cd -- "$1"; else cd -- "$2"; fi && '
     'if command -v gzip >/dev/null 2>&1; then echo "${mode}:gz" && exec tar -xzf -; '
     'else echo "${mode}:raw" && exec tar -xf -; fi'
 )
@@ -638,11 +643,14 @@ class AsyncTTYSession:
             if self._client_deadline is not None:
                 mint_remaining = self._client_deadline - time.monotonic()
                 if mint_remaining <= 0:
-                    get_session_coro.close()
+                    if inspect.iscoroutine(get_session_coro):
+                        get_session_coro.close()
+                    elif isinstance(get_session_coro, asyncio.Future) and not get_session_coro.done():
+                        get_session_coro.cancel()
                     self._timed_out = True
                     self._exit_code = 124
                     return False
-                mint_task: asyncio.Task[tuple[Any, Any]] = asyncio.create_task(get_session_coro)
+                mint_task: asyncio.Future[tuple[Any, Any]] = asyncio.ensure_future(get_session_coro)
                 try:
                     done, _ = await asyncio.wait({mint_task}, timeout=mint_remaining)
                 except BaseException:
@@ -1984,7 +1992,7 @@ def _extract_tar(
                 _rollback_symlink(link_target, created_stat, backup_path)
                 if backup_path is not None:
                     stashed_backups.discard(backup_path)
-        except SandboxStreamError:
+        except BaseException:
             for link_target, created_stat, backup_path, _member_name, _linkname in reversed(created_links):
                 _rollback_symlink(link_target, created_stat, backup_path)
                 if backup_path is not None:
@@ -2497,8 +2505,11 @@ class AsyncSandboxStream:
         remote_path: str,
         *,
         compress: bool = True,
+        _resolved_mode: str | None = None,
     ) -> None:
         """Stream a local file or directory into ``remote_path`` inside the sandbox."""
+        if _resolved_mode is not None and _resolved_mode not in ("dir", "new"):
+            raise ValueError(f"invalid _resolved_mode: {_resolved_mode!r}")
         local_str = os.fspath(local_path)
         abs_local = os.path.abspath(local_str)
         if os.path.dirname(abs_local) == abs_local:
@@ -2616,9 +2627,12 @@ class AsyncSandboxStream:
         result: ExecResult | None = None
         exec_err: SandboxStreamError | None = None
         upload_script = _UPLOAD_SCRIPT_GZ if compress else _UPLOAD_SCRIPT
+        upload_argv = ["sh", "-c", upload_script, "cp", remote_path, parent_remote]
+        if _resolved_mode is not None:
+            upload_argv.append(_resolved_mode)
         try:
             result = await self.exec(
-                ["sh", "-c", upload_script, "cp", remote_path, parent_remote],
+                upload_argv,
                 stdin=stdin_chunks(),
                 on_stdout=on_stdout,
                 on_stderr=stderr.write,

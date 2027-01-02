@@ -846,6 +846,8 @@ async def test_async_hedra_sandbox_stream_fallback_and_generated_hook(
 
     async def ok_handler(request_iterator: Any, context: Any) -> AsyncIterator[Any]:
         first = await request_iterator.__anext__()
+        async for _ in request_iterator:
+            pass
         yield session_pb2.ExecServerFrame(
             data=session_pb2.ExecData(
                 stream=session_pb2.STREAM_STDOUT,
