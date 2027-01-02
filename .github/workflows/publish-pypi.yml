@@ -39,7 +39,9 @@ concurrency:
   # the property this group exists for -- two runs for the SAME version cannot
   # interleave their `poetry version` writes over one checkout -- while letting
   # distinct versions queue independently.
-  group: publish-pypi-${{ github.event.release.tag_name || inputs.version }}
+  # Both triggers must land in the same group: release runs key on the tag
+  # (`vX.Y.Z`), so manual runs key on `v<version>`, the only tag they may use.
+  group: publish-pypi-${{ github.event.release.tag_name || format('v{0}', inputs.version) }}
   cancel-in-progress: false
 
 permissions: {}
