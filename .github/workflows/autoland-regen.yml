@@ -268,7 +268,17 @@ jobs:
           trusted=(); refused=0
           for row in "${queue[@]}"; do
             IFS=$'\t' read -r row_pr row_ref <<<"$row"
-            git fetch origin "+refs/heads/${row_ref}:refs/remotes/origin/${row_ref}"
+            if ! git fetch origin "+refs/heads/${row_ref}:refs/remotes/origin/${row_ref}"; then
+              # Closed (and its branch deleted) since the listing: nothing to
+              # land or withdraw, so don't fail the run over it.
+              if [[ "$(retry gh api "repos/${REPO}/pulls/${row_pr}" --jq .state)" == "closed" ]]; then
+                echo "#${row_pr} was closed during this run; skipping it."
+                unset "unsettled[$row_pr]"
+                continue
+              fi
+              echo "::error::PR #${row_pr}: could not fetch ${row_ref}; refusing to rank or close anything this run."
+              exit 1
+            fi
             row_sha="$(git rev-parse --verify "refs/remotes/origin/${row_ref}^{commit}")"
             rc=0
             reason="$(check_provenance "$row_pr" "$row_sha")" || rc=$?
