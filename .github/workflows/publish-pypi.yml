@@ -3,7 +3,7 @@ name: publish-pypi
 # at the version of the release tag that triggered it. The tag, not pyproject.toml,
 # is the source of truth: `poetry version` stamps it before the build.
 #
-# Authenticates with the PYPI_TOKEN / HEDRA_PYPI_TOKEN secret when set, else with
+# Authenticates with the `pypi` environment's PYPI_TOKEN secret when set, else with
 # PyPI Trusted Publishing (OIDC).
 #
 # Publishes only from a `v<version>` tag: a manual run must be dispatched from the
@@ -15,8 +15,10 @@ name: publish-pypi
 # fixed by a re-run. If nothing is on PyPI yet: cancel the old run if it is still
 # waiting and never re-run it, delete the GitHub Release and tag, branch from the
 # released commit (main may have moved on), land the fix there and on main, then
-# re-release from that branch. If PyPI already has files of this version, release a
-# new version instead. If the upload only stopped part-way (wheel on PyPI, sdist
+# re-release from that branch (fern-config release-sdks.yml with `groups=python`,
+# `dry_run=false`, `tag_only=true` and `target_branch=<branch>`). If PyPI already
+# has files of this version, release a new version instead. If the upload only
+# stopped part-way (wheel on PyPI, sdist
 # not), re-running the failed jobs, or a fresh run on the same tag, finishes it
 # (`skip-existing`; the build is reproducible).
 on:
@@ -259,7 +261,7 @@ jobs:
             published="$(jq -r --arg n "$name" '.urls[] | select(.filename == $n) | .digests.sha256' pypi.json)"
             [ -n "$published" ] || continue
             if [ "$published" != "$(sha256sum "$f" | cut -d' ' -f1)" ]; then
-              echo "::error::${name} is already on PyPI with different contents. If PyPI already has both files of ${VERSION}, there is nothing to do. Otherwise re-run the failed jobs of the run that uploaded it, or release a new version."
+              echo "::error::${name} is already on PyPI with different contents. If the tag was moved to new code, release a new version. Otherwise, if PyPI lacks a file of ${VERSION}, re-run the failed jobs of the run that uploaded this one."
               exit 1
             fi
           done
@@ -280,9 +282,11 @@ jobs:
           TAG: ${{ needs.require-release-tag.outputs.tag }}
         run: |
           set -euo pipefail
-          if ! err="$(gh release view "$TAG" --repo "$REPO" 2>&1 >/dev/null)"; then
-            if [ "$EVENT" = "workflow_dispatch" ] && [[ "$err" == *"release not found"* ]]; then
-              echo "::notice::No GitHub Release ${TAG} exists; skipping asset upload."
+          # Not `gh release view`: it also finds drafts, and reports a server
+          # error as "release not found".
+          if ! err="$(gh api --silent "repos/${REPO}/releases/tags/${TAG}" 2>&1)"; then
+            if [ "$EVENT" = "workflow_dispatch" ] && [[ "$err" == *"(HTTP 404)"* ]]; then
+              echo "::notice::No published GitHub Release ${TAG} exists; skipping asset upload."
               exit 0
             fi
             echo "::error::Could not look up GitHub Release ${TAG}: ${err}"
@@ -296,7 +300,6 @@ jobs:
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
-          # Accept either secret name (the Stainless workflow used HEDRA_PYPI_TOKEN).
-          password: ${{ secrets.PYPI_TOKEN || secrets.HEDRA_PYPI_TOKEN }}
+          password: ${{ secrets.PYPI_TOKEN }}
           packages-dir: dist/
           skip-existing: true
