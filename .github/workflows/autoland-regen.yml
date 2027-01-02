@@ -77,11 +77,98 @@ jobs:
           REPO: ${{ github.repository }}
           FERN_BOT_ID: "115122769"
           WEB_FLOW_ID: "19864447"
+          EVENT_PR: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
 
+          # Run "$@" up to three times, printing only the successful attempt's
+          # output so a retried paginated read cannot duplicate rows. Each
+          # attempt is time-limited: a hung call is what runs a job out of time.
+          retry() {
+            local i out
+            for i in 1 2 3; do
+              if out="$(timeout 60 "$@")"; then
+                if [[ -n "$out" ]]; then printf '%s\n' "$out"; fi
+                return 0
+              fi
+              if [[ $i -lt 3 ]]; then sleep $((i * 5)); fi
+            done
+            return 1
+          }
+
+          # Withdraw anything an earlier run granted: auto-merge and this App's
+          # approvals survive a later push, so merely skipping is not enough.
+          # Every step is attempted whatever happened to the others; any that
+          # still fails after retries makes this return 1.
+          withdraw() {  # $1 = PR, $2 = reason, $3 = "comment" to tell the PR why
+            local marker="<!-- autoland-untrusted-commits -->" failed=0 enabled_by reviews id comments
+            echo "::error::PR #$1: $2 -- withdrawing this App's auto-merge and approval."
+            if enabled_by="$(retry gh pr view "$1" --repo "$REPO" --json autoMergeRequest --jq '.autoMergeRequest.enabledBy.login // ""')"; then
+              # Only this App's auto-merge (gh prints a bot as app/<slug>): a
+              # maintainer may have reviewed the PR and enabled it themselves.
+              if [[ "$enabled_by" =~ ^(app/)?${APP_SLUG}(\[bot\])?$ ]]; then
+                retry gh pr merge --disable-auto "$1" --repo "$REPO" || failed=1
+              fi
+            else
+              # Unknown who enabled it: turning off a maintainer's is the safe mistake.
+              retry gh pr merge --disable-auto "$1" --repo "$REPO" || failed=1
+            fi
+            if [[ -z "${app_bot_id:-}" ]]; then
+              failed=1
+            elif reviews="$(retry gh api "repos/${REPO}/pulls/$1/reviews" --paginate \
+                  --jq ".[] | select(.user.id == ${app_bot_id} and .state == \"APPROVED\") | .id")"; then
+              for id in $reviews; do
+                retry gh api -X PUT "repos/${REPO}/pulls/$1/reviews/${id}/dismissals" \
+                  -f event=DISMISS -f message="Autoland withdrew this approval: $2." >/dev/null || failed=1
+              done
+            else
+              failed=1
+            fi
+            if [[ "${3:-}" == comment ]]; then
+              if comments="$(retry gh pr view "$1" --repo "$REPO" --json comments --jq '.comments[].body')"; then
+                if ! grep -qF "$marker" <<<"$comments"; then
+                  # Not retried: a call that posted but then errored would post twice.
+                  gh pr comment "$1" --repo "$REPO" --body "${marker}
+          Autoland: $2. Only GitHub-signed Fern or App commits and this workflow's own merges of \`main\` are autolanded, so this PR needs a human review." || failed=1
+                fi
+              else
+                failed=1
+              fi
+            fi
+            if [[ $failed -ne 0 ]]; then
+              echo "::error::PR #$1: could not withdraw everything; check its auto-merge and approvals by hand."
+            fi
+            return "$failed"
+          }
+
+          # From the first API call on, a run that fails, is cancelled or times
+          # out withdraws from every PR not yet dealt with: an approval or
+          # auto-merge left by an earlier run would otherwise still land it. A
+          # genuine PR is armed again by its next run. The PR that started a
+          # PR-event run is covered from the start; the queue joins once listed.
+          # Deliberate exits go through `finish`, so any other way out counts
+          # as a failure.
+          declare -A unsettled=()
+          if [[ -n "${EVENT_PR:-}" ]]; then unsettled["$EVENT_PR"]=1; fi
+          finished=0
+          finish() { finished=1; exit "$1"; }
+          on_exit() {
+            local rc=$? p
+            trap - EXIT
+            if [[ $rc -ne 0 || $finished -ne 1 ]]; then
+              for p in "${!unsettled[@]}"; do
+                withdraw "$p" "this autoland run failed before it finished checking the PR" || true
+              done
+              if [[ $rc -eq 0 ]]; then rc=1; fi
+            fi
+            exit "$rc"
+          }
+          trap on_exit EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+
           git config user.name "${APP_SLUG}[bot]"
-          app_bot_id="$(gh api "/users/${APP_SLUG}[bot]" --jq .id)"
+          app_bot_id="$(retry gh api "/users/${APP_SLUG}[bot]" --jq .id)"
           git config user.email "${app_bot_id}+${APP_SLUG}[bot]@users.noreply.github.com"
 
           # Classify a PR by the version its manifest carries at the PR head:
@@ -92,7 +179,7 @@ jobs:
           classify() {  # $1 = head sha -> echoes "release" or "regen"
             local sha="$1" m body v
             for m in pyproject.toml package.json Cargo.toml; do
-              body="$(gh api "repos/${REPO}/contents/${m}?ref=${sha}" --jq .content 2>/dev/null | base64 -d)" || continue
+              body="$(git show "${sha}:${m}" 2>/dev/null)" || continue
               if [[ -z "$body" ]]; then continue; fi
               if [[ "$m" == "package.json" ]]; then
                 v="$(printf '%s' "$body" | jq -r '.version // empty')"
@@ -105,20 +192,6 @@ jobs:
                 *)     echo release ;;
               esac
               return 0
-            done
-            return 1
-          }
-
-          # Run "$@" up to three times, printing only the successful attempt's
-          # output so a retried paginated read cannot duplicate rows.
-          retry() {
-            local i out
-            for i in 1 2 3; do
-              if out="$("$@")"; then
-                if [[ -n "$out" ]]; then printf '%s\n' "$out"; fi
-                return 0
-              fi
-              if [[ $i -lt 3 ]]; then sleep $((i * 5)); fi
             done
             return 1
           }
@@ -148,22 +221,37 @@ jobs:
           #     check is what proves the merge smuggled nothing in.
           # The commit list comes from local history (what would actually
           # land); the API only supplies identities and signatures for it.
-          # Returns 1 for a commit of unknown provenance, 2 when the check
-          # could not be completed (an API or git error, a mid-run force-push,
-          # or a PR past the API's 250-commit listing limit).
+          # Returns 1 for a commit of unknown provenance or a PR past the API's
+          # 250-commit listing limit (permanent, so refused rather than left to
+          # block the queue), 2 when the check could not be completed (an API
+          # or git error, a mid-run force-push).
+          list_commits() {  # $1 = PR -> "sha author-id committer-id verified" per commit
+            retry gh api "repos/${REPO}/pulls/$1/commits?per_page=100" --paginate \
+              --jq '.[] | "\(.sha) \(.author.id // 0) \(.committer.id // 0) \(.commit.verification.verified)"'
+          }
           check_provenance() {  # $1 = PR, $2 = head sha; echoes a reason on failure
-            local meta commits c line aid cid ver mt p
+            local meta commits c line aid cid ver mt p relisted=0
             local -a parents
-            meta="$(retry gh api "repos/${REPO}/pulls/$1/commits?per_page=100" --paginate \
-              --jq '.[] | "\(.sha) \(.author.id // 0) \(.committer.id // 0) \(.commit.verification.verified)"')" || {
-              echo "could not list its commits"; return 2; }
             commits="$(git rev-list "${MAIN}..$2")" || { echo "could not list its history"; return 2; }
             if [[ -z "$commits" ]]; then
               if git merge-base --is-ancestor "$2" "$MAIN"; then return 0; fi
               echo "its history came back empty"; return 2
             fi
+            if [[ "$(wc -l <<<"$commits")" -gt 250 ]]; then
+              echo "it has more than the 250 commits GitHub can list, so its provenance cannot be checked"
+              return 1
+            fi
+            meta="$(list_commits "$1")" || { echo "could not list its commits"; return 2; }
             while read -r c; do
-              line="$(grep -m1 "^${c} " <<<"$meta")" || { echo "commit ${c} is not in the PR's commit list"; return 2; }
+              if ! line="$(grep -m1 "^${c} " <<<"$meta")"; then
+                # Right after a push the API's list can lag the branch.
+                if [[ $relisted -eq 0 ]]; then
+                  relisted=1
+                  sleep 10
+                  meta="$(list_commits "$1")" || { echo "could not list its commits"; return 2; }
+                fi
+                line="$(grep -m1 "^${c} " <<<"$meta")" || { echo "commit ${c} is not in the PR's commit list"; return 2; }
+              fi
               read -r _ aid cid ver <<<"$line"
               p="$(git rev-list --parents -n1 "$c")" || { echo "could not read the parents of ${c}"; return 2; }
               read -r -a parents <<<"$p"
@@ -183,52 +271,10 @@ jobs:
             done <<<"$commits"
           }
 
-          # Withdraw anything an earlier run granted: auto-merge and this App's
-          # approvals survive a later push, so merely skipping is not enough.
-          # Every step is attempted whatever happened to the others; any that
-          # still fails after retries makes this return 1.
-          withdraw() {  # $1 = PR, $2 = reason, $3 = "comment" to tell the PR why
-            local marker="<!-- autoland-untrusted-commits -->" failed=0 enabled_by reviews id comments
-            echo "::error::PR #$1: $2 -- withdrawing this App's auto-merge and approval."
-            if enabled_by="$(retry gh pr view "$1" --repo "$REPO" --json autoMergeRequest --jq '.autoMergeRequest.enabledBy.login // ""')"; then
-              # Only this App's auto-merge (gh prints a bot as app/<slug>): a
-              # maintainer may have reviewed the PR and enabled it themselves.
-              if [[ "$enabled_by" =~ ^(app/)?${APP_SLUG}(\[bot\])?$ ]]; then
-                retry gh pr merge --disable-auto "$1" --repo "$REPO" || failed=1
-              fi
-            else
-              # Unknown who enabled it: turning off a maintainer's is the safe mistake.
-              retry gh pr merge --disable-auto "$1" --repo "$REPO" || failed=1
-            fi
-            if reviews="$(retry gh api "repos/${REPO}/pulls/$1/reviews" --paginate \
-                  --jq ".[] | select(.user.id == ${app_bot_id} and .state == \"APPROVED\") | .id")"; then
-              for id in $reviews; do
-                retry gh api -X PUT "repos/${REPO}/pulls/$1/reviews/${id}/dismissals" \
-                  -f event=DISMISS -f message="Autoland withdrew this approval: $2." >/dev/null || failed=1
-              done
-            else
-              failed=1
-            fi
-            if [[ "${3:-}" == comment ]]; then
-              if comments="$(retry gh pr view "$1" --repo "$REPO" --json comments --jq '.comments[].body')"; then
-                if ! grep -qF "$marker" <<<"$comments"; then
-                  retry gh pr comment "$1" --repo "$REPO" --body "${marker}
-          Autoland: $2. Only GitHub-signed Fern or App commits and this workflow's own merges of \`main\` are autolanded, so this PR needs a human review." || failed=1
-                fi
-              else
-                failed=1
-              fi
-            fi
-            if [[ $failed -ne 0 ]]; then
-              echo "::error::PR #$1: could not withdraw everything; check its auto-merge and approvals by hand."
-            fi
-            return "$failed"
-          }
-
           # Candidates, oldest first. Listed via the REST API rather than
           # `gh pr list --json author`, which exposes only login/is_bot -- the
           # authoritative gate is the immutable numeric account ID.
-          listing="$(gh api "repos/${REPO}/pulls?state=open&per_page=100" \
+          listing="$(retry gh api "repos/${REPO}/pulls?state=open&per_page=100" \
             --jq "[ .[]
                     | select(.user.id == ${FERN_BOT_ID})
                     | select(.head.ref | startswith(\"fern-bot/\"))
@@ -240,35 +286,18 @@ jobs:
 
           if [[ "${#queue[@]}" -eq 0 ]]; then
             echo "No open regeneration PRs."
-            exit 0
+            finish 0
           fi
-
-          # From here on, any run that fails or refuses withdraws from every
-          # queued PR not yet dealt with: an approval or auto-merge left by an
-          # earlier run would otherwise still land it. A genuine PR is armed
-          # again by its next run.
-          declare -A unsettled=()
           for row in "${queue[@]}"; do unsettled["${row%%$'\t'*}"]=1; done
-          on_exit() {
-            local rc=$? p
-            trap - EXIT
-            if [[ $rc -ne 0 ]]; then
-              for p in "${!unsettled[@]}"; do
-                withdraw "$p" "this autoland run failed before it finished checking the PR" || true
-              done
-            fi
-            exit "$rc"
-          }
-          trap on_exit EXIT
 
           # Check every PR before ranking, so one that is about to be refused
           # can neither close genuine ones nor take the head of the queue.
           # Each row keeps the head commit that was checked.
-          git fetch origin "+refs/heads/main:${MAIN}"
+          retry git fetch origin "+refs/heads/main:${MAIN}"
           trusted=(); refused=0
           for row in "${queue[@]}"; do
             IFS=$'\t' read -r row_pr row_ref <<<"$row"
-            if ! git fetch origin "+refs/heads/${row_ref}:refs/remotes/origin/${row_ref}"; then
+            if ! retry git fetch origin "+refs/heads/${row_ref}:refs/remotes/origin/${row_ref}"; then
               # Closed (and its branch deleted) since the listing: nothing to
               # land or withdraw, so don't fail the run over it.
               if [[ "$(retry gh api "repos/${REPO}/pulls/${row_pr}" --jq .state)" == "closed" ]]; then
@@ -296,6 +325,11 @@ jobs:
                 rc=3; reason="it edits .fernignore"
               fi
             fi
+            # A refused release no longer outranks anything, so say that
+            # regenerations keep landing ahead of it.
+            if [[ $rc -ne 0 && "$(classify "$row_sha" || true)" == "release" ]]; then
+              reason="${reason}; it is a release, and regenerations keep landing until it is merged or closed"
+            fi
             if [[ $rc -eq 0 ]]; then
               trusted+=("${row_pr}"$'\t'"${row_ref}"$'\t'"${row_sha}")
             elif [[ $rc -eq 3 ]]; then
@@ -314,7 +348,7 @@ jobs:
 
           if [[ "${#trusted[@]}" -eq 0 ]]; then
             echo "No regeneration PR passed the provenance check."
-            exit "$refused"
+            finish "$refused"
           fi
 
           # Rank: a release PR outranks every regeneration PR regardless of age,
@@ -344,7 +378,7 @@ jobs:
               row_pr="$(cut -f1 <<<"$row")"
               if [[ "$row_pr" == "$head_pr" ]]; then continue; fi
               echo "Closing #${row_pr}: SDK release #${head_pr} takes priority."
-              gh pr close "$row_pr" --repo "$REPO" \
+              retry gh pr close "$row_pr" --repo "$REPO" \
                 --comment "Closed: SDK release #${head_pr} is in progress and takes priority. This regeneration will be recreated by the next generation run."
               unset "unsettled[$row_pr]"
             done
@@ -355,7 +389,7 @@ jobs:
               row_pr="$(cut -f1 <<<"$row")"
               if [[ "$row_pr" == "$head_pr" ]]; then continue; fi
               echo "Closing #${row_pr} as superseded."
-              gh pr close "$row_pr" --repo "$REPO" \
+              retry gh pr close "$row_pr" --repo "$REPO" \
                 --comment "Superseded by a newer SDK regeneration."
               unset "unsettled[$row_pr]"
             done
@@ -388,19 +422,20 @@ jobs:
               git merge --abort || true
               gh pr comment "$pr" --repo "$REPO" \
                 --body "Autoland: merging \`main\` into this branch could not auto-resolve. Leaving this for a human."
-              exit "$refused"
+              finish "$refused"
             fi
             if git diff --quiet "$MAIN"; then
-              gh pr close "$pr" --repo "$REPO" \
+              retry gh pr close "$pr" --repo "$REPO" \
                 --comment "Superseded: this regeneration is already on \`main\`."
-              exit "$refused"
+              finish "$refused"
             fi
+            merged="$(git rev-parse --verify "HEAD^{commit}")"
             git push --force-with-lease="refs/heads/${head_ref}:${verified_head}" \
-              origin "HEAD:refs/heads/${head_ref}"
+              origin "${merged}:refs/heads/${head_ref}"
             # Arm nothing here: GitHub may still report the old head, and the
             # synchronize run this push starts re-checks and arms the new one.
             echo "#${pr} has main merged in and was pushed; the next run arms it."
-            exit "$refused"
+            finish "$refused"
           fi
 
           # Land regeneration PRs with a MERGE COMMIT, not a squash (ENG-10280).
@@ -445,7 +480,8 @@ jobs:
           # Subject only on the merge path. The squash fallback already matches
           # the detector through the author clause, and prefixing it would drop
           # it out of the `!KQl` generation scan it currently appears in.
-          if [[ "$(gh api "repos/${REPO}" --jq '.allow_merge_commit')" == "true" ]]; then
+          allow_merge="$(retry gh api "repos/${REPO}" --jq '.allow_merge_commit')"
+          if [[ "$allow_merge" == "true" ]]; then
             strategy="--merge"
             subject_args=(-t "[fern-replay] SDK regeneration (#${pr})")
           else
@@ -459,7 +495,8 @@ jobs:
           # reliably. enablePullRequestAutoMerge refuses ("unstable status") on a
           # PR with nothing left to wait for, which is what a post-approval call
           # would often hit.
-          if [[ "$(gh pr view "$pr" --repo "$REPO" --json autoMergeRequest --jq '.autoMergeRequest != null')" != "true" ]]; then
+          armed="$(retry gh pr view "$pr" --repo "$REPO" --json autoMergeRequest --jq '.autoMergeRequest != null')"
+          if [[ "$armed" != "true" ]]; then
             set +e
             out="$(gh pr merge --auto "$strategy" ${subject_args[@]+"${subject_args[@]}"} --match-head-commit "$verified_head" "$pr" --repo "$REPO" 2>&1)"; rc=$?
             set -e
@@ -477,11 +514,15 @@ jobs:
           fi
 
           # Approve exactly the commit that was checked. If the head moved since,
-          # that push started a fresh run which re-checks provenance.
-          if [[ "$(gh pr view "$pr" --repo "$REPO" --json headRefOid --jq .headRefOid)" != "$verified_head" ]]; then
+          # that push started a fresh run which re-checks provenance. Read into
+          # variables so a failed read ends the run red instead of looking like
+          # a moved head.
+          cur_head="$(retry gh pr view "$pr" --repo "$REPO" --json headRefOid --jq .headRefOid)"
+          decision="$(retry gh pr view "$pr" --repo "$REPO" --json reviewDecision --jq .reviewDecision)"
+          if [[ "$cur_head" != "$verified_head" ]]; then
             echo "#${pr} head moved past ${verified_head}; leaving approval to the next run."
-          elif [[ "$(gh pr view "$pr" --repo "$REPO" --json reviewDecision --jq .reviewDecision)" != "APPROVED" ]]; then
-            gh api -X POST "repos/${REPO}/pulls/${pr}/reviews" \
+          elif [[ "$decision" != "APPROVED" ]]; then
+            retry gh api -X POST "repos/${REPO}/pulls/${pr}/reviews" \
               -f commit_id="$verified_head" -f event=APPROVE >/dev/null
           else
             echo "Already approved."
@@ -490,4 +531,4 @@ jobs:
           echo "::endgroup::"
           unsettled=()
           # Still red if another queued PR was refused above.
-          exit "$refused"
+          finish "$refused"
