@@ -81,6 +81,26 @@ jobs:
         run: |
           set -euo pipefail
 
+          # GitHub cancels a run by signalling only this shell, and a shell runs
+          # no trap while a command is in the foreground, so the cleanup below
+          # would wait out the call in flight and be killed first. Run the
+          # script as a worker in its own process group instead: this shell
+          # only waits, which a signal does interrupt, and passes the signal to
+          # the whole group, so the call in flight dies and the worker's
+          # cleanup runs at once.
+          if [[ -z "${AUTOLAND_WORKER:-}" ]]; then
+            set -m
+            AUTOLAND_WORKER=1 bash "$0" &
+            worker=$!
+            set +m
+            trap 'kill -TERM -- "-${worker}" 2>/dev/null || true' INT TERM
+            while true; do
+              rc=0
+              wait "$worker" || rc=$?
+              if ! kill -0 "$worker" 2>/dev/null; then exit "$rc"; fi
+            done
+          fi
+
           # Run "$@" up to three times, printing only the successful attempt's
           # output so a retried paginated read cannot duplicate rows. Each
           # attempt is time-limited: a hung call is what runs a job out of time.
