@@ -750,9 +750,17 @@ def test_extract_tar_rate_limits_skipped_symlink_warnings_and_docs_explain_behav
     assert len(summary) == 1
     assert len(caplog.records) == 6
 
-    for method in (AsyncSandbox.cp_from, SyncSandbox.cp_from, AsyncSandboxStream.cp_from):
+    for method in (
+        AsyncSandbox.cp_from,
+        SyncSandbox.cp_from,
+        AsyncSandboxStream.cp_from,
+        AsyncSandbox.download,
+        SyncSandbox.download,
+    ):
         doc = " ".join((method.__doc__ or "").split())
         assert "absolute" in doc
+        assert ".." in doc
+        assert "after a path name" in doc
         assert "4096" in doc
         assert "parent directory" in doc
 
@@ -4498,7 +4506,7 @@ def test_extract_tar_iterative_symlink_rollback_drops_transitively_escaping_link
     def build_tar(tf: tarfile.TarFile) -> None:
         for member_name, linkname in (
             ("pkg/z", "deep/er"),
-            ("pkg/u", "z/../.."),
+            ("pkg/u", os.path.realpath(pkg_dir / "deep")),
             ("pkg/l", "u"),
             ("pkg/m", "l/pkg/ok"),
         ):
@@ -4725,7 +4733,7 @@ def test_extract_tar_multi_copy_refuses_dotdot_after_non_directory_symlink_compo
     assert not (pkg_dir / "m").exists()
     assert not (pkg_dir / "m").is_symlink()
     assert any(
-        "skipping unsafe symlink" in r.message and "pkg/m" in r.message and "not a directory" in r.message
+        "skipping unsafe symlink" in r.message and "pkg/m" in r.message and "has '..' after a name" in r.message
         for r in caplog.records
     )
 
@@ -4738,7 +4746,8 @@ def test_extract_tar_multi_copy_refuses_dotdot_after_non_directory_symlink_compo
     assert not (pkg_dir / "m").exists()
     assert not (pkg_dir / "m").is_symlink()
 
-    # When d/realdir IS a real directory on disk, '..' after it remains allowed.
+    # Even when d/realdir IS a real directory on disk, '..' after a name is skipped;
+    # leading '..' components remain allowed.
     dest_real = tmp_path / "real_dir_dotdot"
     dest_real.mkdir()
 
@@ -4754,6 +4763,10 @@ def test_extract_tar_multi_copy_refuses_dotdot_after_non_directory_symlink_compo
         sym.type = tarfile.SYMTYPE
         sym.linkname = "d/realdir/../ok.txt"
         tf.addfile(sym)
+        leading = tarfile.TarInfo("pkg/d/realdir/leading")
+        leading.type = tarfile.SYMTYPE
+        leading.linkname = "../ok.txt"
+        tf.addfile(leading)
 
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.stream"):
@@ -4764,9 +4777,14 @@ def test_extract_tar_multi_copy_refuses_dotdot_after_non_directory_symlink_compo
             "pkg",
             umask=0o022,
         )
-    assert (dest_real / "pkg" / "safe").is_symlink()
-    assert (dest_real / "pkg" / "safe").read_bytes() == b"safe"
-    assert caplog.records == []
+    assert not (dest_real / "pkg" / "safe").exists()
+    assert not (dest_real / "pkg" / "safe").is_symlink()
+    assert any(
+        "skipping unsafe symlink" in r.message and "pkg/safe" in r.message and "has '..' after a name" in r.message
+        for r in caplog.records
+    )
+    assert (dest_real / "pkg" / "d" / "realdir" / "leading").is_symlink()
+    assert (dest_real / "pkg" / "d" / "realdir" / "leading").read_bytes() == b"safe"
 
 
 def test_extract_tar_fails_closed_on_unreadable_directory_component(
@@ -4944,6 +4962,7 @@ def test_rollback_symlink_raises_when_restore_and_unlink_both_fail(
     assert unlink_failed is True
     assert exc_info.value.code == "internal"
     assert "failed to remove unsafe symlink" in exc_info.value.message
+    assert "delete the listed symlink(s) before copying again" in exc_info.value.message
     assert str(escape_path) in exc_info.value.message
     # Unsafe symlink remained on disk (because unlink failed), backup was preserved, and keep was rolled back.
     assert escape_path.is_symlink()
@@ -4984,5 +5003,353 @@ def test_rollback_symlink_raises_when_restore_and_unlink_both_fail(
     assert mutated2 is True
     assert exc_info2.value.code == "internal"
     assert "failed to remove unsafe symlink" in exc_info2.value.message
+    assert "delete the listed symlink(s) before copying again" in exc_info2.value.message
     assert str(escape2_path) in exc_info2.value.message
     assert escape2_path.is_symlink()
+
+
+def test_extract_tar_refuses_dotdot_after_real_dir_replaced_by_symlink(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Copy 1 refuses c/m -> ../a/b/../secret even when a/b is a real dir, preventing escape if a/b is later replaced."""
+    dest = tmp_path / "deleted_real_dir"
+    dest.mkdir()
+    (dest / "secret").write_bytes(b"outside-secret")
+
+    def build_copy1(tf: tarfile.TarFile) -> None:
+        for dname in ("pkg/a", "pkg/a/b", "pkg/c"):
+            d = tarfile.TarInfo(dname)
+            d.type = tarfile.DIRTYPE
+            d.mode = 0o755
+            tf.addfile(d)
+        ok = tarfile.TarInfo("pkg/ok.txt")
+        ok.size = 2
+        tf.addfile(ok, io.BytesIO(b"ok"))
+        m = tarfile.TarInfo("pkg/c/m")
+        m.type = tarfile.SYMTYPE
+        m.linkname = "../a/b/../secret"
+        tf.addfile(m)
+        safe = tarfile.TarInfo("pkg/c/ok")
+        safe.type = tarfile.SYMTYPE
+        safe.linkname = "../ok.txt"
+        tf.addfile(safe)
+
+    def build_copy2(tf: tarfile.TarFile) -> None:
+        ab = tarfile.TarInfo("pkg/a/b")
+        ab.type = tarfile.SYMTYPE
+        ab.linkname = ".."
+        tf.addfile(ab)
+
+    with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.stream"):
+        _extract_tar(_make_queue_reader(_make_tar_bytes(build_copy1)), str(dest), "pkg", "pkg", umask=0o022)
+
+    pkg_dir = dest / "pkg"
+    assert not (pkg_dir / "c" / "m").exists()
+    assert not (pkg_dir / "c" / "m").is_symlink()
+    assert (pkg_dir / "c" / "ok").is_symlink()
+    assert (pkg_dir / "c" / "ok").read_bytes() == b"ok"
+    assert any(
+        "skipping unsafe symlink" in r.message and "pkg/c/m" in r.message and "has '..' after a name" in r.message
+        for r in caplog.records
+    )
+
+    # User deletes real directory a/b, then copy 2 replaces a/b with a '..' symlink.
+    (pkg_dir / "a" / "b").rmdir()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.stream"):
+        _extract_tar(_make_queue_reader(_make_tar_bytes(build_copy2)), str(dest), "pkg", "pkg", umask=0o022)
+
+    assert (pkg_dir / "a" / "b").is_symlink()
+    assert os.readlink(pkg_dir / "a" / "b") == ".."
+    assert not (pkg_dir / "c" / "m").exists()
+    assert not (pkg_dir / "c" / "m").is_symlink()
+    assert (pkg_dir / "c" / "ok").read_bytes() == b"ok"
+
+
+def test_extract_tar_refuses_dotdot_inside_existing_user_symlink(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Copy 1 refuses m -> u/secret when pre-existing user symlink u -> d/x/.. has '..' after a name."""
+    dest = tmp_path / "user_symlink_dotdot"
+    pkg_dir = dest / "pkg"
+    pkg_dir.mkdir(parents=True)
+    (dest / "secret").write_bytes(b"outside-secret")
+    os.symlink("d/x/..", pkg_dir / "u")
+
+    def build_copy1(tf: tarfile.TarFile) -> None:
+        ok = tarfile.TarInfo("pkg/ok.txt")
+        ok.size = 2
+        tf.addfile(ok, io.BytesIO(b"ok"))
+        m = tarfile.TarInfo("pkg/m")
+        m.type = tarfile.SYMTYPE
+        m.linkname = "u/secret"
+        tf.addfile(m)
+
+    def build_copy2(tf: tarfile.TarFile) -> None:
+        d = tarfile.TarInfo("pkg/d")
+        d.type = tarfile.DIRTYPE
+        d.mode = 0o755
+        tf.addfile(d)
+        dx = tarfile.TarInfo("pkg/d/x")
+        dx.type = tarfile.SYMTYPE
+        dx.linkname = ".."
+        tf.addfile(dx)
+
+    with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.stream"):
+        _extract_tar(_make_queue_reader(_make_tar_bytes(build_copy1)), str(dest), "pkg", "pkg", umask=0o022)
+
+    assert (pkg_dir / "ok.txt").read_bytes() == b"ok"
+    assert not (pkg_dir / "m").exists()
+    assert not (pkg_dir / "m").is_symlink()
+    assert (pkg_dir / "u").is_symlink()
+    assert os.readlink(pkg_dir / "u") == "d/x/.."
+    assert any(
+        "skipping unsafe symlink" in r.message and "pkg/m" in r.message and "has '..' after a name" in r.message
+        for r in caplog.records
+    )
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.stream"):
+        _extract_tar(_make_queue_reader(_make_tar_bytes(build_copy2)), str(dest), "pkg", "pkg", umask=0o022)
+
+    assert (pkg_dir / "d" / "x").is_symlink()
+    assert os.readlink(pkg_dir / "d" / "x") == ".."
+    assert not (pkg_dir / "m").exists()
+    assert not (pkg_dir / "m").is_symlink()
+
+
+def test_extract_tar_post_creation_recheck_refuses_unreadable_dir_behind_user_symlink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Post-creation safety check catches an unreadable mode-0 dir behind a user symlink even when realpath stops early."""
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    (outside_dir / "secret").write_bytes(b"host-secret")
+
+    dest = tmp_path / "unreadable_behind_user_link"
+    pkg_dir = dest / "pkg"
+    lock_dir = pkg_dir / "lock"
+    lock_dir.mkdir(parents=True)
+    os.symlink(str(outside_dir), lock_dir / "l")
+    os.symlink("lock", pkg_dir / "k")
+
+    def build_tar(tf: tarfile.TarFile) -> None:
+        lock = tarfile.TarInfo("pkg/lock")
+        lock.type = tarfile.DIRTYPE
+        lock.mode = 0o755
+        tf.addfile(lock)
+        ok = tarfile.TarInfo("pkg/ok.txt")
+        ok.size = 2
+        tf.addfile(ok, io.BytesIO(b"ok"))
+        # Refused absolute k hides pre-existing k -> lock in pending_real during pre-check.
+        k = tarfile.TarInfo("pkg/k")
+        k.type = tarfile.SYMTYPE
+        k.linkname = os.path.realpath(pkg_dir / "dummy")
+        tf.addfile(k)
+        m = tarfile.TarInfo("pkg/m")
+        m.type = tarfile.SYMTYPE
+        m.linkname = "k/l/secret"
+        tf.addfile(m)
+        safe = tarfile.TarInfo("pkg/safe")
+        safe.type = tarfile.SYMTYPE
+        safe.linkname = "ok.txt"
+        tf.addfile(safe)
+
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    real_lstat = os.lstat
+
+    try:
+        lock_dir.chmod(0o000)
+        assert stat.S_IMODE(real_lstat(lock_dir).st_mode) == 0o000
+
+        if is_root:
+            locked_prefix = str(lock_dir) + os.sep
+
+            def eacces_when_mode_zero(path: Any, *args: Any, **kwargs: Any) -> Any:
+                p = os.fspath(path)
+                if p.startswith(locked_prefix) and stat.S_IMODE(real_lstat(lock_dir).st_mode) == 0:
+                    raise PermissionError(errno.EACCES, "Permission denied", p)
+                return real_lstat(path, *args, **kwargs)
+
+            monkeypatch.setattr(os, "lstat", eacces_when_mode_zero)
+
+        with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.stream"):
+            _extract_tar(_make_queue_reader(_make_tar_bytes(build_tar)), str(dest), "pkg", "pkg", umask=0o022)
+
+        assert stat.S_IMODE(real_lstat(lock_dir).st_mode) == 0o755
+        assert not (pkg_dir / "m").exists()
+        assert not (pkg_dir / "m").is_symlink()
+        assert (pkg_dir / "k").is_symlink()
+        assert os.readlink(pkg_dir / "k") == "lock"
+        assert (lock_dir / "l").is_symlink()
+        assert os.readlink(lock_dir / "l") == str(outside_dir)
+        assert (pkg_dir / "safe").is_symlink()
+        assert (pkg_dir / "safe").read_bytes() == b"ok"
+        backups = [p for p in pkg_dir.iterdir() if p.name.startswith(".hedra-link-bak.")]
+        assert backups == []
+        warning_messages = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING]
+        assert any("skipping unsafe symlink" in msg and "pkg/k" in msg for msg in warning_messages)
+        assert any("dropping unsafe symlink" in msg and "pkg/m" in msg for msg in warning_messages)
+    finally:
+        monkeypatch.setattr(os, "lstat", real_lstat)
+        if lock_dir.exists():
+            with contextlib.suppress(OSError):
+                lock_dir.chmod(0o755)
+
+
+def test_rollback_symlink_fails_closed_when_readlink_raises_oserror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """If os.readlink fails with a non-ENOENT OSError during rollback, rollback fails closed and raises."""
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+
+    def build_tar(tf: tarfile.TarFile) -> None:
+        for fname, content in (("pkg/target", b"inside"), ("pkg/safe.txt", b"ok")):
+            ti = tarfile.TarInfo(fname)
+            ti.size = len(content)
+            tf.addfile(ti, io.BytesIO(content))
+        for mname, ltarget in (("pkg/keep", "safe.txt"), ("pkg/escape", "target")):
+            sym = tarfile.TarInfo(mname)
+            sym.type = tarfile.SYMTYPE
+            sym.linkname = ltarget
+            tf.addfile(sym)
+
+    archive_bytes = _make_tar_bytes(build_tar)
+    real_realpath = os.path.realpath
+    real_readlink = os.readlink
+
+    # 1. With pre-existing file stashed to backup: EACCES on readlink preserves backup and raises.
+    dest1 = tmp_path / "readlink_fail_with_backup"
+    pkg1 = dest1 / "pkg"
+    pkg1.mkdir(parents=True)
+    escape1 = pkg1 / "escape"
+    keep1 = pkg1 / "keep"
+    target1 = pkg1 / "target"
+    escape1.write_bytes(b"original-user-file")
+    mutated1 = False
+    fail_readlink1 = False
+
+    def racing_realpath1(path: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal mutated1, fail_readlink1
+        if not mutated1 and os.fspath(path) == str(escape1):
+            mutated1 = True
+            target1.unlink()
+            os.symlink(str(outside_dir), str(target1))
+            res = real_realpath(path, *args, **kwargs)
+            fail_readlink1 = True
+            return res
+        return real_realpath(path, *args, **kwargs)
+
+    def failing_readlink1(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if fail_readlink1 and os.fspath(path) == str(escape1):
+            raise OSError(errno.EACCES, "Permission denied")
+        return real_readlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", racing_realpath1)
+    monkeypatch.setattr(os, "readlink", failing_readlink1)
+    with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.stream"):
+        with pytest.raises(SandboxStreamError) as exc_info1:
+            _extract_tar(_make_queue_reader(archive_bytes), str(dest1), "pkg", "pkg", umask=0o022)
+    monkeypatch.setattr(os.path, "realpath", real_realpath)
+    monkeypatch.setattr(os, "readlink", real_readlink)
+
+    assert mutated1 is True
+    assert exc_info1.value.code == "internal"
+    assert "failed to remove unsafe symlink" in exc_info1.value.message
+    assert "delete the listed symlink(s) before copying again" in exc_info1.value.message
+    assert str(escape1) in exc_info1.value.message
+    assert escape1.is_symlink()
+    assert not keep1.exists()
+    assert not keep1.is_symlink()
+    backups1 = [p for p in pkg1.iterdir() if p.name.startswith(".hedra-link-bak.")]
+    assert len(backups1) == 1
+    assert backups1[0].read_bytes() == b"original-user-file"
+    assert any(
+        "failed to read symlink" in rec.getMessage() and str(escape1) in rec.getMessage() for rec in caplog.records
+    )
+
+    # 2. Without backup: EIO on readlink also fails closed and raises.
+    dest2 = tmp_path / "readlink_fail_no_backup"
+    pkg2 = dest2 / "pkg"
+    pkg2.mkdir(parents=True)
+    escape2 = pkg2 / "escape"
+    target2 = pkg2 / "target"
+    mutated2 = False
+    fail_readlink2 = False
+
+    def racing_realpath2(path: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal mutated2, fail_readlink2
+        if not mutated2 and os.fspath(path) == str(escape2):
+            mutated2 = True
+            target2.unlink()
+            os.symlink(str(outside_dir), str(target2))
+            res = real_realpath(path, *args, **kwargs)
+            fail_readlink2 = True
+            return res
+        return real_realpath(path, *args, **kwargs)
+
+    def failing_readlink2(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if fail_readlink2 and os.fspath(path) == str(escape2):
+            raise OSError(errno.EIO, "Input/output error")
+        return real_readlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", racing_realpath2)
+    monkeypatch.setattr(os, "readlink", failing_readlink2)
+    with pytest.raises(SandboxStreamError) as exc_info2:
+        _extract_tar(_make_queue_reader(archive_bytes), str(dest2), "pkg", "pkg", umask=0o022)
+    monkeypatch.setattr(os.path, "realpath", real_realpath)
+    monkeypatch.setattr(os, "readlink", real_readlink)
+
+    assert mutated2 is True
+    assert exc_info2.value.code == "internal"
+    assert "failed to remove unsafe symlink" in exc_info2.value.message
+    assert "delete the listed symlink(s) before copying again" in exc_info2.value.message
+    assert str(escape2) in exc_info2.value.message
+    assert escape2.is_symlink()
+
+    # 3. FileNotFoundError on readlink treats the link as already removed (preserves backup, does not raise).
+    dest3 = tmp_path / "readlink_enoent"
+    pkg3 = dest3 / "pkg"
+    pkg3.mkdir(parents=True)
+    escape3 = pkg3 / "escape"
+    target3 = pkg3 / "target"
+    escape3.write_bytes(b"original-user-file-3")
+    mutated3 = False
+    fail_readlink3 = False
+
+    def racing_realpath3(path: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal mutated3, fail_readlink3
+        if not mutated3 and os.fspath(path) == str(escape3):
+            mutated3 = True
+            target3.unlink()
+            os.symlink(str(outside_dir), str(target3))
+            res = real_realpath(path, *args, **kwargs)
+            fail_readlink3 = True
+            return res
+        return real_realpath(path, *args, **kwargs)
+
+    def enoent_readlink3(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if fail_readlink3 and os.fspath(path) == str(escape3):
+            escape3.unlink()
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(escape3))
+        return real_readlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", racing_realpath3)
+    monkeypatch.setattr(os, "readlink", enoent_readlink3)
+    _extract_tar(_make_queue_reader(archive_bytes), str(dest3), "pkg", "pkg", umask=0o022)
+    monkeypatch.setattr(os.path, "realpath", real_realpath)
+    monkeypatch.setattr(os, "readlink", real_readlink)
+
+    assert mutated3 is True
+    assert not escape3.exists()
+    assert not escape3.is_symlink()
+    backups3 = [p for p in pkg3.iterdir() if p.name.startswith(".hedra-link-bak.")]
+    assert len(backups3) == 1
+    assert backups3[0].read_bytes() == b"original-user-file-3"

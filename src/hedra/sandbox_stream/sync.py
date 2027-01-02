@@ -2271,10 +2271,10 @@ class SyncSandbox:
         Ctrl-C, or when the client is closed and its drain timeout passes, and
         the write may then still be running. ``max_bytes`` and ``max_members``
         optionally bound total extracted bytes and archive members (``None`` for
-        unlimited). Symlinks whose targets are absolute, form a loop, exceed
-        4096 bytes, or resolve outside the copied directory are skipped with a
-        warning; copy a parent directory holding both the symlink and its target
-        to preserve them.
+        unlimited). Symlinks whose targets are absolute, contain ``..`` after a
+        path name, form a loop, exceed 4096 bytes, or resolve outside the copied
+        directory are skipped with a warning; copy a parent directory holding
+        both the symlink and its target to preserve them.
         """
         self._runner.run(
             self._inner.cp_from(
@@ -2317,7 +2317,13 @@ class SyncSandbox:
         max_bytes: int | None = None,
         max_members: int | None = None,
     ) -> None:
-        """Alias for ``cp_from(...)``."""
+        """Alias for ``cp_from(...)``.
+
+        Symlinks whose targets are absolute, contain ``..`` after a path name,
+        form a loop, exceed 4096 bytes, or resolve outside the copied directory
+        are skipped with a warning; copy a parent directory holding both the
+        symlink and its target to preserve them.
+        """
         self.cp_from(
             remote_path,
             local_path,

@@ -1597,8 +1597,21 @@ def _rollback_symlink(
         and cur_stat.st_dev == created_stat.st_dev
         and cur_stat.st_ino == created_stat.st_ino
     ):
-        with contextlib.suppress(OSError):
+        try:
             ours = os.readlink(link_target) == linkname
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            if backup_path is not None:
+                _logger.warning(
+                    "failed to read symlink %r during rollback (%s); preserving backup file %r",
+                    link_target,
+                    exc,
+                    backup_path,
+                )
+            else:
+                _logger.warning("failed to read symlink %r during rollback (%s)", link_target, exc)
+            return backup_path is None, False
     if ours:
         if backup_path is not None:
             try:
@@ -1679,8 +1692,8 @@ def _resolve_pending_symlink_target(
     """Iteratively resolve ``linkname`` through ``pending_real`` and existing filesystem symlinks.
 
     Raises ``SandboxStreamError("invalid_argument", ...)`` if resolution escapes
-    ``dest_top_real`` at any step, exceeds ``_MAX_SYMLINK_TARGET_BYTES``, or
-    exceeds ``_MAX_SYMLINK_DEPTH`` (including cycles).
+    ``dest_top_real`` at any step, contains ``..`` after a path name, exceeds
+    ``_MAX_SYMLINK_TARGET_BYTES``, or exceeds ``_MAX_SYMLINK_DEPTH`` (including cycles).
     """
     if len(linkname.encode("utf-8", "surrogateescape")) > _MAX_SYMLINK_TARGET_BYTES:
         raise SandboxStreamError(
@@ -1694,34 +1707,17 @@ def _resolve_pending_symlink_target(
             "invalid_argument",
             f"refused {member_name!r}: absolute symlink target {linkname!r} is not allowed",
         )
-    probe = cur
-    left_real_dirs = False
-    for part in initial_parts:
-        if not part or part == ".":
-            continue
-        if part == "..":
-            if left_real_dirs:
-                raise SandboxStreamError(
-                    "invalid_argument",
-                    f"refused {member_name!r}: symlink target {linkname!r} goes up from an entry that is not a directory",
-                )
-            parent = os.path.dirname(probe)
-            if not _is_within_root(dest_top_real, parent):
-                raise SandboxStreamError(
-                    "invalid_argument",
-                    f"refused {member_name!r}: symlink target {linkname!r} escapes destination",
-                )
-            probe = parent
-            continue
-        probe = os.path.join(probe, part)
-        if not left_real_dirs:
-            if probe in pending_real:
-                left_real_dirs = True
-            else:
-                try:
-                    left_real_dirs = not stat.S_ISDIR(os.lstat(probe).st_mode)
-                except OSError:
-                    left_real_dirs = True
+
+    def _check_dotdot(parts: list[str]) -> None:
+        # ".." after a name can point elsewhere once that entry changes, so only allow it at the start.
+        first_name = next((i for i, part in enumerate(parts) if part != ".."), len(parts))
+        if ".." in parts[first_name:]:
+            raise SandboxStreamError(
+                "invalid_argument",
+                f"refused {member_name!r}: symlink target {linkname!r} has '..' after a name",
+            )
+
+    _check_dotdot(initial_parts)
     stack = list(reversed(initial_parts))
     hops = 0
     while stack:
@@ -1781,6 +1777,7 @@ def _resolve_pending_symlink_target(
                 f"refused {member_name!r}: symlink target exceeds {_MAX_SYMLINK_TARGET_BYTES} bytes",
             )
         next_abs_root, next_parts = _split_symlink_parts(target_text)
+        _check_dotdot(next_parts)
         if next_abs_root is not None:
             cur = next_abs_root
         stack.extend(reversed(next_parts))
@@ -2117,8 +2114,20 @@ def _extract_tar(
                     except OSError:
                         link_id = None
                     link_ids.append(link_id)
-                    resolved_real = os.path.realpath(link_target)
-                    if not _is_within_root(dest_top_real, resolved_real):
+                    unsafe = not _is_within_root(dest_top_real, os.path.realpath(link_target))
+                    if not unsafe:
+                        # realpath() treats an unreadable path as a plain one, this check refuses it.
+                        try:
+                            _resolve_pending_symlink_target(
+                                os.path.join(dest_root_real, os.path.relpath(link_target, dest_root)),
+                                entry[4],
+                                dest_top_real,
+                                {},
+                                entry[3],
+                            )
+                        except SandboxStreamError:
+                            unsafe = True
+                    if unsafe:
                         unsafe_indices.add(idx)
                         if link_id is not None:
                             unsafe_ids.add(link_id)
@@ -2154,7 +2163,8 @@ def _extract_tar(
                 suffix = f" (and {len(unremoved_unsafe_links) - 5} more)" if len(unremoved_unsafe_links) > 5 else ""
                 raise SandboxStreamError(
                     "internal",
-                    f"failed to remove unsafe symlink(s) during rollback: {listed}{suffix}",
+                    f"failed to remove unsafe symlink(s) during rollback: {listed}{suffix}; "
+                    "delete the listed symlink(s) before copying again",
                 )
         except BaseException:
             for entry in reversed(created_links):
@@ -2865,9 +2875,10 @@ class AsyncSandboxStream:
         extractor thread can race with a subsequent retry. ``max_bytes`` and
         ``max_members`` optionally bound total extracted bytes and archive
         members (``None`` for unlimited). Symlinks whose targets are absolute,
-        form a loop, exceed 4096 bytes, or resolve outside the copied directory
-        are skipped with a warning; copy a parent directory holding both the
-        symlink and its target to preserve them.
+        contain ``..`` after a path name, form a loop, exceed 4096 bytes, or
+        resolve outside the copied directory are skipped with a warning; copy a
+        parent directory holding both the symlink and its target to preserve
+        them.
         """
         _validate_extract_limits(max_bytes, max_members)
         clean_remote = _validate_remote(remote_path)

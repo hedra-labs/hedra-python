@@ -2753,10 +2753,10 @@ class AsyncSandbox:
         mid-stream fallbacks do not nest) if transfers are unavailable, egress is
         blocked, or the blob download fails. ``max_bytes`` and ``max_members``
         optionally bound total extracted bytes and archive members (``None`` for
-        unlimited). Symlinks whose targets are absolute, form a loop, exceed
-        4096 bytes, or resolve outside the copied directory are skipped with a
-        warning; copy a parent directory holding both the symlink and its target
-        to preserve them.
+        unlimited). Symlinks whose targets are absolute, contain ``..`` after a
+        path name, form a loop, exceed 4096 bytes, or resolve outside the copied
+        directory are skipped with a warning; copy a parent directory holding
+        both the symlink and its target to preserve them.
         """
         _ = blob_threshold_bytes  # symmetric knob with cp_to
         _validate_extract_limits(max_bytes, max_members)
@@ -2815,7 +2815,13 @@ class AsyncSandbox:
         max_bytes: int | None = None,
         max_members: int | None = None,
     ) -> None:
-        """Alias for ``cp_from(...)``."""
+        """Alias for ``cp_from(...)``.
+
+        Symlinks whose targets are absolute, contain ``..`` after a path name,
+        form a loop, exceed 4096 bytes, or resolve outside the copied directory
+        are skipped with a warning; copy a parent directory holding both the
+        symlink and its target to preserve them.
+        """
         await self.cp_from(
             remote_path,
             local_path,
