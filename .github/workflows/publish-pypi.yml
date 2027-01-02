@@ -1,18 +1,24 @@
 name: publish-pypi
 # Builds the hedra-python distribution from the committed SDK and publishes to PyPI
-# at the version of the release that triggered it (NOT the version in pyproject.toml,
-# which Fern cannot write because the file is .fernignore'd).
+# at the version of the release tag that triggered it. The tag, not pyproject.toml,
+# is the source of truth: `poetry version` stamps it before the build.
 #
 # Authenticates with the PYPI_TOKEN / HEDRA_PYPI_TOKEN secret when set, else with
 # PyPI Trusted Publishing (OIDC).
 #
-# Runs only on a `v<version>` tag: a manual run must be dispatched from the tag
-# (`gh workflow run publish-pypi.yml --ref vX.Y.Z -f version=X.Y.Z`). The tag
-# therefore supplies this workflow file too, so a publish that fails because of
-# a bug in this file cannot be fixed by a re-run: delete the GitHub Release and
-# tag, land the fix on main, then re-tag and re-release. If the upload stopped
-# part-way (wheel on PyPI, sdist not), re-running the failed jobs finishes it
-# (`skip-existing`).
+# Publishes only from a `v<version>` tag: a manual run must be dispatched from the
+# tag (`gh workflow run publish-pypi.yml --ref vX.Y.Z -f version=X.Y.Z`). A dry run
+# (`-f dry_run=true`) may use any ref, e.g. main to rehearse a change to this file;
+# it stops in `build`, which holds no credential.
+#
+# The tag therefore supplies this workflow file too, so a bug in this file cannot be
+# fixed by a re-run. If nothing is on PyPI yet: cancel the old run if it is still
+# waiting and never re-run it, delete the GitHub Release and tag, branch from the
+# released commit (main may have moved on), land the fix there and on main, then
+# re-release from that branch. If PyPI already has files of this version, release a
+# new version instead. If the upload only stopped part-way (wheel on PyPI, sdist
+# not), re-running the failed jobs, or a fresh run on the same tag, finishes it
+# (`skip-existing`; the build is reproducible).
 on:
   release:
     types: [published]
@@ -28,28 +34,20 @@ on:
         default: false
 
 # A PyPI upload is irreversible: a version number, once taken, can never be
-# reused even after deletion. Two releases racing would also interleave their
-# `poetry version` writes over one checkout.
+# reused even after deletion, so runs for one tag go one at a time. Every real
+# publish runs on the tag `v<version>`, so the ref is the key. It is not
+# workflow-wide because a run waiting at the `pypi` gate would then hold up
+# every other version too (measured 2026-08-12). Dry runs get their own group, so
+# they never wait behind a held publish or displace a pending one.
 concurrency:
-  # Keyed on the VERSION, not just the workflow. A publish parked at the `pypi`
-  # environment gate never completes, and with a workflow-wide group plus
-  # cancel-in-progress: false that parks every later publish behind it forever
-  # (measured 2026-08-12: v1.0.0's run sat `pending` behind v2.0.0's held run
-  # and only moved when the held run was cancelled). Scoping by version keeps
-  # the property this group exists for -- two runs for the SAME version cannot
-  # interleave their `poetry version` writes over one checkout -- while letting
-  # distinct versions queue independently.
-  # Keyed on the ref: every run that gets past require-release-tag runs on the
-  # tag `v<version>`, whichever trigger started it and however the version
-  # input was written, so all runs for one version share this group.
-  group: publish-pypi-${{ github.ref_name }}
+  group: publish-pypi-${{ github.ref_name }}${{ inputs.dry_run == true && '-dry-run' || '' }}
   cancel-in-progress: false
 
 permissions: {}
 
 jobs:
-  # Runs without the `pypi` environment or any secret, so a run that is not
-  # building a release tag fails here instead of reaching the approval gate.
+  # Runs without the `pypi` environment or any secret, so a publish that is not
+  # on its release tag fails here instead of reaching the approval gate.
   require-release-tag:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -57,16 +55,16 @@ jobs:
       version: ${{ steps.resolve.outputs.version }}
       tag: ${{ steps.resolve.outputs.tag }}
     steps:
-      # pyproject.toml is .fernignore'd, so `fern generate --version X` in fern-config
-      # cannot write [tool.poetry] version — it is stale by construction. Derive the
-      # published version from the release tag instead, so the artifact on PyPI always
-      # matches the release that triggered it.
+      # The published version comes from the release tag, never from pyproject.toml,
+      # so the artifact on PyPI always matches the release that triggered it.
       - name: Resolve version and require a release tag ref
         id: resolve
         env:
           EVENT: ${{ github.event_name }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           INPUT_VERSION: ${{ inputs.version }}
+          # Same expression as the `publish` gate, so the two cannot disagree.
+          DRY_RUN: ${{ inputs.dry_run == true }}
         run: |
           set -euo pipefail
           if [ "${EVENT}" = "release" ] && [ -n "${RELEASE_TAG}" ]; then
@@ -79,19 +77,24 @@ jobs:
             echo "::error::No version to publish. A release run supplies it via the tag; a manual run must set the 'version' input. Refusing to fall back to the stale version in pyproject.toml."
             exit 1
           fi
-          if ! printf '%s' "${VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([._-]?(a|b|rc|alpha|beta|post|dev)[0-9.]*)?$'; then
-            echo "::error::Refusing to publish '${VERSION}': not a PEP 440 release version."
+          # Canonical PEP 440 only: PyPI and the built filenames use that form,
+          # so v1.0.0-rc1 would build 1.0.0rc1.
+          n='(0|[1-9][0-9]*)'
+          if ! [[ "${VERSION}" =~ ^${n}\.${n}\.${n}((a|b|rc)${n})?(\.post${n})?(\.dev${n})?$ ]]; then
+            echo "::error::Refusing to publish '${VERSION}': not a canonical PEP 440 release version (e.g. 1.0.0, 1.0.0rc1)."
             exit 1
           fi
-          # The build checks out github.ref, so it must be the release tag
-          # itself -- never a branch a dispatcher picked.
-          if [ "${GITHUB_REF_TYPE}" != "tag" ] || [ "${GITHUB_REF_NAME}" != "v${VERSION}" ]; then
+          # The build checks out github.ref, so a publish must run on the release
+          # tag itself -- never a branch a dispatcher picked.
+          if [ "${DRY_RUN}" = "true" ]; then
+            echo "::notice::Dry run of ${VERSION} from ${GITHUB_REF}; nothing will be published."
+          elif [ "${GITHUB_REF_TYPE}" != "tag" ] || [ "${GITHUB_REF_NAME}" != "v${VERSION}" ]; then
             echo "::error::Refusing to publish ${VERSION} from ${GITHUB_REF}: runs must be on the release tag v${VERSION} (for a manual run, pass --ref v${VERSION} or pick the tag under 'Use workflow from')."
             exit 1
           fi
           {
             echo "version=${VERSION}"
-            echo "tag=${GITHUB_REF_NAME}"
+            echo "tag=v${VERSION}"
           } >> "$GITHUB_OUTPUT"
 
   # Everything that runs repository or third-party Python code happens here,
@@ -105,7 +108,7 @@ jobs:
     # Actions are pinned to full commit SHAs: a moved tag must not change what
     # runs in the release pipeline.
     steps:
-      - name: Checkout release tag
+      - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -124,7 +127,7 @@ jobs:
           set -euo pipefail
           python -m venv "${RUNNER_TEMP}/poetry"
           "${RUNNER_TEMP}/poetry/bin/python" -m pip install --require-hashes --no-deps \
-            -r .github/requirements/poetry.txt
+            --only-binary=:all: -r .github/requirements/poetry.txt
           mkdir -p "${RUNNER_TEMP}/bin"
           ln -s "${RUNNER_TEMP}/poetry/bin/poetry" "${RUNNER_TEMP}/bin/poetry"
           echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
@@ -135,20 +138,24 @@ jobs:
           VERSION: ${{ needs.require-release-tag.outputs.version }}
         run: poetry version "${VERSION}"
 
+      # The sdist records file mtimes, which a fresh checkout sets to "now".
+      # Pinning them to the commit time makes the build reproducible, so a fresh
+      # run on the same tag rebuilds the exact bytes already on PyPI.
       - name: Build
-        run: poetry build
-
-      # Guards against publishing a differently-numbered artifact than the release.
-      - name: Verify built artifacts carry that version
         run: |
           set -euo pipefail
-          VERSION="$(poetry version --short)"
-          echo "Built artifacts:"
-          ls -1 dist/
-          # Wheels/sdists normalise the version (e.g. 1.0.0-rc1 -> 1.0.0rc1), so compare
-          # against what poetry itself reports rather than the raw tag.
-          if ! ls dist/ | grep -q -- "-${VERSION}"; then
-            echo "::error::No artifact in dist/ carries version ${VERSION}."
+          git ls-files -z | xargs -0 touch -d "@$(git log -1 --format=%ct)"
+          poetry build
+
+      - name: Require exactly the release's wheel and sdist
+        env:
+          VERSION: ${{ needs.require-release-tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          want="hedra_sdk-${VERSION}-py3-none-any.whl"$'\n'"hedra_sdk-${VERSION}.tar.gz"
+          got="$(cd dist && LC_ALL=C ls -A)"
+          if [ "$got" != "$want" ]; then
+            echo "::error::dist/ must hold exactly the wheel and sdist of ${VERSION}; found: ${got//$'\n'/, }"
             exit 1
           fi
 
@@ -174,7 +181,8 @@ jobs:
   # them to the pinned publish action.
   publish:
     needs: [require-release-tag, build]
-    if: ${{ inputs.dry_run != true }}
+    # `ref_type` also keeps a branch from ever reaching this job.
+    if: ${{ inputs.dry_run != true && github.ref_type == 'tag' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     # `contents: write` attaches the built artifacts to the GitHub Release.
@@ -197,26 +205,50 @@ jobs:
           name: dist
           path: dist/
 
-      # Attach the built artifacts to the GitHub Release. PyPI remains the
-      # package's home -- this is for provenance, attestation checks, and
-      # air-gapped installs that cannot reach the registry.
-      #
-      # Ordered BEFORE the publish deliberately. An upload failure here leaves a
-      # fully recoverable state: nothing is on PyPI yet, so re-running the
-      # job fixes it.
-      #
+      # `publish` trusts nothing it receives: the artifact must be exactly the
+      # release's two files.
+      - name: Require exactly the release's wheel and sdist
+        env:
+          VERSION: ${{ needs.require-release-tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          want="hedra_sdk-${VERSION}-py3-none-any.whl"$'\n'"hedra_sdk-${VERSION}.tar.gz"
+          got="$(cd dist && LC_ALL=C ls -A)"
+          if [ "$got" != "$want" ]; then
+            echo "::error::dist/ must hold exactly the wheel and sdist of ${VERSION}; found: ${got//$'\n'/, }"
+            exit 1
+          fi
+
+      # "Re-run failed jobs" skips `build`, and with it checkout's own check
+      # that the tag has not moved, so check here before touching anything.
+      - name: Require the tag to still point at the built commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.require-release-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! current="$(gh api "repos/${REPO}/commits/refs/tags/${TAG}" --jq .sha)"; then
+            echo "::error::Cannot resolve tag ${TAG}; refusing to publish the build of ${GITHUB_SHA}."
+            exit 1
+          fi
+          if [ "$current" != "$GITHUB_SHA" ]; then
+            echo "::error::${TAG} now points at ${current}, but this run built ${GITHUB_SHA}. Use the run for the current tag."
+            exit 1
+          fi
+
       # PyPI files are immutable and `skip-existing` matches them by name only.
-      # A rebuild's sdist differs byte for byte (file mtimes), so a fresh run for
-      # a version PyPI already partly holds would put different archives on the
-      # Release and PyPI. Refuse that before touching either: only the bytes
-      # built from the tag in this run are ever published.
+      # A file already on PyPI under one of these names must therefore have the
+      # same bytes as this build; otherwise the Release and PyPI would hold
+      # different archives. A matching file (a rerun, or a reproducible fresh
+      # run) passes, and `skip-existing` leaves it alone.
       - name: Refuse to diverge from files already on PyPI
         env:
           PROJECT: hedra-sdk
           VERSION: ${{ needs.require-release-tag.outputs.version }}
         run: |
           set -euo pipefail
-          status="$(curl -sS -o pypi.json -w '%{http_code}' "https://pypi.org/pypi/${PROJECT}/${VERSION}/json")"
+          status="$(curl -sS --retry 5 --retry-all-errors --max-time 30 -o pypi.json -w '%{http_code}' "https://pypi.org/pypi/${PROJECT}/${VERSION}/json")"
           if [ "$status" = "404" ]; then
             echo "::notice::${PROJECT} ${VERSION} is not on PyPI yet."
             exit 0
@@ -227,21 +259,34 @@ jobs:
             published="$(jq -r --arg n "$name" '.urls[] | select(.filename == $n) | .digests.sha256' pypi.json)"
             [ -n "$published" ] || continue
             if [ "$published" != "$(sha256sum "$f" | cut -d' ' -f1)" ]; then
-              echo "::error::${name} is already on PyPI with different contents. Re-run the failed jobs of the original run (it reuses that run's build) instead of starting a new one."
+              echo "::error::${name} is already on PyPI with different contents. If PyPI already has both files of ${VERSION}, there is nothing to do. Otherwise re-run the failed jobs of the run that uploaded it, or release a new version."
               exit 1
             fi
           done
 
+      # Attach the built artifacts to the GitHub Release. PyPI remains the
+      # package's home -- this is for provenance, attestation checks, and
+      # air-gapped installs that cannot reach the registry.
+      #
+      # Ordered BEFORE the publish deliberately: a failure here stops the run
+      # with nothing new on PyPI, and re-running the job fixes it. Only a manual
+      # run may publish a tag that has no Release; a release run whose Release
+      # was deleted (withdrawn) must not publish.
       - name: Attach artifacts to the GitHub Release
         env:
+          EVENT: ${{ github.event_name }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           TAG: ${{ needs.require-release-tag.outputs.tag }}
         run: |
           set -euo pipefail
-          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            echo "::notice::No GitHub Release ${TAG} exists; skipping asset upload."
-            exit 0
+          if ! err="$(gh release view "$TAG" --repo "$REPO" 2>&1 >/dev/null)"; then
+            if [ "$EVENT" = "workflow_dispatch" ] && [[ "$err" == *"release not found"* ]]; then
+              echo "::notice::No GitHub Release ${TAG} exists; skipping asset upload."
+              exit 0
+            fi
+            echo "::error::Could not look up GitHub Release ${TAG}: ${err}"
+            exit 1
           fi
           gh release upload "$TAG" dist/* --repo "$REPO" --clobber
           echo "::notice::Attached $(ls dist/ | tr '\n' ' ')to ${TAG}."
