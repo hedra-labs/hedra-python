@@ -202,10 +202,33 @@ jobs:
       # fully recoverable state: nothing is on PyPI yet, so re-running the
       # job fixes it.
       #
-      # A file already on the Release came from an earlier run for this tag,
-      # which may also have uploaded it to PyPI. A rebuild's sdist differs byte
-      # for byte (file mtimes), so that copy is kept and published instead of
-      # the rebuild: the Release and PyPI then always hold the same archives.
+      # PyPI files are immutable and `skip-existing` matches them by name only.
+      # A rebuild's sdist differs byte for byte (file mtimes), so a fresh run for
+      # a version PyPI already partly holds would put different archives on the
+      # Release and PyPI. Refuse that before touching either: only the bytes
+      # built from the tag in this run are ever published.
+      - name: Refuse to diverge from files already on PyPI
+        env:
+          PROJECT: hedra-sdk
+          VERSION: ${{ needs.require-release-tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          status="$(curl -sS -o pypi.json -w '%{http_code}' "https://pypi.org/pypi/${PROJECT}/${VERSION}/json")"
+          if [ "$status" = "404" ]; then
+            echo "::notice::${PROJECT} ${VERSION} is not on PyPI yet."
+            exit 0
+          fi
+          [ "$status" = "200" ] || { echo "::error::PyPI lookup returned HTTP ${status}."; exit 1; }
+          for f in dist/*; do
+            name="$(basename "$f")"
+            published="$(jq -r --arg n "$name" '.urls[] | select(.filename == $n) | .digests.sha256' pypi.json)"
+            [ -n "$published" ] || continue
+            if [ "$published" != "$(sha256sum "$f" | cut -d' ' -f1)" ]; then
+              echo "::error::${name} is already on PyPI with different contents. Re-run the failed jobs of the original run (it reuses that run's build) instead of starting a new one."
+              exit 1
+            fi
+          done
+
       - name: Attach artifacts to the GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -217,17 +240,8 @@ jobs:
             echo "::notice::No GitHub Release ${TAG} exists; skipping asset upload."
             exit 0
           fi
-          existing="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')"
-          for f in dist/*; do
-            name="$(basename "$f")"
-            if grep -qxF -- "$name" <<<"$existing"; then
-              gh release download "$TAG" --repo "$REPO" --pattern "$name" --dir dist --clobber
-              echo "::notice::Reusing ${name} already attached to ${TAG}."
-            else
-              gh release upload "$TAG" "$f" --repo "$REPO"
-              echo "::notice::Attached ${name} to ${TAG}."
-            fi
-          done
+          gh release upload "$TAG" dist/* --repo "$REPO" --clobber
+          echo "::notice::Attached $(ls dist/ | tr '\n' ' ')to ${TAG}."
 
       # With no token secret set, `password` is empty and the action uses
       # Trusted Publishing (OIDC) and uploads PEP 740 attestations.
