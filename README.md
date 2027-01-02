@@ -14,6 +14,7 @@ The Hedra Python library provides convenient access to the Hedra APIs from Pytho
 - [Async Client](#async-client)
 - [Exception Handling](#exception-handling)
 - [Streaming](#streaming)
+- [Sandboxes](#sandboxes)
 - [Pagination](#pagination)
 - [Media Inputs and File Uploads](#media-inputs-and-file-uploads)
   - [Untyped input](#untyped-input-clientjobssubmit--clientmodelsestimate)
@@ -395,6 +396,50 @@ client = Hedra(
     ),
 )
 ```
+
+## Sandboxes
+
+Install the optional `sandbox` extra to enable gRPC command streaming, interactive PTYs, file I/O, and port forwarding:
+
+```sh
+pip install "hedra-sdk[sandbox]"
+```
+
+Create and interact with a sandbox synchronously (`Sandbox` / `client.sandboxes`) or asynchronously (`AsyncSandbox`):
+
+```python
+from hedra import Hedra, Image
+
+client = Hedra()
+
+with client.sandboxes.create(
+    image=Image.debian_slim("3.12").pip_install("numpy"),
+) as sb:
+    res = sb.exec(["python3", "-c", "import numpy as np; print(np.arange(3).sum())"])
+    print(res.stdout_text)
+```
+
+For async code, use `AsyncHedra` and `AsyncSandbox`:
+
+```python
+import asyncio
+from hedra import AsyncHedra
+
+async def main() -> None:
+    client = AsyncHedra()
+    try:
+        async with client.sandboxes.create(image="python:3.12-slim") as sb:
+            res = await sb.exec(["echo", "hello from sandbox"])
+            print(res.stdout_text)
+    finally:
+        await client.aclose_sandbox_streams()
+
+asyncio.run(main())
+```
+
+Idle sandboxes (created without `command=`) default `stop_after_inactive_seconds` to `3600` (1 hour); pass `idle_timeout=None` to opt out. Note that `port_forward` traffic, the main container `command`, and detached background processes do not count as activity for idle-stop.
+
+`exec` / `spawn` / `exec_tty` options `workdir` (`cwd`) and `secrets` (`secret_names`) need a sandbox broker recent enough to support them. An older broker ignores them and reports no error: the command runs in the image's default directory and without those secrets.
 
 ## Contributing
 
