@@ -109,27 +109,29 @@ def jsonable_encoder(obj: Any, custom_encoder: Optional[Dict[Any, Callable[[Any]
     return to_jsonable_with_fallback(obj, fallback_serializer)
 
 
+_REROUTING_SEGMENTS = frozenset({"", ".", ".."})
+
+
 def encode_path_param(obj: Any) -> str:
     """Encode a value for use in a URL path segment.
 
     Ensures proper string conversion for all types, including
     booleans which need lowercase 'true'/'false' rather than
     Python's 'True'/'False'. The result is percent-encoded, and empty,
-    "." and ".." are rejected, so a value cannot change which endpoint
-    the request resolves to.
+    "." and ".." are rejected, so a value cannot leave its resource's
+    path or reach the query string or fragment.
     """
     encoded = quote_path_param(obj)
-    if encoded in ("", ".", ".."):
+    if encoded in _REROUTING_SEGMENTS:
         raise ValueError(f"Invalid path parameter: {obj!r}")
     return encoded
 
 
 def quote_path_param(obj: Any) -> str:
-    """Encode a value for use in a URL path segment, percent-encoding it.
+    """Percent-encode a value for use in a URL path segment.
 
-    Same as encode_path_param, except the result is percent-encoded so
-    that a value containing "/" or ".." cannot change which endpoint
-    the request resolves to.
+    "/", "?" and "#" are encoded, but "." and ".." are returned unchanged;
+    use encode_path_param, which also rejects empty and dot segments.
     """
     if isinstance(obj, bool):
         return "true" if obj else "false"
