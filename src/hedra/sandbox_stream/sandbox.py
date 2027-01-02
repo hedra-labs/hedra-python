@@ -4211,17 +4211,16 @@ _BLOB_PULL_SCRIPT = (
     '  if [ -s "$errf" ]; then exit "$(cat "$errf")"; fi\n'
     '  exit "$tar_rc"\n'
     "else\n"
-    "  tar_p_opt=\n"
     "  tar_x_opts=\n"
-    '  if tar --no-overwrite-dir --version >/dev/null 2>&1; then tar_p_opt=-p; tar_x_opts="--no-overwrite-dir -p"; fi\n'
+    '  if tar --no-overwrite-dir --version >/dev/null 2>&1; then tar_x_opts="--no-overwrite-dir -p"; fi\n'
     '  tmp=$(mktemp -d "$target_dir/.hedra-cp.XXXXXX") || exit 1\n'
     '  if [ "$3" = "." ]; then\n'
     '    staged="$tmp/out"\n'
     '    mkdir -- "$staged" || exit 1\n'
-    '    (fetch_blob || echo $? > "$errf") | tar $tar_p_opt -xzf - -C "$staged"\n'
+    '    (fetch_blob || echo $? > "$errf") | tar -xzf - -C "$staged"\n'
     "  else\n"
     '    staged="$tmp/$3"\n'
-    '    (fetch_blob || echo $? > "$errf") | tar $tar_p_opt -xzf - -C "$tmp"\n'
+    '    (fetch_blob || echo $? > "$errf") | tar -xzf - -C "$tmp"\n'
     "  fi\n"
     "  tar_rc=$?\n"
     '  if [ -s "$errf" ]; then exit "$(cat "$errf")"; fi\n'

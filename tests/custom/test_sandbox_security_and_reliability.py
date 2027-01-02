@@ -3778,7 +3778,7 @@ async def test_tty_reconnect_caller_future_timeout_error_propagates_and_deadline
 
 
 def test_blob_pull_gnu_tar_passes_preserve_permissions_under_restrictive_umask(tmp_path: Path) -> None:
-    """GNU tar merge path passes -p alongside --no-overwrite-dir and preserves modes under a restrictive umask."""
+    """Initial staging respects umask (no -p), while GNU tar merge passes --no-overwrite-dir -p."""
     real_tar = shutil.which("tar")
     real_mv = shutil.which("mv")
     if real_tar is None or real_mv is None:
@@ -3808,6 +3808,14 @@ def test_blob_pull_gnu_tar_passes_preserve_permissions_under_restrictive_umask(t
         group_info.mode = 0o664
         group_info.size = 5
         tf.addfile(group_info, io.BytesIO(b"group"))
+        world_info = tarfile.TarInfo("pkg/world.txt")
+        world_info.mode = 0o777
+        world_info.size = 5
+        tf.addfile(world_info, io.BytesIO(b"world"))
+        suid_info = tarfile.TarInfo("pkg/suid.sh")
+        suid_info.mode = 0o4755
+        suid_info.size = 4
+        tf.addfile(suid_info, io.BytesIO(b"#!/s"))
 
     payload = gzip.compress(_make_tar_bytes(build_tar))
     fetch_started = threading.Event()
@@ -3832,31 +3840,46 @@ def test_blob_pull_gnu_tar_passes_preserve_permissions_under_restrictive_umask(t
     thread.start()
 
     tar_log = tmp_path / "gnu_tar_argv.log"
-    fake_bin = tmp_path / "gnu_tar_wrap"
-    fake_bin.mkdir()
-    tar_wrap = fake_bin / "tar"
-    tar_wrap.write_text(
+    fake_bin_merge = tmp_path / "gnu_tar_wrap_merge"
+    fake_bin_merge.mkdir()
+    tar_wrap_merge = fake_bin_merge / "tar"
+    tar_wrap_merge.write_text(
         f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{tar_log}"\nexec "{real_tar}" "$@"\n',
         encoding="utf-8",
     )
-    tar_wrap.chmod(0o755)
+    tar_wrap_merge.chmod(0o755)
 
-    mv_wrap = fake_bin / "mv"
+    mv_wrap = fake_bin_merge / "mv"
     mv_wrap.write_text(
         f'#!/bin/sh\nfor arg in "$@"; do\n  if [ "$arg" = "-T" ]; then exit 1; fi\ndone\nexec "{real_mv}" "$@"\n',
         encoding="utf-8",
     )
     mv_wrap.chmod(0o755)
 
-    env_base = {
+    fake_bin_stage = tmp_path / "gnu_tar_wrap_stage"
+    fake_bin_stage.mkdir()
+    tar_wrap_stage = fake_bin_stage / "tar"
+    tar_wrap_stage.write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{tar_log}"\nexec "{real_tar}" "$@"\n',
+        encoding="utf-8",
+    )
+    tar_wrap_stage.chmod(0o755)
+
+    env_merge = {
         **os.environ,
-        "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+        "PATH": f"{fake_bin_merge}{os.pathsep}{os.environ.get('PATH', '')}",
     }
+    env_stage = {
+        **os.environ,
+        "PATH": f"{fake_bin_stage}{os.pathsep}{os.environ.get('PATH', '')}",
+    }
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
 
     try:
         base_url = f"http://127.0.0.1:{port}"
 
-        # 1. Existing 0700 target dir stays 0700 while merged subdirs/files preserve 0775/0664 under umask 0022.
+        # 1. Existing 0700 target dir stays 0700; non-root staging applies umask 0022 and strips setuid,
+        #    while GNU tar merge passes --no-overwrite-dir -p.
         parent1 = tmp_path / "merge_existing"
         parent1.mkdir()
         target1 = parent1 / "dest"
@@ -3864,7 +3887,7 @@ def test_blob_pull_gnu_tar_passes_preserve_permissions_under_restrictive_umask(t
         release_fetch.clear()
         proc1 = subprocess.Popen(
             ["sh", "-c", sandbox_mod._BLOB_PULL_SCRIPT, "cp", str(target1), str(parent1), "pkg", "dest"],
-            env={**env_base, "_HEDRA_TRANSFER_URL": f"{base_url}/race"},
+            env={**env_merge, "_HEDRA_TRANSFER_URL": f"{base_url}/race"},
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -3878,25 +3901,40 @@ def test_blob_pull_gnu_tar_passes_preserve_permissions_under_restrictive_umask(t
         _out1, err1 = proc1.communicate(timeout=10.0)
         assert proc1.returncode == 0, err1
         assert stat.S_IMODE(target1.stat().st_mode) == 0o700
-        assert stat.S_IMODE((target1 / "sub").stat().st_mode) == 0o775
-        assert stat.S_IMODE((target1 / "script.sh").stat().st_mode) == 0o775
-        assert stat.S_IMODE((target1 / "group.txt").stat().st_mode) == 0o664
+        if is_root:
+            assert stat.S_IMODE((target1 / "sub").stat().st_mode) == 0o775
+            assert stat.S_IMODE((target1 / "script.sh").stat().st_mode) == 0o775
+            assert stat.S_IMODE((target1 / "group.txt").stat().st_mode) == 0o664
+        else:
+            assert stat.S_IMODE((target1 / "sub").stat().st_mode) == (0o775 & ~0o022)
+            assert stat.S_IMODE((target1 / "script.sh").stat().st_mode) == (0o775 & ~0o022)
+            assert stat.S_IMODE((target1 / "group.txt").stat().st_mode) == (0o664 & ~0o022)
+            assert stat.S_IMODE((target1 / "world.txt").stat().st_mode) == (0o777 & ~0o022)
+            suid_mode_1 = stat.S_IMODE((target1 / "suid.sh").stat().st_mode)
+            assert suid_mode_1 == (0o755 & ~0o022)
+            assert not (suid_mode_1 & stat.S_ISUID)
         assert (target1 / "keep.txt").read_bytes() == b"keep"
 
         tar_calls_1 = tar_log.read_text(encoding="utf-8").splitlines()
+        staging_calls_1 = [line.split() for line in tar_calls_1 if "-xzf" in line.split()]
+        assert staging_calls_1, f"expected initial staging tar -xzf call, got {tar_calls_1}"
+        assert all("-p" not in argv for argv in staging_calls_1), (
+            f"initial staging tar must not pass -p, got {staging_calls_1}"
+        )
         assert any(
             "--no-overwrite-dir" in line.split() and "-p" in line.split() and "-xf" in line.split()
             for line in tar_calls_1
-        ), f"expected GNU tar extract with --no-overwrite-dir and -p, got {tar_calls_1}"
+        ), f"expected GNU tar merge extract with --no-overwrite-dir and -p, got {tar_calls_1}"
 
-        # 2. Fresh target dir with mv -T unavailable preserves 0775/0664 even under restrictive umask 0077.
+        # 2. Fresh target dir with mv -T unavailable applies restrictive umask 0077 on non-root staging
+        #    and keeps --no-overwrite-dir -p on the GNU tar merge path.
         tar_log.write_text("", encoding="utf-8")
         parent2 = tmp_path / "merge_fresh"
         parent2.mkdir()
         target2 = parent2 / "dest"
         proc2 = subprocess.run(
             ["sh", "-c", sandbox_mod._BLOB_PULL_SCRIPT, "cp", str(target2), str(parent2), "pkg", "dest"],
-            env={**env_base, "_HEDRA_TRANSFER_URL": f"{base_url}/fresh"},
+            env={**env_merge, "_HEDRA_TRANSFER_URL": f"{base_url}/fresh"},
             capture_output=True,
             text=True,
             timeout=10.0,
@@ -3904,27 +3942,70 @@ def test_blob_pull_gnu_tar_passes_preserve_permissions_under_restrictive_umask(t
             umask=0o077,
         )
         assert proc2.returncode == 0, proc2.stderr
-        assert stat.S_IMODE(target2.stat().st_mode) == 0o775
-        assert stat.S_IMODE((target2 / "sub").stat().st_mode) == 0o775
-        assert stat.S_IMODE((target2 / "script.sh").stat().st_mode) == 0o775
-        assert stat.S_IMODE((target2 / "group.txt").stat().st_mode) == 0o664
+        if is_root:
+            assert stat.S_IMODE(target2.stat().st_mode) == 0o775
+            assert stat.S_IMODE((target2 / "sub").stat().st_mode) == 0o775
+            assert stat.S_IMODE((target2 / "script.sh").stat().st_mode) == 0o775
+            assert stat.S_IMODE((target2 / "group.txt").stat().st_mode) == 0o664
+        else:
+            assert stat.S_IMODE(target2.stat().st_mode) == (0o775 & ~0o077)
+            assert stat.S_IMODE((target2 / "sub").stat().st_mode) == (0o775 & ~0o077)
+            assert stat.S_IMODE((target2 / "script.sh").stat().st_mode) == (0o775 & ~0o077)
+            assert stat.S_IMODE((target2 / "group.txt").stat().st_mode) == (0o664 & ~0o077)
+            assert stat.S_IMODE((target2 / "world.txt").stat().st_mode) == (0o777 & ~0o077)
+            suid_mode_2 = stat.S_IMODE((target2 / "suid.sh").stat().st_mode)
+            assert suid_mode_2 == (0o755 & ~0o077)
+            assert not (suid_mode_2 & stat.S_ISUID)
         tar_calls_2 = tar_log.read_text(encoding="utf-8").splitlines()
+        staging_calls_2 = [line.split() for line in tar_calls_2 if "-xzf" in line.split()]
+        assert staging_calls_2, f"expected initial staging tar -xzf call, got {tar_calls_2}"
+        assert all("-p" not in argv for argv in staging_calls_2), (
+            f"initial staging tar must not pass -p, got {staging_calls_2}"
+        )
         assert any(
             "--no-overwrite-dir" in line.split() and "-p" in line.split() and "-xf" in line.split()
             for line in tar_calls_2
-        ), f"expected GNU tar extract with --no-overwrite-dir and -p, got {tar_calls_2}"
+        ), f"expected GNU tar merge extract with --no-overwrite-dir and -p, got {tar_calls_2}"
+
+        # 3. Direct fresh upload (mv -T succeeds) does not preserve 0777 or setuid bits under non-root umask.
+        tar_log.write_text("", encoding="utf-8")
+        parent3 = tmp_path / "direct_fresh"
+        parent3.mkdir()
+        target3 = parent3 / "dest"
+        proc3 = subprocess.run(
+            ["sh", "-c", sandbox_mod._BLOB_PULL_SCRIPT, "cp", str(target3), str(parent3), "pkg", "dest"],
+            env={**env_stage, "_HEDRA_TRANSFER_URL": f"{base_url}/direct"},
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+            umask=0o022,
+        )
+        assert proc3.returncode == 0, proc3.stderr
+        if not is_root:
+            assert stat.S_IMODE((target3 / "world.txt").stat().st_mode) == (0o777 & ~0o022)
+            suid_mode_3 = stat.S_IMODE((target3 / "suid.sh").stat().st_mode)
+            assert suid_mode_3 == (0o755 & ~0o022)
+            assert not (suid_mode_3 & stat.S_ISUID)
+            assert stat.S_IMODE((target3 / "group.txt").stat().st_mode) == (0o664 & ~0o022)
+        tar_calls_3 = tar_log.read_text(encoding="utf-8").splitlines()
+        staging_calls_3 = [line.split() for line in tar_calls_3 if "-xzf" in line.split()]
+        assert staging_calls_3, f"expected initial staging tar -xzf call, got {tar_calls_3}"
+        assert all("-p" not in argv for argv in staging_calls_3), (
+            f"initial staging tar must not pass -p, got {staging_calls_3}"
+        )
     finally:
         release_fetch.set()
         server.shutdown()
         server.server_close()
 
 
-def test_extract_tar_rollback_skips_reused_inode_with_different_ctime_and_preserves_backup(
+def test_extract_tar_rollback_skips_reused_inode_foreign_entry_and_preserves_backup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Matching (st_dev, st_ino) with a different st_ctime_ns skips overwriting a foreign file and preserves backup."""
+    """Matching (st_dev, st_ino) for a foreign regular file or symlink with a different target preserves backup."""
 
     class _ReusedInodeStat:
         def __init__(self, base: os.stat_result, *, st_mode: int, st_dev: int, st_ino: int, st_ctime_ns: int) -> None:
@@ -3942,7 +4023,7 @@ def test_extract_tar_rollback_skips_reused_inode_with_different_ctime_and_preser
         data = b"target-data"
         target.size = len(data)
         tf.addfile(target, io.BytesIO(data))
-        for link_name in ("pkg/link1", "pkg/link2"):
+        for link_name in ("pkg/link1", "pkg/link2", "pkg/link3"):
             sym = tarfile.TarInfo(link_name)
             sym.type = tarfile.SYMTYPE
             sym.linkname = "target.txt"
@@ -3954,40 +4035,45 @@ def test_extract_tar_rollback_skips_reused_inode_with_different_ctime_and_preser
     pkg_dir.mkdir(parents=True)
     link1_path = pkg_dir / "link1"
     link2_path = pkg_dir / "link2"
+    link3_path = pkg_dir / "link3"
     link1_path.write_bytes(b"original-1")
     link2_path.write_bytes(b"original-2")
+    link3_path.write_bytes(b"original-3")
 
     real_symlink = os.symlink
     real_lstat = os.lstat
     symlink_calls = 0
-    link1_created_stat: os.stat_result | None = None
+    created_stats: dict[str, os.stat_result] = {}
     foreign_replaced = False
 
     def racing_symlink(src: str, dst: str) -> None:
         nonlocal symlink_calls, foreign_replaced
         symlink_calls += 1
-        if symlink_calls == 1:
+        if symlink_calls <= 2:
             real_symlink(src, dst)
             return
-        # Simulate another process replacing link1 before rollback runs.
+        # Simulate another process replacing link1 with a regular file and link2 with a symlink to a different target.
         link1_path.unlink()
         link1_path.write_bytes(b"foreign-process-file")
+        link2_path.unlink()
+        real_symlink("other-target.txt", str(link2_path))
         foreign_replaced = True
         raise OSError(errno.ENOSPC, "No space left on device")
 
     def reused_inode_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
-        nonlocal link1_created_stat
         st = real_lstat(path, *args, **kwargs)
-        if os.fspath(path) == str(link1_path):
-            if symlink_calls == 1 and not foreign_replaced and link1_created_stat is None:
-                link1_created_stat = st
-            elif foreign_replaced and link1_created_stat is not None:
+        p = os.fspath(path)
+        if p in (str(link1_path), str(link2_path)):
+            if not foreign_replaced and p not in created_stats and symlink_calls >= 1:
+                created_stats[p] = st
+            elif foreign_replaced and p in created_stats:
+                orig = created_stats[p]
                 return _ReusedInodeStat(
                     st,
-                    st_mode=link1_created_stat.st_mode,
-                    st_dev=link1_created_stat.st_dev,
-                    st_ino=link1_created_stat.st_ino,
-                    st_ctime_ns=link1_created_stat.st_ctime_ns + 1,
+                    st_mode=orig.st_mode,
+                    st_dev=orig.st_dev,
+                    st_ino=orig.st_ino,
+                    st_ctime_ns=orig.st_ctime_ns,
                 )
         return st
 
@@ -3999,18 +4085,115 @@ def test_extract_tar_rollback_skips_reused_inode_with_different_ctime_and_preser
     monkeypatch.setattr(os, "symlink", real_symlink)
     monkeypatch.setattr(os, "lstat", real_lstat)
 
-    assert link1_created_stat is not None
-    # Foreign file at link1 was NOT overwritten or unlinked.
+    assert str(link1_path) in created_stats
+    assert str(link2_path) in created_stats
+    # Foreign regular file at link1 was NOT overwritten or unlinked.
     assert not link1_path.is_symlink()
     assert link1_path.read_bytes() == b"foreign-process-file"
-    # link2 was rolled back normally.
-    assert not link2_path.is_symlink()
-    assert link2_path.read_bytes() == b"original-2"
-    # Stashed backup for link1 was preserved on disk and logged in a warning.
+    # Foreign symlink with different target at link2 was NOT overwritten or unlinked.
+    assert link2_path.is_symlink()
+    assert os.readlink(link2_path) == "other-target.txt"
+    # link3 (which failed during symlink creation) was rolled back normally.
+    assert not link3_path.is_symlink()
+    assert link3_path.read_bytes() == b"original-3"
+    # Stashed backups for link1 and link2 were preserved on disk and logged in warnings.
     backups = sorted(p for p in pkg_dir.iterdir() if p.name.startswith(".hedra-link-bak."))
-    assert len(backups) == 1
-    assert backups[0].read_bytes() == b"original-1"
+    assert len(backups) == 2
+    assert {b.read_bytes() for b in backups} == {b"original-1", b"original-2"}
     warning_messages = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING]
-    assert any(str(link1_path) in msg and str(backups[0]) in msg for msg in warning_messages), (
-        f"expected warning naming {link1_path} and preserved backup {backups[0]}, got {warning_messages}"
-    )
+    for path_str, expected_bytes in ((str(link1_path), b"original-1"), (str(link2_path), b"original-2")):
+        matching_backup = next(b for b in backups if b.read_bytes() == expected_bytes)
+        assert any(path_str in msg and str(matching_backup) in msg for msg in warning_messages), (
+            f"expected warning naming {path_str} and preserved backup {matching_backup}, got {warning_messages}"
+        )
+
+
+def test_extract_tar_rollback_removes_escaping_symlink_after_ctime_change(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An escaping symlink whose st_ctime_ns changed before rollback is still removed and its backup restored."""
+
+    class _MutatedCtimeStat:
+        def __init__(self, base: os.stat_result, *, st_ctime_ns: int) -> None:
+            self._base = base
+            self.st_ctime_ns = st_ctime_ns
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._base, name)
+
+    def build_tar(tf: tarfile.TarFile) -> None:
+        safe_file = tarfile.TarInfo("pkg/target")
+        data = b"inside"
+        safe_file.size = len(data)
+        tf.addfile(safe_file, io.BytesIO(data))
+        for link_name in ("pkg/escape", "pkg/escape_fresh"):
+            sym = tarfile.TarInfo(link_name)
+            sym.type = tarfile.SYMTYPE
+            sym.linkname = "target"
+            tf.addfile(sym)
+
+    archive_bytes = _make_tar_bytes(build_tar)
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    alias_dir = tmp_path / "aliases"
+    alias_dir.mkdir()
+
+    dest = tmp_path / "rollback_ctime_change"
+    pkg_dir = dest / "pkg"
+    pkg_dir.mkdir(parents=True)
+    escape_path = pkg_dir / "escape"
+    escape_fresh_path = pkg_dir / "escape_fresh"
+    target_path = pkg_dir / "target"
+    escape_path.write_bytes(b"original-escape")
+
+    real_realpath = os.path.realpath
+    real_lstat = os.lstat
+    mutated = False
+    rollback_lstat_hits = 0
+
+    def racing_realpath(path: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal mutated
+        p = os.fspath(path)
+        if not mutated and p in (str(escape_path), str(escape_fresh_path)):
+            mutated = True
+            # Replace target with a symlink pointing outside dest so created links escape on realpath check.
+            target_path.unlink()
+            os.symlink(str(outside_dir), str(target_path))
+            # Create hard links to the created symlinks (updating real inode ctime on POSIX filesystems).
+            with contextlib.suppress(OSError):
+                os.link(str(escape_path), str(alias_dir / "escape_hardlink"), follow_symlinks=False)
+            with contextlib.suppress(OSError):
+                os.link(str(escape_fresh_path), str(alias_dir / "escape_fresh_hardlink"), follow_symlinks=False)
+        return real_realpath(path, *args, **kwargs)
+
+    def mutated_ctime_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal rollback_lstat_hits
+        st = real_lstat(path, *args, **kwargs)
+        p = os.fspath(path)
+        if mutated and p in (str(escape_path), str(escape_fresh_path)):
+            rollback_lstat_hits += 1
+            return _MutatedCtimeStat(st, st_ctime_ns=st.st_ctime_ns + 1_000_000_000)
+        return st
+
+    monkeypatch.setattr(os.path, "realpath", racing_realpath)
+    monkeypatch.setattr(os, "lstat", mutated_ctime_lstat)
+    with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.stream"):
+        _extract_tar(_make_queue_reader(archive_bytes), str(dest), "pkg", "pkg", umask=0o022)
+    monkeypatch.setattr(os.path, "realpath", real_realpath)
+    monkeypatch.setattr(os, "lstat", real_lstat)
+
+    assert mutated is True
+    assert rollback_lstat_hits >= 2
+    # Escaping symlink with a pre-existing file was removed and its original file restored.
+    assert not escape_path.is_symlink()
+    assert escape_path.read_bytes() == b"original-escape"
+    # Escaping symlink without a pre-existing file was unlinked.
+    assert not escape_fresh_path.exists()
+    assert not escape_fresh_path.is_symlink()
+    # No stale backup files remain on disk.
+    backups = [p for p in pkg_dir.iterdir() if p.name.startswith(".hedra-link-bak.")]
+    assert backups == []
+    warning_messages = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING]
+    assert any("dropping unsafe symlink" in msg and "pkg/escape" in msg for msg in warning_messages)

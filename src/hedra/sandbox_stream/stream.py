@@ -1557,8 +1557,13 @@ def _stash_existing_non_dir(path: str) -> str | None:
     return backup_path
 
 
-def _rollback_symlink(link_target: str, created_stat: os.stat_result, backup_path: str | None) -> bool:
-    """Remove a newly-created symlink (if still the same inode and ctime) and restore any stashed entry.
+def _rollback_symlink(
+    link_target: str,
+    created_stat: os.stat_result,
+    linkname: str,
+    backup_path: str | None,
+) -> bool:
+    """Remove a newly-created symlink (if still the same symlink inode and target) and restore any stashed entry.
 
     Returns True if any stashed backup was restored or is no longer needed, and False if
     restoring the backup failed or was skipped and the backup file was preserved on disk.
@@ -1575,12 +1580,15 @@ def _rollback_symlink(link_target: str, created_stat: os.stat_result, backup_pat
             )
             return False
         return True
+    ours = False
     if (
         stat.S_ISLNK(cur_stat.st_mode)
         and cur_stat.st_dev == created_stat.st_dev
         and cur_stat.st_ino == created_stat.st_ino
-        and cur_stat.st_ctime_ns == created_stat.st_ctime_ns
     ):
+        with contextlib.suppress(OSError):
+            ours = os.readlink(link_target) == linkname
+    if ours:
         if backup_path is not None:
             try:
                 os.replace(backup_path, link_target)
@@ -2043,13 +2051,13 @@ def _extract_tar(
                         member_name,
                         _truncate_for_log(linkname),
                     )
-                if not _rollback_symlink(link_target, created_stat, backup_path) and backup_path is not None:
+                if not _rollback_symlink(link_target, created_stat, linkname, backup_path) and backup_path is not None:
                     preserved_backups.add(backup_path)
                 if backup_path is not None:
                     stashed_backups.discard(backup_path)
         except BaseException:
-            for link_target, created_stat, backup_path, _member_name, _linkname in reversed(created_links):
-                if not _rollback_symlink(link_target, created_stat, backup_path) and backup_path is not None:
+            for link_target, created_stat, backup_path, _member_name, linkname in reversed(created_links):
+                if not _rollback_symlink(link_target, created_stat, linkname, backup_path) and backup_path is not None:
                     preserved_backups.add(backup_path)
                 if backup_path is not None:
                     stashed_backups.discard(backup_path)
