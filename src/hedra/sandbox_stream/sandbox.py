@@ -821,9 +821,10 @@ class AsyncSandbox:
             except BaseException as exc:
                 should_stop = (not caller_supplied_key) and not _adopt_existing_name
                 if not should_stop:
+                    effective_name = name or sandbox.name
                     log_payload = dict(payload)
-                    if sandbox.name and not log_payload.get("name"):
-                        log_payload["name"] = sandbox.name
+                    if effective_name and not log_payload.get("name"):
+                        log_payload["name"] = effective_name
                     _logger.warning(
                         "sandbox create failed during readiness/tunnel setup for sandbox %s "
                         "(idempotency_key=%s%s); automatic stop skipped",
@@ -836,15 +837,17 @@ class AsyncSandbox:
                     if isinstance(exc, SandboxStreamError):
                         exc.details["idempotency_key"] = effective_idempotency_key
                         exc.details["sandbox_id"] = sandbox.id
-                        if name is not None:
-                            exc.details.setdefault("sandbox_name", name)
+                        if effective_name:
+                            exc.details.setdefault("sandbox_name", effective_name)
                     else:
                         with contextlib.suppress(Exception):
                             setattr(exc, "idempotency_key", effective_idempotency_key)
                             setattr(exc, "sandbox_id", sandbox.id)
+                            if effective_name:
+                                setattr(exc, "sandbox_name", effective_name)
                         note_parts = [f"idempotency_key={effective_idempotency_key}", f"sandbox_id={sandbox.id}"]
-                        if name is not None:
-                            note_parts.append(f"sandbox_name={name}")
+                        if effective_name:
+                            note_parts.append(f"sandbox_name={effective_name}")
                         _add_note(exc, " ".join(note_parts))
                     raise
                 wait_cleanup_err: BaseException | None = None
@@ -4031,8 +4034,16 @@ async def _delete_snapshot_request(client: Any, snapshot_id: str) -> None:
 
 
 def _is_safe_transfer_url(url: Any) -> bool:
-    """Return True if ``url`` is a non-empty string safe for curl config and HTTP requests."""
-    return isinstance(url, str) and bool(url) and not any(ch in url for ch in ('"', "\n", "\r", "\x00"))
+    """Return True if ``url`` is a non-empty http(s) URL safe for curl config and HTTP requests."""
+    if not isinstance(url, str) or not url:
+        return False
+    if any(ch in ('"', "\\") or ord(ch) <= 0x1F or ord(ch) == 0x7F for ch in url):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
 
 
 _BLOB_PULL_SCRIPT = (
@@ -4044,18 +4055,20 @@ _BLOB_PULL_SCRIPT = (
     "tmp=\n"
     'trap \'rm -f "$errf"; [ -n "$tmp" ] && rm -rf "$tmp"\' EXIT\n'
     "fetch_blob() {\n"
-    '  case "$_HEDRA_TRANSFER_URL" in *\'"\'*|*\'\n\'*|*\'\r\'*) return 2 ;; esac\n'
+    '  case "$_HEDRA_TRANSFER_URL" in http://*|https://*) ;; *) return 2 ;; esac\n'
+    '  case "$_HEDRA_TRANSFER_URL" in *\'"\'*|*\'\\\'*|*\'\n\'*|*\'\r\'*) return 2 ;; esac\n'
     "  if command -v python3 >/dev/null 2>&1; then\n"
-    "    python3 -c 'import json, os, shutil, sys, urllib.request\n"
+    "    python3 -c 'import json, os, shutil, sys, urllib.parse, urllib.request\n"
     'url = os.environ["_HEDRA_TRANSFER_URL"]\n'
-    'if any(c in url for c in ("\\"", "\\n", "\\r")):\n'
+    "p = urllib.parse.urlsplit(url)\n"
+    'if p.scheme not in ("http", "https") or not p.netloc or any(c in ("\\"", "\\\\") or ord(c) <= 31 or ord(c) == 127 for c in url):\n'
     "    raise SystemExit(2)\n"
     'hdrs = json.loads(os.environ.get("_HEDRA_TRANSFER_HEADERS") or "{}")\n'
     'req = urllib.request.Request(url, headers=hdrs, method="GET")\n'
     "with urllib.request.urlopen(req, timeout=30) as resp:\n"
     "    shutil.copyfileobj(resp, sys.stdout.buffer, 65536)'\n"
     '  elif command -v curl >/dev/null 2>&1 && [ -z "${_HEDRA_TRANSFER_HEADERS:-}" ]; then\n'
-    '    printf \'url = "%s"\\n\' "$_HEDRA_TRANSFER_URL" | curl -fsSL --connect-timeout 15 --speed-time 30 --speed-limit 1 -K -\n'
+    '    printf \'url = "%s"\\n\' "$_HEDRA_TRANSFER_URL" | curl -fsSL --proto =http,https --proto-redir =http,https --connect-timeout 15 --speed-time 30 --speed-limit 1 -K -\n'
     "  else\n"
     "    return 127\n"
     "  fi\n"
@@ -4085,7 +4098,8 @@ _BLOB_PULL_SCRIPT = (
 )
 
 _BLOB_PUSH_SCRIPT = (
-    'case "$_HEDRA_TRANSFER_URL" in *\'"\'*|*\'\n\'*|*\'\r\'*) exit 2 ;; esac\n'
+    'case "$_HEDRA_TRANSFER_URL" in http://*|https://*) ;; *) exit 2 ;; esac\n'
+    'case "$_HEDRA_TRANSFER_URL" in *\'"\'*|*\'\\\'*|*\'\n\'*|*\'\r\'*) exit 2 ;; esac\n'
     'tmp=$(mktemp "${TMPDIR:-/tmp}/.hedra-xfer.XXXXXX") || exit 1\n'
     "trap 'rm -f \"$tmp\"' EXIT\n"
     "h=\n"
@@ -4093,9 +4107,10 @@ _BLOB_PUSH_SCRIPT = (
     'tar -czf "$tmp" $h -C "$1" -- "$2" || exit $?\n'
     'export _HEDRA_TRANSFER_TMP="$tmp"\n'
     "if command -v python3 >/dev/null 2>&1; then\n"
-    "  python3 -c 'import json, os, urllib.request\n"
+    "  python3 -c 'import json, os, urllib.parse, urllib.request\n"
     'url = os.environ["_HEDRA_TRANSFER_URL"]\n'
-    'if any(c in url for c in ("\\"", "\\n", "\\r")):\n'
+    "p = urllib.parse.urlsplit(url)\n"
+    'if p.scheme not in ("http", "https") or not p.netloc or any(c in ("\\"", "\\\\") or ord(c) <= 31 or ord(c) == 127 for c in url):\n'
     "    raise SystemExit(2)\n"
     'hdrs = json.loads(os.environ.get("_HEDRA_TRANSFER_HEADERS") or "{}")\n'
     'path = os.environ["_HEDRA_TRANSFER_TMP"]\n'
@@ -4106,7 +4121,7 @@ _BLOB_PUSH_SCRIPT = (
     "        if resp.status >= 400:\n"
     "            raise SystemExit(resp.status)'\n"
     'elif command -v curl >/dev/null 2>&1 && [ -z "${_HEDRA_TRANSFER_HEADERS:-}" ]; then\n'
-    '  printf \'url = "%s"\\n\' "$_HEDRA_TRANSFER_URL" | curl -fsSL --connect-timeout 15 --speed-time 30 --speed-limit 1 -X PUT -T "$tmp" -K -\n'
+    '  printf \'url = "%s"\\n\' "$_HEDRA_TRANSFER_URL" | curl -fsSL --proto =http,https --proto-redir =http,https --connect-timeout 15 --speed-time 30 --speed-limit 1 -X PUT -T "$tmp" -K -\n'
     "else\n"
     "  exit 127\n"
     "fi"

@@ -13,10 +13,11 @@ import queue
 import subprocess
 import tarfile
 import threading
+import zlib
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, get_type_hints
 
 import grpc  # type: ignore[import-untyped]
 import grpc.aio  # type: ignore[import-untyped]
@@ -24,9 +25,10 @@ import httpx
 import pytest
 
 from hedra import AsyncHedra
+from hedra.core.request_options import RequestOptions
 from hedra.sandbox_stream import sandbox as sandbox_mod
 from hedra.sandbox_stream import stream as stream_mod
-from hedra.sandbox_stream._proto import session_pb2, session_pb2_grpc
+from hedra.sandbox_stream._proto import session_pb2, session_pb2_grpc, status_pb2
 from hedra.sandbox_stream.errors import SandboxStreamError
 from hedra.sandbox_stream.sandbox import AsyncSandbox
 from hedra.sandbox_stream.session import AsyncSandboxSessionManager, SessionCredentials
@@ -99,6 +101,25 @@ def test_auto_gunzip_decoder_bounds_multi_member_nul_padded_and_raw_chunks() -> 
     raw_chunks.extend(raw_dec.iter_finish())
     assert all(len(c) <= 1024 for c in raw_chunks)
     assert b"".join(raw_chunks) == b"R" * 3500
+
+
+def test_auto_gunzip_decoder_iter_finish_guards_zero_progress_tail() -> None:
+    class _StuckDecomp:
+        eof = False
+        unused_data = b""
+        unconsumed_tail = b"stuck"
+
+        def decompress(self, data: bytes, max_length: int = 0) -> bytes:
+            return b""
+
+        def flush(self) -> bytes:
+            return b""
+
+    dec = _AutoGunzipDecoder(max_chunk_size=64)
+    dec._mode = "gzip"
+    dec._decomp = _StuckDecomp()
+    with pytest.raises(zlib.error, match="truncated gzip stream"):
+        list(dec.iter_finish())
 
 
 def test_extract_tar_rejects_nested_compressed_stream() -> None:
@@ -417,6 +438,143 @@ def test_extract_tar_symlink_validation_rejects_nul_absolute_and_escape(tmp_path
     assert (dest_ok / "pkg" / "sub" / "link").read_bytes() == b"hi"
 
 
+def test_extract_tar_rejects_symlink_chain_preexisting_symlink_cycle_and_rolls_back(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    outside_file = tmp_path / "outside.txt"
+    outside_file.write_text("host-secret", encoding="utf-8")
+
+    # 1. Two-member symlink-chain escape (both member orders):
+    #    pkg/a/s1 -> ..  and  pkg/s2 -> a/s1/../../outside.txt
+    for order_name, reverse_members in (("s1_then_s2", False), ("s2_then_s1", True)):
+        dest = tmp_path / f"chain_{order_name}"
+        dest.mkdir()
+
+        def build_chain(tf: tarfile.TarFile, rev: bool = reverse_members) -> None:
+            entries = [("pkg/a/s1", ".."), ("pkg/s2", "a/s1/../../outside.txt")]
+            if rev:
+                entries.reverse()
+            for mname, ltarget in entries:
+                sym = tarfile.TarInfo(mname)
+                sym.type = tarfile.SYMTYPE
+                sym.linkname = ltarget
+                tf.addfile(sym)
+
+        with pytest.raises(SandboxStreamError) as err_chain:
+            _extract_tar(_make_queue_reader(_make_tar_bytes(build_chain)), str(dest), "pkg", "pkg", umask=0o022)
+        assert err_chain.value.code == "invalid_argument"
+        assert not (dest / "pkg" / "a" / "s1").is_symlink()
+        assert not (dest / "pkg" / "s2").is_symlink()
+
+    # 2a. Traversing a pre-existing relative symlink inside dest_root.
+    dest_pre_rel = tmp_path / "pre_rel"
+    (dest_pre_rel / "pkg" / "a").mkdir(parents=True)
+    os.symlink("..", dest_pre_rel / "pkg" / "a" / "s1")
+
+    def build_via_pre_rel(tf: tarfile.TarFile) -> None:
+        sym = tarfile.TarInfo("pkg/s2")
+        sym.type = tarfile.SYMTYPE
+        sym.linkname = "a/s1/../../outside.txt"
+        tf.addfile(sym)
+
+    with pytest.raises(SandboxStreamError) as err_pre_rel:
+        _extract_tar(
+            _make_queue_reader(_make_tar_bytes(build_via_pre_rel)),
+            str(dest_pre_rel),
+            "pkg",
+            "pkg",
+            umask=0o022,
+        )
+    assert err_pre_rel.value.code == "invalid_argument"
+    assert not (dest_pre_rel / "pkg" / "s2").is_symlink()
+
+    # 2b. Traversing a pre-existing absolute symlink inside dest_root.
+    dest_pre_abs = tmp_path / "pre_abs"
+    (dest_pre_abs / "pkg").mkdir(parents=True)
+    os.symlink(str(tmp_path), dest_pre_abs / "pkg" / "host_dir")
+
+    def build_via_pre_abs(tf: tarfile.TarFile) -> None:
+        sym = tarfile.TarInfo("pkg/escape")
+        sym.type = tarfile.SYMTYPE
+        sym.linkname = "host_dir/outside.txt"
+        tf.addfile(sym)
+
+    with pytest.raises(SandboxStreamError) as err_pre_abs:
+        _extract_tar(
+            _make_queue_reader(_make_tar_bytes(build_via_pre_abs)),
+            str(dest_pre_abs),
+            "pkg",
+            "pkg",
+            umask=0o022,
+        )
+    assert err_pre_abs.value.code == "invalid_argument"
+    assert not (dest_pre_abs / "pkg" / "escape").is_symlink()
+
+    # 3. Symlink cycle is rejected with invalid_argument and leaves no symlinks on disk.
+    dest_cycle = tmp_path / "cycle"
+    dest_cycle.mkdir()
+
+    def build_cycle(tf: tarfile.TarFile) -> None:
+        for mname, ltarget in (("pkg/c1", "c2"), ("pkg/c2", "c1")):
+            sym = tarfile.TarInfo(mname)
+            sym.type = tarfile.SYMTYPE
+            sym.linkname = ltarget
+            tf.addfile(sym)
+
+    with pytest.raises(SandboxStreamError) as err_cycle:
+        _extract_tar(_make_queue_reader(_make_tar_bytes(build_cycle)), str(dest_cycle), "pkg", "pkg", umask=0o022)
+    assert err_cycle.value.code == "invalid_argument"
+    assert not (dest_cycle / "pkg" / "c1").is_symlink()
+    assert not (dest_cycle / "pkg" / "c2").is_symlink()
+
+    # 4. Post-materialization realpath verification unlinks all created pending_links on escape.
+    dest_rb = tmp_path / "rollback"
+    dest_rb.mkdir()
+
+    def build_chain_rb(tf: tarfile.TarFile) -> None:
+        for mname, ltarget in (("pkg/a/s1", ".."), ("pkg/s2", "a/s1/../../outside.txt")):
+            sym = tarfile.TarInfo(mname)
+            sym.type = tarfile.SYMTYPE
+            sym.linkname = ltarget
+            tf.addfile(sym)
+
+    monkeypatch.setattr(stream_mod, "_resolve_pending_symlink_target", lambda *args, **kwargs: "")
+    with pytest.raises(SandboxStreamError) as err_rb:
+        _extract_tar(_make_queue_reader(_make_tar_bytes(build_chain_rb)), str(dest_rb), "pkg", "pkg", umask=0o022)
+    assert err_rb.value.code == "invalid_argument"
+    assert not (dest_rb / "pkg" / "a" / "s1").is_symlink()
+    assert not (dest_rb / "pkg" / "s2").is_symlink()
+    monkeypatch.undo()
+
+    # 5. Valid 2-member internal symlink chain succeeds.
+    dest_valid_chain = tmp_path / "valid_chain"
+    dest_valid_chain.mkdir()
+
+    def build_valid_chain(tf: tarfile.TarFile) -> None:
+        f = tarfile.TarInfo("pkg/ok.txt")
+        f.size = 4
+        tf.addfile(f, io.BytesIO(b"safe"))
+        s1 = tarfile.TarInfo("pkg/a/s1")
+        s1.type = tarfile.SYMTYPE
+        s1.linkname = ".."
+        tf.addfile(s1)
+        s2 = tarfile.TarInfo("pkg/b/s2")
+        s2.type = tarfile.SYMTYPE
+        s2.linkname = "../a/s1/ok.txt"
+        tf.addfile(s2)
+
+    _extract_tar(
+        _make_queue_reader(_make_tar_bytes(build_valid_chain)),
+        str(dest_valid_chain),
+        "pkg",
+        "pkg",
+        umask=0o022,
+    )
+    assert (dest_valid_chain / "pkg" / "b" / "s2").is_symlink()
+    assert (dest_valid_chain / "pkg" / "b" / "s2").read_bytes() == b"safe"
+
+
 # ------------------------------------------------------------------ Blob transfer mid-stream & script safety
 
 
@@ -522,10 +680,12 @@ async def test_try_blob_cp_from_only_falls_back_before_extraction_starts(
 
 
 def test_blob_pull_script_stages_new_mode_in_tmp_has_timeouts_and_rejects_bad_urls(tmp_path: Path) -> None:
-    # 1. Verify timeout flags on both scripts.
+    # 1. Verify timeout and protocol restriction flags on both scripts.
     for script in (sandbox_mod._BLOB_PULL_SCRIPT, sandbox_mod._BLOB_PUSH_SCRIPT):
         assert "timeout=30" in script
         assert "--connect-timeout 15 --speed-time 30 --speed-limit 1" in script
+        assert "http://*|https://*" in script
+        assert "--proto =http,https --proto-redir =http,https" in script
 
     # 2. Spin up a tiny local HTTP server serving both valid and truncated gzip tarballs.
     def build_same_name(tf: tarfile.TarFile) -> None:
@@ -626,25 +786,52 @@ def test_blob_pull_script_stages_new_mode_in_tmp_has_timeouts_and_rejects_bad_ur
         assert (target2 / "inner.txt").read_bytes() == b"dot-contents"
         assert [p.name for p in parent2.iterdir()] == ["newdir"]
 
-        # 3. Transfer URLs with quote / newline / CR are rejected in both Python helper and shell script.
-        for bad_url in (
-            f'{base_url}/valid-same"\noutput = /tmp/pwn',
-            f"{base_url}/valid-same\nfoo",
-            f"{base_url}/valid-same\rbar",
+        # 3. Transfer URLs with non-http(s) scheme, empty netloc, quote, backslash, or control chars are rejected.
+        assert sandbox_mod._is_safe_transfer_url(f"{base_url}/valid-same") is True
+        assert sandbox_mod._is_safe_transfer_url("https://blob.test/ok?sig=1") is True
+        for empty_or_bad in ("", "http://", "https:///only-path", "ftp://example.com/a", "http://a\x00b"):
+            assert sandbox_mod._is_safe_transfer_url(empty_or_bad) is False
+
+        push_src = tmp_path / "push_src"
+        push_src.mkdir()
+        (push_src / "data.txt").write_text("payload", encoding="utf-8")
+
+        for idx, bad_url in enumerate(
+            (
+                "file:///etc/passwd",
+                f"{base_url}/valid-same\\",
+                f"{base_url}/valid-same\\n",
+                f'{base_url}/valid-same"\noutput = /tmp/pwn',
+                f"{base_url}/valid-same\nfoo",
+                f"{base_url}/valid-same\rbar",
+                f"{base_url}/valid-same\x07bell",
+                f"{base_url}/valid-same\tTab",
+                f"{base_url}/valid-same\x1fsep",
+                f"{base_url}/valid-same\x7fdel",
+            )
         ):
             assert sandbox_mod._is_safe_transfer_url(bad_url) is False
-            parent_bad = tmp_path / f"bad_{abs(hash(bad_url))}"
+            parent_bad = tmp_path / f"bad_{idx}"
             parent_bad.mkdir()
             target_bad = parent_bad / "pkg"
-            res_bad = subprocess.run(
+            res_pull = subprocess.run(
                 ["sh", "-c", sandbox_mod._BLOB_PULL_SCRIPT, "cp", str(target_bad), str(parent_bad), "pkg", "pkg"],
                 env={**os.environ, "_HEDRA_TRANSFER_URL": bad_url},
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            assert res_bad.returncode != 0
+            assert res_pull.returncode != 0
             assert not target_bad.exists()
+
+            res_push = subprocess.run(
+                ["sh", "-c", sandbox_mod._BLOB_PUSH_SCRIPT, "cp", str(push_src), "data.txt"],
+                env={**os.environ, "_HEDRA_TRANSFER_URL": bad_url},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res_push.returncode != 0
     finally:
         server.shutdown()
         server.server_close()
@@ -881,7 +1068,32 @@ async def test_create_wait_and_tunnel_failure_respects_cleanup_ownership(
     assert stopped_ids == []
     assert meta4.get("sandbox_id") == "sb_own_cancel"
     assert caught_cancel and getattr(caught_cancel[0], "sandbox_id", None) == "sb_own_cancel"
-    assert any("sandbox_id=sb_own_cancel" in n for n in getattr(caught_cancel[0], "__notes__", []))
+    assert getattr(caught_cancel[0], "sandbox_name", None) == "cname"
+    assert any(
+        "sandbox_id=sb_own_cancel" in n and "sandbox_name=cname" in n
+        for n in getattr(caught_cancel[0], "__notes__", [])
+    )
+
+    # 5. Server-assigned sandbox.name when caller omitted name is also recorded in SandboxStreamError.details.
+    caplog.clear()
+    client5 = AsyncHedra(
+        api_key="test-key",
+        max_retries=0,
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(make_handler("wait"))),
+    )
+    with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.sandbox"):
+        with pytest.raises(SandboxStreamError) as err5:
+            await AsyncSandbox.create(
+                client5,
+                image="python:3.12-slim",
+                idempotency_key="caller-key-server-name",
+                poll_interval=0.01,
+                probe_exec=False,
+            )
+    assert stopped_ids == []
+    assert err5.value.details.get("sandbox_id") == "sb_own_1"
+    assert err5.value.details.get("sandbox_name") == "shared-name"
+    assert any("name=shared-name" in r.message for r in caplog.records)
 
 
 # ------------------------------------------------------------------ TTY auth retry & reconnect safety
@@ -927,6 +1139,65 @@ async def test_tty_read_frames_retries_unauthenticated_once_before_frame_or_inpu
             assert tty.exit_code == 0
         assert seen_tokens == ["Bearer tok-1", "Bearer tok-2"]
         assert mints == ["tok-1", "tok-2"]
+    finally:
+        await mgr.aclose()
+        await server.stop(0)
+
+
+async def test_tty_read_frames_keeps_timeout_seconds_dropped_across_auth_retry() -> None:
+    mints: list[str] = []
+    seen_starts: list[tuple[str, int]] = []
+
+    info = status_pb2.ErrorInfo(reason="unsupported", domain="sandbox.hedra.dev")
+    status = status_pb2.Status(code=int(grpc.StatusCode.UNIMPLEMENTED.value[0]), message="no timeout")
+    detail = status.details.add()
+    detail.type_url = "type.googleapis.com/google.rpc.ErrorInfo"
+    detail.value = info.SerializeToString()
+    unsupported_trailers = (("grpc-status-details-bin", status.SerializeToString()),)
+
+    class _UnsupportedThenUnauthTTYServicer(session_pb2_grpc.SessionServiceServicer):
+        async def Exec(self, request_iterator: Any, context: Any) -> AsyncIterator[Any]:
+            meta = dict(context.invocation_metadata())
+            tok = str(meta.get("authorization") or "")
+            first = await request_iterator.__anext__()
+            timeout_val = int(first.start.timeout_seconds)
+            seen_starts.append((tok, timeout_val))
+            if len(seen_starts) == 1:
+                context.set_trailing_metadata(unsupported_trailers)
+                await context.abort(grpc.StatusCode.UNIMPLEMENTED, "timeout_seconds unsupported")
+            if len(seen_starts) == 2:
+                await context.abort(grpc.StatusCode.UNAUTHENTICATED, "token expired after drop")
+            yield session_pb2.ExecServerFrame(
+                data=session_pb2.ExecData(stream=session_pb2.STREAM_STDOUT, chunk=b"ok-after-both")
+            )
+            yield session_pb2.ExecServerFrame(exit_code=0)
+
+    server = grpc.aio.server()
+    session_pb2_grpc.add_SessionServiceServicer_to_server(_UnsupportedThenUnauthTTYServicer(), server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+
+    async def mint(_sb: str, _rep: int) -> SessionCredentials:
+        tok = f"tok-{len(mints) + 1}"
+        mints.append(tok)
+        return SessionCredentials(
+            token=tok,
+            broker_url=f"127.0.0.1:{port}",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+    mgr = AsyncSandboxSessionManager(mint, insecure=True)
+    stream = AsyncSandboxStream(mgr, "sb_tty_drop_then_auth")
+    try:
+        async with stream.exec_tty(["sh"], timeout_seconds=15) as tty:
+            out = b"".join([c async for c in tty.read_output()])
+            assert out == b"ok-after-both"
+            assert tty.exit_code == 0
+        assert seen_starts == [
+            ("Bearer tok-1", 15),
+            ("Bearer tok-1", 0),
+            ("Bearer tok-2", 0),
+        ]
     finally:
         await mgr.aclose()
         await server.stop(0)
@@ -1394,3 +1665,57 @@ async def test_list_tunnels_request_extends_http_timeout_for_long_poll() -> None
     # timeout=None -> no timeout override
     await sandbox_mod._list_tunnels_request(_FakeClient(30.0), "sb_tun", timeout=None)
     assert seen_timeouts[-1] == ("sandboxes/sb_tun/tunnels", None, None)
+
+
+async def test_list_tunnels_request_callable_override_uses_request_options_timeout() -> None:
+    # Confirm generated RequestOptions defines ``timeout`` (primary float key).
+    assert "timeout" in get_type_hints(RequestOptions)
+
+    recorded_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _OverrideWithRequestOptions:
+        async def list_tunnels(self, sandbox_id: str, **kwargs: Any) -> dict[str, Any]:
+            recorded_calls.append((sandbox_id, kwargs))
+            return {"data": [{"id": "t_ov", "port": 9000, "protocol": "encrypted", "auth_mode": "none"}]}
+
+    class _OverrideWithoutRequestOptions:
+        async def list_tunnels(
+            self,
+            sandbox_id: str,
+            *,
+            replica: int = 0,
+            timeout: float | None = None,
+        ) -> list[dict[str, Any]]:
+            recorded_calls.append((sandbox_id, {"replica": replica, "timeout": timeout}))
+            return [{"id": "t_fb", "port": 9001, "protocol": "encrypted", "auth_mode": "none"}]
+
+    class _FakeWrapper:
+        def __init__(self, timeout: float | None) -> None:
+            self._timeout = timeout
+
+        def get_timeout(self) -> float | None:
+            return self._timeout
+
+    class _FakeOverrideClient:
+        def __init__(self, override: Any, timeout: float | None = 30.0) -> None:
+            self._sandboxes_generated_override = override
+            self._client_wrapper = _FakeWrapper(timeout)
+
+    # 1. Callable override accepting request_options receives request_options={"timeout": 55.0}.
+    c1 = _FakeOverrideClient(_OverrideWithRequestOptions(), timeout=30.0)
+    res1 = await sandbox_mod._list_tunnels_request(c1, "sb_ov", replica=1, timeout=45.0)
+    assert 9000 in res1
+    assert recorded_calls[-1] == (
+        "sb_ov",
+        {"replica": 1, "timeout": 45.0, "request_options": {"timeout": 55.0}},
+    )
+
+    # 2. Callable override with timeout=None omits request_options.
+    await sandbox_mod._list_tunnels_request(c1, "sb_ov", timeout=None)
+    assert recorded_calls[-1] == ("sb_ov", {})
+
+    # 3. Callable override that raises TypeError on request_options falls back cleanly.
+    c2 = _FakeOverrideClient(_OverrideWithoutRequestOptions(), timeout=30.0)
+    res2 = await sandbox_mod._list_tunnels_request(c2, "sb_fb", timeout=25.0)
+    assert 9001 in res2
+    assert recorded_calls[-1] == ("sb_fb", {"replica": 0, "timeout": 25.0})

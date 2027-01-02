@@ -552,6 +552,10 @@ class AsyncTTYSession:
                 ):
                     auth_retried = True
                     stale_token = self._token
+                    retry_kwargs = dict(self._start_kwargs)
+                    if dropped_server_timeout:
+                        retry_kwargs.pop("timeout_seconds", None)
+                        self._start_kwargs = retry_kwargs
                     retry_timeout: float | None = None
                     if self._client_deadline is not None:
                         retry_timeout = self._client_deadline - time.monotonic()
@@ -560,7 +564,7 @@ class AsyncTTYSession:
                             self._exit_code = 124
                             return
                     if not await self._reconnect_without_timeout(
-                        self._start_kwargs,
+                        retry_kwargs,
                         retry_timeout,
                         session_pb2,
                         session_pb2_grpc,
@@ -1328,7 +1332,7 @@ class _AutoGunzipDecoder:
             while self._decomp.unconsumed_tail:
                 tail_in = self._decomp.unconsumed_tail
                 yield from self._iter_decompress_gzip(tail_in)
-                if self._decomp.eof:
+                if self._decomp.eof or self._decomp.unconsumed_tail == tail_in:
                     break
             tail = bytes(self._decomp.flush())
             if tail:
@@ -1467,6 +1471,112 @@ def _safe_join(root: str, rel_posix: str, *, create_parents: bool = True) -> str
     return cur
 
 
+_MAX_SYMLINK_DEPTH = 40
+
+
+def _is_within_root(root_real: str, candidate_real: str) -> bool:
+    """Return True if canonical ``candidate_real`` is ``root_real`` or a descendant of it."""
+    try:
+        return os.path.commonpath([root_real, candidate_real]) == root_real
+    except ValueError:
+        return False
+
+
+def _split_symlink_parts(target_text: str) -> tuple[str | None, list[str]]:
+    """Split a symlink target into ``(abs_root_or_none, components)``."""
+    is_abs = target_text.startswith("/") or os.path.isabs(target_text)
+    if os.sep == "/":
+        if is_abs:
+            return "/", [p for p in target_text.split("/") if p and p != "."]
+        return None, [p for p in target_text.split("/") if p and p != "."]
+    drive, tail = os.path.splitdrive(target_text)
+    norm_tail = tail.replace("\\", "/")
+    parts = [p for p in norm_tail.split("/") if p and p != "."]
+    if is_abs or drive:
+        return (drive + os.sep) if drive else os.sep, parts
+    return None, parts
+
+
+def _resolve_pending_symlink_target(
+    link_real: str,
+    linkname: str,
+    dest_top_real: str,
+    pending_real: Mapping[str, str],
+    member_name: str,
+) -> str:
+    """Iteratively resolve ``linkname`` through ``pending_real`` and existing filesystem symlinks.
+
+    Raises ``SandboxStreamError("invalid_argument", ...)`` if resolution escapes
+    ``dest_top_real`` at any step or exceeds ``_MAX_SYMLINK_DEPTH`` (including cycles).
+    """
+    cur = os.path.dirname(link_real)
+    abs_root, initial_parts = _split_symlink_parts(linkname)
+    if abs_root is not None:
+        raise SandboxStreamError(
+            "invalid_argument",
+            f"refused {member_name!r}: absolute symlink target {linkname!r} is not allowed",
+        )
+    stack = list(reversed(initial_parts))
+    hops = 0
+    while stack:
+        part = stack.pop()
+        if not part or part == ".":
+            continue
+        if part == "..":
+            parent = os.path.dirname(cur)
+            if not _is_within_root(dest_top_real, parent):
+                raise SandboxStreamError(
+                    "invalid_argument",
+                    f"refused {member_name!r}: symlink target {linkname!r} escapes destination",
+                )
+            cur = parent
+            continue
+
+        next_path = os.path.join(cur, part)
+        target_text: str | None = pending_real.get(next_path)
+        if target_text is None:
+            try:
+                st = os.lstat(next_path)
+            except OSError:
+                cur = next_path
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                try:
+                    target_text = os.readlink(next_path)
+                except OSError as exc:
+                    raise SandboxStreamError(
+                        "invalid_argument",
+                        f"refused {member_name!r}: unable to read symlink {next_path!r}: {exc}",
+                    ) from exc
+
+        if target_text is None:
+            cur = next_path
+            continue
+
+        hops += 1
+        if hops > _MAX_SYMLINK_DEPTH:
+            raise SandboxStreamError(
+                "invalid_argument",
+                f"refused {member_name!r}: symlink target {linkname!r} exceeds maximum symlink depth",
+            )
+        if not target_text or "\x00" in target_text:
+            raise SandboxStreamError(
+                "invalid_argument",
+                f"refused {member_name!r}: unsafe symlink target {linkname!r}",
+            )
+        next_abs_root, next_parts = _split_symlink_parts(target_text)
+        if next_abs_root is not None:
+            cur = next_abs_root
+        stack.extend(reversed(next_parts))
+
+    if not _is_within_root(dest_top_real, cur):
+        raise SandboxStreamError(
+            "invalid_argument",
+            f"refused {member_name!r}: symlink target {linkname!r} escapes destination",
+        )
+    return cur
+
+
 def _validate_symlink_target(local: str, name: str, linkname: str, member_name: str) -> None:
     """Reject NUL bytes, absolute targets, and relative symlink targets that escape the destination."""
     if not linkname or "\x00" in linkname:
@@ -1551,6 +1661,7 @@ def _extract_tar(
     # Symlinks are created after every other member so none can redirect a later write
     # (target path -> link text; a later member at the same path replaces it).
     pending_links: dict[str, str] = {}
+    pending_link_names: dict[str, str] = {}
     extracted_files: set[str] = set()
     extracted_dirs: set[str] = set()
     remaining_bytes = [effective_max_bytes]
@@ -1581,6 +1692,7 @@ def _extract_tar(
                     on_member(local)
                 target = _safe_join(dest_root, local)
                 pending_links.pop(target, None)
+                pending_link_names.pop(target, None)
                 extracted_files.discard(target)
                 mode = (member.mode & 0o777) & ~umask
                 mtime = float(member.mtime)
@@ -1615,6 +1727,7 @@ def _extract_tar(
                 elif member.issym():
                     _validate_symlink_target(local, name, member.linkname, member.name)
                     pending_links[target] = member.linkname
+                    pending_link_names[target] = member.name
                 elif member.islnk():
                     link_local = _local_name(member.linkname, base, name)
                     if name != "." and link_local == name:
@@ -1629,6 +1742,7 @@ def _extract_tar(
                         _validate_symlink_target(local, name, pending_links[link_src], member.name)
                         _replace_non_dir(target)
                         pending_links[target] = pending_links[link_src]
+                        pending_link_names[target] = member.name
                         continue
                     if link_src not in extracted_files:
                         is_dir = link_src in extracted_dirs
@@ -1684,10 +1798,47 @@ def _extract_tar(
         raise SandboxStreamError("internal", f"corrupt tar stream: {exc}") from exc
 
     _check_cancelled()
-    for link_target, linkname in pending_links.items():
-        _check_cancelled()
-        _replace_non_dir(link_target)
-        os.symlink(linkname, link_target)
+    if pending_links:
+        dest_root_real = os.path.realpath(dest_root)
+        dest_top = dest_root if name == "." else _safe_join(dest_root, name, create_parents=False)
+        dest_top_real = os.path.realpath(dest_top)
+        pending_real = {
+            os.path.join(dest_root_real, os.path.relpath(lp, dest_root)): ln
+            for lp, ln in pending_links.items()
+        }
+        for link_target, linkname in pending_links.items():
+            _check_cancelled()
+            link_real = os.path.join(dest_root_real, os.path.relpath(link_target, dest_root))
+            _resolve_pending_symlink_target(
+                link_real,
+                linkname,
+                dest_top_real,
+                pending_real,
+                pending_link_names.get(link_target, link_target),
+            )
+
+        created_links: list[str] = []
+        try:
+            for link_target, linkname in pending_links.items():
+                _check_cancelled()
+                _replace_non_dir(link_target)
+                os.symlink(linkname, link_target)
+                created_links.append(link_target)
+
+            for link_target in created_links:
+                _check_cancelled()
+                resolved_real = os.path.realpath(link_target)
+                if not _is_within_root(dest_top_real, resolved_real):
+                    raise SandboxStreamError(
+                        "invalid_argument",
+                        f"refused {pending_link_names.get(link_target, link_target)!r}: "
+                        f"symlink target {pending_links[link_target]!r} escapes destination",
+                    )
+        except SandboxStreamError:
+            for created in reversed(created_links):
+                with contextlib.suppress(OSError):
+                    os.unlink(created)
+            raise
 
     for dir_path, dir_mode, dir_mtime in reversed(pending_dirs):
         _check_cancelled()
