@@ -1935,17 +1935,18 @@ async def test_p10_cpjoinr_success_path_cancel_and_loop_checks(tmp_path: Path, m
     q_sym.put(None)
     dest_sym = tmp_path / "dest_sym"
     dest_sym.mkdir()
-    orig_replace = stream_mod._replace_non_dir
+    orig_stash = stream_mod._stash_existing_non_dir
     sym_calls = 0
 
-    def cancel_after_first_symlink(p: str) -> None:
+    def cancel_after_first_symlink(p: str) -> str | None:
         nonlocal sym_calls
         sym_calls += 1
-        orig_replace(p)
+        backup = orig_stash(p)
         if sym_calls == 1:
             ev_sym.set()
+        return backup
 
-    monkeypatch.setattr(stream_mod, "_replace_non_dir", cancel_after_first_symlink)
+    monkeypatch.setattr(stream_mod, "_stash_existing_non_dir", cancel_after_first_symlink)
     with pytest.raises(stream_mod._StreamEnded):
         stream_mod._extract_tar(
             stream_mod._QueueReader(q_sym),

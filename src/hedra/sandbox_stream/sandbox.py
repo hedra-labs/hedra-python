@@ -807,79 +807,20 @@ class AsyncSandbox:
             replica=replica,
             create_config=create_config,
         )
-        if isinstance(create_meta, dict):
-            create_meta["sandbox_id"] = sandbox.id
-
-        if wait or tunnel_specs:
-            try:
-                if wait:
-                    await sandbox.wait_until_active(
-                        timeout=ready_timeout,
-                        poll_interval=poll_interval,
-                        probe_exec=probe_exec,
-                    )
-                for tunnel_port, tunnel_protocol in tunnel_specs:
-                    await sandbox.open_tunnel(
-                        tunnel_port,
-                        protocol=tunnel_protocol,
-                        inbound_cidr_allowlist=inbound_cidr_allowlist,
-                    )
-            except BaseException as exc:
-                should_stop = not caller_supplied_key
-                if not should_stop:
-                    effective_name = name or sandbox.name
-                    log_payload = dict(payload)
-                    if effective_name and not log_payload.get("name"):
-                        log_payload["name"] = effective_name
-                    _logger.warning(
-                        "sandbox create failed during readiness/tunnel setup for sandbox %s "
-                        "(idempotency_key=%s%s); automatic stop skipped",
-                        sandbox.id,
-                        effective_idempotency_key,
-                        _describe_create_payload(log_payload),
-                    )
-                    if isinstance(create_meta, dict):
-                        create_meta["sandbox_id"] = sandbox.id
-                    if isinstance(exc, SandboxStreamError):
-                        exc.details["idempotency_key"] = effective_idempotency_key
-                        exc.details["sandbox_id"] = sandbox.id
-                        if effective_name:
-                            exc.details.setdefault("sandbox_name", effective_name)
-                    else:
-                        with contextlib.suppress(Exception):
-                            setattr(exc, "idempotency_key", effective_idempotency_key)
-                            setattr(exc, "sandbox_id", sandbox.id)
-                            if effective_name:
-                                setattr(exc, "sandbox_name", effective_name)
-                        note_parts = [f"idempotency_key={effective_idempotency_key}", f"sandbox_id={sandbox.id}"]
-                        if effective_name:
-                            note_parts.append(f"sandbox_name={effective_name}")
-                        _add_note(exc, " ".join(note_parts))
-                    raise
-                wait_cleanup_err: BaseException | None = None
-                term_task: asyncio.Task[None] = asyncio.create_task(sandbox.terminate())
-                _track_recovery_task(
-                    resolved_client,
-                    term_task,
-                    idempotency_key=effective_idempotency_key,
-                    sandbox_id=sandbox.id,
-                )
-                try:
-                    await asyncio.shield(term_task)
-                except BaseException as term_exc:
-                    wait_cleanup_err = term_exc
-                if isinstance(create_meta, dict) and wait_cleanup_err is not None:
-                    create_meta["cleanup_error"] = wait_cleanup_err
-                if wait_cleanup_err is not None:
-                    if isinstance(exc, SandboxStreamError):
-                        exc.details["sandbox_id"] = sandbox.id
-                        exc.details["cleanup_error"] = str(wait_cleanup_err)
-                    else:
-                        with contextlib.suppress(Exception):
-                            setattr(exc, "sandbox_id", sandbox.id)
-                            setattr(exc, "cleanup_error", wait_cleanup_err)
-                        _add_note(exc, f"sandbox_id={sandbox.id} cleanup_error={wait_cleanup_err}")
-                raise
+        await _finalize_created_sandbox(
+            sandbox,
+            resolved_client,
+            wait=wait,
+            ready_timeout=ready_timeout,
+            poll_interval=poll_interval,
+            probe_exec=probe_exec,
+            tunnel_specs=tunnel_specs,
+            inbound_cidr_allowlist=inbound_cidr_allowlist,
+            should_stop=not caller_supplied_key,
+            effective_idempotency_key=effective_idempotency_key,
+            name=name,
+            payload=payload,
+        )
 
         return sandbox
 
@@ -1213,7 +1154,32 @@ class AsyncSandbox:
                 raise
             if in_progress and raced.status in _TERMINAL_SANDBOX_STATUSES:
                 raise
-            if wait:
+            if in_progress:
+                tunnel_specs = _collect_tunnel_specs(
+                    encrypted_ports=encrypted_ports,
+                    h2_ports=h2_ports,
+                    unencrypted_ports=unencrypted_ports,
+                    inbound_cidr_allowlist=inbound_cidr_allowlist,
+                )
+                effective_key = idempotency_key or str(exc.details.get("idempotency_key") or "")
+                log_payload: dict[str, Any] = {"name": name}
+                if labels is not None:
+                    log_payload["labels"] = dict(labels)
+                await _finalize_created_sandbox(
+                    raced,
+                    client,
+                    wait=wait,
+                    ready_timeout=ready_timeout,
+                    poll_interval=poll_interval,
+                    probe_exec=probe_exec,
+                    tunnel_specs=tunnel_specs,
+                    inbound_cidr_allowlist=inbound_cidr_allowlist,
+                    should_stop=idempotency_key is None,
+                    effective_idempotency_key=effective_key,
+                    name=name,
+                    payload=log_payload,
+                )
+            elif wait:
                 await raced.wait_until_active(
                     timeout=ready_timeout,
                     poll_interval=poll_interval,
@@ -2779,7 +2745,10 @@ class AsyncSandbox:
         mid-stream fallbacks do not nest) if transfers are unavailable, egress is
         blocked, or the blob download fails. ``max_bytes`` and ``max_members``
         optionally bound total extracted bytes and archive members (``None`` for
-        unlimited).
+        unlimited). Symlinks whose targets are absolute, form a loop, exceed
+        4096 bytes, or resolve outside the copied directory are skipped with a
+        warning; copy a parent directory holding both the symlink and its target
+        to preserve them.
         """
         _ = blob_threshold_bytes  # symmetric knob with cp_to
         _validate_extract_limits(max_bytes, max_members)
@@ -2800,23 +2769,14 @@ class AsyncSandbox:
             )
             if transferred:
                 return
+        cp_kwargs: dict[str, Any] = {"compress": compress}
+        if max_bytes is not None:
+            cp_kwargs["max_bytes"] = max_bytes
+        if max_members is not None:
+            cp_kwargs["max_members"] = max_members
         if resolved_target is not None:
-            await self.stream.cp_from(
-                remote_path,
-                local_path,
-                compress=compress,
-                max_bytes=max_bytes,
-                max_members=max_members,
-                _resolved_target=resolved_target,
-            )
-        else:
-            await self.stream.cp_from(
-                remote_path,
-                local_path,
-                compress=compress,
-                max_bytes=max_bytes,
-                max_members=max_members,
-            )
+            cp_kwargs["_resolved_target"] = resolved_target
+        await self.stream.cp_from(remote_path, local_path, **cp_kwargs)
 
     async def upload(
         self,
@@ -4076,6 +4036,98 @@ async def _delete_snapshot_request(client: Any, snapshot_id: str) -> None:
     await _api_request(client, "DELETE", f"sandboxes/snapshots/{quoted}")
 
 
+async def _finalize_created_sandbox(
+    sandbox: AsyncSandbox,
+    resolved_client: Any,
+    *,
+    wait: bool,
+    ready_timeout: float,
+    poll_interval: float,
+    probe_exec: bool,
+    tunnel_specs: Sequence[tuple[int, str]],
+    inbound_cidr_allowlist: Sequence[str] | None,
+    should_stop: bool,
+    effective_idempotency_key: str,
+    name: str | None,
+    payload: Mapping[str, Any],
+) -> None:
+    create_meta = getattr(asyncio.current_task(), "_hedra_create_meta", None)
+    if isinstance(create_meta, dict):
+        create_meta["sandbox_id"] = sandbox.id
+
+    if not (wait or tunnel_specs):
+        return
+
+    try:
+        if wait:
+            await sandbox.wait_until_active(
+                timeout=ready_timeout,
+                poll_interval=poll_interval,
+                probe_exec=probe_exec,
+            )
+        for tunnel_port, tunnel_protocol in tunnel_specs:
+            await sandbox.open_tunnel(
+                tunnel_port,
+                protocol=tunnel_protocol,
+                inbound_cidr_allowlist=inbound_cidr_allowlist,
+            )
+    except BaseException as exc:
+        if not should_stop:
+            effective_name = name or sandbox.name
+            log_payload = dict(payload)
+            if effective_name and not log_payload.get("name"):
+                log_payload["name"] = effective_name
+            _logger.warning(
+                "sandbox create failed during readiness/tunnel setup for sandbox %s "
+                "(idempotency_key=%s%s); automatic stop skipped",
+                sandbox.id,
+                effective_idempotency_key,
+                _describe_create_payload(log_payload),
+            )
+            if isinstance(create_meta, dict):
+                create_meta["sandbox_id"] = sandbox.id
+            if isinstance(exc, SandboxStreamError):
+                exc.details["idempotency_key"] = effective_idempotency_key
+                exc.details["sandbox_id"] = sandbox.id
+                if effective_name:
+                    exc.details.setdefault("sandbox_name", effective_name)
+            else:
+                with contextlib.suppress(Exception):
+                    setattr(exc, "idempotency_key", effective_idempotency_key)
+                    setattr(exc, "sandbox_id", sandbox.id)
+                    if effective_name:
+                        setattr(exc, "sandbox_name", effective_name)
+                note_parts = [f"idempotency_key={effective_idempotency_key}", f"sandbox_id={sandbox.id}"]
+                if effective_name:
+                    note_parts.append(f"sandbox_name={effective_name}")
+                _add_note(exc, " ".join(note_parts))
+            raise
+        wait_cleanup_err: BaseException | None = None
+        term_task: asyncio.Task[None] = asyncio.create_task(sandbox.terminate())
+        _track_recovery_task(
+            resolved_client,
+            term_task,
+            idempotency_key=effective_idempotency_key,
+            sandbox_id=sandbox.id,
+        )
+        try:
+            await asyncio.shield(term_task)
+        except BaseException as term_exc:
+            wait_cleanup_err = term_exc
+        if isinstance(create_meta, dict) and wait_cleanup_err is not None:
+            create_meta["cleanup_error"] = wait_cleanup_err
+        if wait_cleanup_err is not None:
+            if isinstance(exc, SandboxStreamError):
+                exc.details["sandbox_id"] = sandbox.id
+                exc.details["cleanup_error"] = str(wait_cleanup_err)
+            else:
+                with contextlib.suppress(Exception):
+                    setattr(exc, "sandbox_id", sandbox.id)
+                    setattr(exc, "cleanup_error", wait_cleanup_err)
+                _add_note(exc, f"sandbox_id={sandbox.id} cleanup_error={wait_cleanup_err}")
+        raise
+
+
 def _is_safe_transfer_url(url: Any) -> bool:
     """Return True if ``url`` is a non-empty http(s) URL safe for curl config and HTTP requests."""
     if not isinstance(url, str) or not url:
@@ -4140,21 +4192,32 @@ _BLOB_PULL_SCRIPT = (
     "  tar_rc=$?\n"
     '  if [ -s "$errf" ]; then exit "$(cat "$errf")"; fi\n'
     '  if [ "$tar_rc" -ne 0 ]; then exit "$tar_rc"; fi\n'
-    '  if [ -d "$1" ]; then\n'
-    '    if [ -d "$staged" ]; then\n'
-    '      (tar -cf - -C "$staged" . || echo $? > "$errf") | tar -xf - -C "$1"\n'
-    "    else\n"
-    '      (tar -cf - -C "$tmp" -- "$3" || echo $? > "$errf") | tar -xf - -C "$1"\n'
-    "    fi\n"
-    "    merge_rc=$?\n"
-    '    if [ -s "$errf" ]; then exit "$(cat "$errf")"; fi\n'
-    '    exit "$merge_rc"\n'
-    "  else\n"
-    '    if [ -L "$1" ] || [ -e "$1" ]; then\n'
-    '      rm -f -- "$1" || exit $?\n'
-    "    fi\n"
-    '    mv -- "$staged" "$1"\n'
+    '  if [ ! -d "$1" ]; then\n'
+    '    if [ -L "$1" ] || [ -e "$1" ]; then rm -f -- "$1" 2>/dev/null; fi\n'
+    '    mv -T -- "$staged" "$1" 2>/dev/null && exit 0\n'
+    '    if [ -d "$staged" ]; then mkdir -p -- "$1" || exit $?\n'
+    '    elif [ ! -d "$1" ]; then mv -- "$staged" "$1"; exit $?; fi\n'
     "  fi\n"
+    "  tar_x_opts=\n"
+    "  if tar --no-overwrite-dir --version >/dev/null 2>&1; then tar_x_opts=--no-overwrite-dir; fi\n"
+    '  if [ -d "$staged" ]; then\n'
+    '    if [ -n "$tar_x_opts" ]; then\n'
+    '      (tar -cf - -C "$staged" -- . || echo $? > "$errf") | tar $tar_x_opts -xf - -C "$1"\n'
+    "    else\n"
+    '      dest="$1"\n'
+    "      set --\n"
+    '      for entry in "$staged"/* "$staged"/.[!.]* "$staged"/..?*; do\n'
+    '        if [ -e "$entry" ] || [ -L "$entry" ]; then set -- "$@" "./${entry#"$staged"/}"; fi\n'
+    "      done\n"
+    '      if [ "$#" -eq 0 ]; then exit 0; fi\n'
+    '      (tar -cf - -C "$staged" "$@" || echo $? > "$errf") | tar -xf - -C "$dest"\n'
+    "    fi\n"
+    "  else\n"
+    '    (tar -cf - -C "$tmp" -- "$3" || echo $? > "$errf") | tar $tar_x_opts -xf - -C "$1"\n'
+    "  fi\n"
+    "  merge_rc=$?\n"
+    '  if [ -s "$errf" ]; then exit "$(cat "$errf")"; fi\n'
+    '  exit "$merge_rc"\n'
     "fi"
 )
 
@@ -4186,7 +4249,7 @@ _BLOB_PUSH_SCRIPT = (
     "        if resp.status >= 400:\n"
     "            raise SystemExit(resp.status)'\n"
     'elif command -v curl >/dev/null 2>&1 && [ -z "${_HEDRA_TRANSFER_HEADERS:-}" ]; then\n'
-    '  printf \'url = "%s"\\n\' "$_HEDRA_TRANSFER_URL" | curl -fsSL --proto =http,https --proto-redir =http,https --connect-timeout 15 --speed-time 30 --speed-limit 1 -X PUT -T "$tmp" -K -\n'
+    '  printf \'url = "%s"\\n\' "$_HEDRA_TRANSFER_URL" | curl -fsSL --proto =http,https --proto-redir =http,https --connect-timeout 15 --speed-time 300 --speed-limit 1 -X PUT -T "$tmp" -K -\n'
     "else\n"
     "  exit 127\n"
     "fi"

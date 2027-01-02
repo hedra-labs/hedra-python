@@ -19,6 +19,7 @@ import socket
 import stat
 import struct
 import tarfile
+import tempfile
 import threading
 import time
 import zlib
@@ -641,12 +642,21 @@ class AsyncTTYSession:
                     self._timed_out = True
                     self._exit_code = 124
                     return False
+                mint_task: asyncio.Task[tuple[Any, Any]] = asyncio.create_task(get_session_coro)
                 try:
-                    channel, creds = await asyncio.wait_for(get_session_coro, timeout=mint_remaining)
-                except asyncio.TimeoutError:
+                    done, _ = await asyncio.wait({mint_task}, timeout=mint_remaining)
+                except BaseException:
+                    if not mint_task.done():
+                        mint_task.cancel()
+                    await asyncio.gather(mint_task, return_exceptions=True)
+                    raise
+                if not done:
+                    mint_task.cancel()
+                    await asyncio.gather(mint_task, return_exceptions=True)
                     self._timed_out = True
                     self._exit_code = 124
                     return False
+                channel, creds = mint_task.result()
             else:
                 channel, creds = await get_session_coro
             if self._closed or self._any_input_sent:
@@ -1498,6 +1508,7 @@ def _safe_join(root: str, rel_posix: str, *, create_parents: bool = True) -> str
 
 _MAX_SYMLINK_DEPTH = 40
 _MAX_SYMLINK_TARGET_BYTES = 4096
+_MAX_SKIPPED_SYMLINK_WARNINGS = 5
 
 
 def _truncate_for_log(text: str, limit: int = 120) -> str:
@@ -1506,14 +1517,40 @@ def _truncate_for_log(text: str, limit: int = 120) -> str:
     return text[:limit] + f"... ({len(text)} chars)"
 
 
-def _rollback_symlink(link_target: str, created_stat: os.stat_result, prev_symlink_target: str | None) -> None:
-    """Remove a newly-created symlink (if still the same inode) and restore any pre-existing link."""
+def _stash_existing_non_dir(path: str) -> str | None:
+    """Move a pre-existing non-directory entry aside to a sibling temp path so rollback can restore it."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISDIR(st.st_mode):
+        raise SandboxStreamError("invalid_argument", f"{path} is a directory")
+    parent = os.path.dirname(path) or "."
+    fd, backup_path = tempfile.mkstemp(prefix=".hedra-link-bak.", dir=parent)
+    os.close(fd)
+    try:
+        os.replace(path, backup_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(backup_path)
+        raise
+    return backup_path
+
+
+def _rollback_symlink(link_target: str, created_stat: os.stat_result, backup_path: str | None) -> None:
+    """Remove a newly-created symlink (if still the same inode) and restore any stashed entry."""
+    restored = False
     with contextlib.suppress(OSError):
         cur_stat = os.lstat(link_target)
         if cur_stat.st_dev == created_stat.st_dev and cur_stat.st_ino == created_stat.st_ino:
-            os.unlink(link_target)
-            if prev_symlink_target is not None:
-                os.symlink(prev_symlink_target, link_target)
+            if backup_path is not None:
+                os.replace(backup_path, link_target)
+                restored = True
+            else:
+                os.unlink(link_target)
+    if backup_path is not None and not restored:
+        with contextlib.suppress(OSError):
+            os.unlink(backup_path)
 
 
 def _is_within_root(root_real: str, candidate_real: str) -> bool:
@@ -1701,10 +1738,16 @@ def _validate_extract_limits(
 ) -> tuple[int | None, int | None]:
     effective_max_bytes = _MAX_EXTRACT_BYTES if max_bytes is None else max_bytes
     effective_max_members = _MAX_EXTRACT_MEMBERS if max_members is None else max_members
-    if effective_max_bytes is not None and (isinstance(effective_max_bytes, bool) or effective_max_bytes < 0):
-        raise ValueError(f"max_bytes must be >= 0, got {effective_max_bytes!r}")
-    if effective_max_members is not None and (isinstance(effective_max_members, bool) or effective_max_members < 0):
-        raise ValueError(f"max_members must be >= 0, got {effective_max_members!r}")
+    if effective_max_bytes is not None:
+        if isinstance(effective_max_bytes, bool) or not isinstance(effective_max_bytes, int):
+            raise ValueError(f"max_bytes must be a non-negative int or None, got {effective_max_bytes!r}")
+        if effective_max_bytes < 0:
+            raise ValueError(f"max_bytes must be >= 0, got {effective_max_bytes!r}")
+    if effective_max_members is not None:
+        if isinstance(effective_max_members, bool) or not isinstance(effective_max_members, int):
+            raise ValueError(f"max_members must be a non-negative int or None, got {effective_max_members!r}")
+        if effective_max_members < 0:
+            raise ValueError(f"max_members must be >= 0, got {effective_max_members!r}")
     return effective_max_bytes, effective_max_members
 
 
@@ -1877,6 +1920,7 @@ def _extract_tar(
             os.path.join(dest_root_real, os.path.relpath(lp, dest_root)): ln for lp, ln in pending_links.items()
         }
         safe_links: list[tuple[str, str, str]] = []
+        skipped_symlinks = 0
         for link_target, linkname in pending_links.items():
             _check_cancelled()
             member_name = pending_link_names.get(link_target, link_target)
@@ -1892,53 +1936,71 @@ def _extract_tar(
                     member_name,
                 )
             except SandboxStreamError as exc:
-                _logger.warning(
-                    "skipping unsafe symlink %r -> %r: %s",
-                    member_name,
-                    _truncate_for_log(linkname),
-                    exc.message,
-                )
+                skipped_symlinks += 1
+                if skipped_symlinks <= _MAX_SKIPPED_SYMLINK_WARNINGS:
+                    _logger.warning(
+                        "skipping unsafe symlink %r -> %r: %s",
+                        member_name,
+                        _truncate_for_log(linkname),
+                        exc.message,
+                    )
                 continue
             safe_links.append((link_target, linkname, member_name))
 
         created_links: list[tuple[str, os.stat_result, str | None, str, str]] = []
+        stashed_backups: set[str] = set()
         try:
             for link_target, linkname, member_name in safe_links:
                 _check_cancelled()
-                prev_symlink_target: str | None = None
-                with contextlib.suppress(OSError):
-                    prev_st = os.lstat(link_target)
-                    if stat.S_ISLNK(prev_st.st_mode):
-                        prev_symlink_target = os.readlink(link_target)
-                _replace_non_dir(link_target)
+                backup_path = _stash_existing_non_dir(link_target)
+                if backup_path is not None:
+                    stashed_backups.add(backup_path)
                 try:
                     os.symlink(linkname, link_target)
                 except BaseException:
-                    if prev_symlink_target is not None:
+                    if backup_path is not None:
                         with contextlib.suppress(OSError):
-                            os.symlink(prev_symlink_target, link_target)
+                            os.replace(backup_path, link_target)
+                            stashed_backups.discard(backup_path)
                     raise
                 created_stat = os.lstat(link_target)
-                created_links.append((link_target, created_stat, prev_symlink_target, member_name, linkname))
+                created_links.append((link_target, created_stat, backup_path, member_name, linkname))
 
             unsafe_created: list[tuple[str, os.stat_result, str | None, str, str]] = []
             for entry in created_links:
                 _check_cancelled()
-                link_target, _created_stat, _prev, member_name, linkname = entry
+                link_target, _created_stat, _backup, member_name, linkname = entry
                 resolved_real = os.path.realpath(link_target)
                 if not _is_within_root(dest_top_real, resolved_real):
                     unsafe_created.append(entry)
-            for link_target, created_stat, prev_symlink_target, member_name, linkname in reversed(unsafe_created):
-                _logger.warning(
-                    "dropping unsafe symlink %r -> %r: symlink target escapes destination",
-                    member_name,
-                    _truncate_for_log(linkname),
-                )
-                _rollback_symlink(link_target, created_stat, prev_symlink_target)
+            for link_target, created_stat, backup_path, member_name, linkname in reversed(unsafe_created):
+                skipped_symlinks += 1
+                if skipped_symlinks <= _MAX_SKIPPED_SYMLINK_WARNINGS:
+                    _logger.warning(
+                        "dropping unsafe symlink %r -> %r: symlink target escapes destination",
+                        member_name,
+                        _truncate_for_log(linkname),
+                    )
+                _rollback_symlink(link_target, created_stat, backup_path)
+                if backup_path is not None:
+                    stashed_backups.discard(backup_path)
         except SandboxStreamError:
-            for link_target, created_stat, prev_symlink_target, _member_name, _linkname in reversed(created_links):
-                _rollback_symlink(link_target, created_stat, prev_symlink_target)
+            for link_target, created_stat, backup_path, _member_name, _linkname in reversed(created_links):
+                _rollback_symlink(link_target, created_stat, backup_path)
+                if backup_path is not None:
+                    stashed_backups.discard(backup_path)
             raise
+        finally:
+            for backup_path in list(stashed_backups):
+                with contextlib.suppress(OSError):
+                    os.unlink(backup_path)
+            stashed_backups.clear()
+            if skipped_symlinks > _MAX_SKIPPED_SYMLINK_WARNINGS:
+                _logger.warning(
+                    "skipped %d unsafe symlinks in total (%d additional warnings suppressed)",
+                    skipped_symlinks,
+                    skipped_symlinks - _MAX_SKIPPED_SYMLINK_WARNINGS,
+                )
 
     for dir_path, dir_mode, dir_mtime in reversed(pending_dirs):
         _check_cancelled()
@@ -2617,7 +2679,10 @@ class AsyncSandboxStream:
         in-progress file write to finish before raising so no background
         extractor thread can race with a subsequent retry. ``max_bytes`` and
         ``max_members`` optionally bound total extracted bytes and archive
-        members (``None`` for unlimited).
+        members (``None`` for unlimited). Symlinks whose targets are absolute,
+        form a loop, exceed 4096 bytes, or resolve outside the copied directory
+        are skipped with a warning; copy a parent directory holding both the
+        symlink and its target to preserve them.
         """
         _validate_extract_limits(max_bytes, max_members)
         clean_remote = _validate_remote(remote_path)

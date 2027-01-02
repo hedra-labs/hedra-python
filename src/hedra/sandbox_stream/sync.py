@@ -1083,7 +1083,12 @@ class SyncSandbox:
         If interrupted (e.g. ``KeyboardInterrupt``) while ``POST /sandboxes`` is in
         flight, waits up to ~95 s for idempotent recovery to discover and stop any
         created sandbox (a second ``KeyboardInterrupt`` exits the wait immediately
-        with ``idempotency_key`` attached).
+        with ``idempotency_key`` attached). Likewise, if readiness waiting
+        (``wait=True``) or initial tunnel setup fails or is interrupted after
+        ``POST /sandboxes`` returns ``201``, the created sandbox is automatically
+        stopped. Passing a caller-supplied ``idempotency_key`` turns off
+        automatic stop in both cases (including after ``201``), logs a warning,
+        and attaches ``sandbox_id`` to the raised exception.
         """
         resolved_client = _resolve_sync_client(client)
         runner, async_client = _get_sync_bridge(resolved_client)
@@ -2266,7 +2271,10 @@ class SyncSandbox:
         Ctrl-C, or when the client is closed and its drain timeout passes, and
         the write may then still be running. ``max_bytes`` and ``max_members``
         optionally bound total extracted bytes and archive members (``None`` for
-        unlimited).
+        unlimited). Symlinks whose targets are absolute, form a loop, exceed
+        4096 bytes, or resolve outside the copied directory are skipped with a
+        warning; copy a parent directory holding both the symlink and its target
+        to preserve them.
         """
         self._runner.run(
             self._inner.cp_from(
