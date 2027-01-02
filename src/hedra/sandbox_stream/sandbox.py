@@ -819,6 +819,34 @@ class AsyncSandbox:
                         inbound_cidr_allowlist=inbound_cidr_allowlist,
                     )
             except BaseException as exc:
+                should_stop = (not caller_supplied_key) and not _adopt_existing_name
+                if not should_stop:
+                    log_payload = dict(payload)
+                    if sandbox.name and not log_payload.get("name"):
+                        log_payload["name"] = sandbox.name
+                    _logger.warning(
+                        "sandbox create failed during readiness/tunnel setup for sandbox %s "
+                        "(idempotency_key=%s%s); automatic stop skipped",
+                        sandbox.id,
+                        effective_idempotency_key,
+                        _describe_create_payload(log_payload),
+                    )
+                    if isinstance(create_meta, dict):
+                        create_meta["sandbox_id"] = sandbox.id
+                    if isinstance(exc, SandboxStreamError):
+                        exc.details["idempotency_key"] = effective_idempotency_key
+                        exc.details["sandbox_id"] = sandbox.id
+                        if name is not None:
+                            exc.details.setdefault("sandbox_name", name)
+                    else:
+                        with contextlib.suppress(Exception):
+                            setattr(exc, "idempotency_key", effective_idempotency_key)
+                            setattr(exc, "sandbox_id", sandbox.id)
+                        note_parts = [f"idempotency_key={effective_idempotency_key}", f"sandbox_id={sandbox.id}"]
+                        if name is not None:
+                            note_parts.append(f"sandbox_name={name}")
+                        _add_note(exc, " ".join(note_parts))
+                    raise
                 wait_cleanup_err: BaseException | None = None
                 term_task: asyncio.Task[None] = asyncio.create_task(sandbox.terminate())
                 _track_recovery_task(
@@ -1162,7 +1190,9 @@ class AsyncSandbox:
                 _adopt_existing_name=True,
             )
         except SandboxStreamError as exc:
-            is_conflict = exc.code in ("conflict", "already_exists") or exc.details.get("http_status") == 409
+            is_conflict = not _is_in_progress_conflict(exc) and (
+                exc.code in ("conflict", "already_exists") or exc.details.get("http_status") == 409
+            )
             if not is_conflict:
                 raise
             raced = await cls.from_name(client, name, replica=replica)
@@ -2283,11 +2313,11 @@ class AsyncSandbox:
                 cfg[rk] = int(res_map[rk])
             elif rk in self._data and self._data[rk] is not None:
                 cfg[rk] = int(self._data[rk])
-        if "labels" in self._data or "labels" in cfg:
+        if "labels" in self._data and self._data["labels"] is not None:
             cfg["labels"] = self.labels
         if "dind" in self._data and self._data["dind"] is not None:
             cfg["dind"] = bool(self._data["dind"])
-        if "volumes" in self._data or "volumes" in cfg:
+        if "volumes" in self._data and self._data["volumes"] is not None:
             cfg["volumes"] = self.volumes
         if "idle" in self._data and self._data["idle"] is not None:
             cfg["idle"] = bool(self._data["idle"])
@@ -2842,12 +2872,14 @@ class AsyncSandbox:
             upload_headers = _extract_str_headers(transfer.get("upload_headers"))
             download_url = transfer.get("download_url")
             download_headers = _extract_str_headers(transfer.get("download_headers"))
-            if not download_url or not isinstance(download_url, str):
+            if not _is_safe_transfer_url(download_url):
                 return False
+            assert isinstance(download_url, str)
 
             if not reused:
-                if not upload_url or not isinstance(upload_url, str):
+                if not _is_safe_transfer_url(upload_url):
                     return False
+                assert isinstance(upload_url, str)
                 put_headers = dict(upload_headers)
                 if not any(k.lower() == "content-length" for k in put_headers):
                     put_headers["Content-Length"] = str(size_bytes)
@@ -2932,8 +2964,9 @@ class AsyncSandbox:
         upload_headers = _extract_str_headers(transfer.get("upload_headers"))
         download_url = transfer.get("download_url")
         download_headers = _extract_str_headers(transfer.get("download_headers"))
-        if not upload_url or not isinstance(upload_url, str) or not download_url or not isinstance(download_url, str):
+        if not _is_safe_transfer_url(upload_url) or not _is_safe_transfer_url(download_url):
             return False
+        assert isinstance(upload_url, str) and isinstance(download_url, str)
 
         push_env: dict[str, str] = {"_HEDRA_TRANSFER_URL": upload_url}
         if upload_headers:
@@ -2977,6 +3010,8 @@ class AsyncSandbox:
         extractor.start()
         decoder = _AutoGunzipDecoder()
         download_failed = False
+        started_extracting = False
+        download_err: SandboxStreamError | None = None
         completed = False
         transfer_cancelled = False
         try:
@@ -2990,18 +3025,33 @@ class AsyncSandbox:
                     async for chunk in resp.aiter_bytes(65536):
                         if extract_failed.is_set():
                             break
-                        decoded = decoder.feed(chunk)
-                        if decoded:
+                        for decoded in decoder.iter_feed(chunk):
+                            started_extracting = True
                             if not await _put_queue_item(recv_q, decoded, stop_event=extract_failed):
                                 break
+                        if extract_failed.is_set():
+                            break
                     if not extract_failed.is_set():
-                        tail = decoder.finish()
-                        if tail:
-                            await _put_queue_item(recv_q, tail, stop_event=extract_failed)
+                        for tail in decoder.iter_finish():
+                            started_extracting = True
+                            if not await _put_queue_item(recv_q, tail, stop_event=extract_failed):
+                                break
                     if not extract_failed.is_set():
                         completed = True
-        except (httpx.HTTPError, zlib.error):
+        except httpx.HTTPError as exc:
             download_failed = True
+            if started_extracting:
+                download_err = SandboxStreamError(
+                    "internal",
+                    f"cp_from {remote_path} incomplete: blob download failed mid-stream: {exc}",
+                )
+        except zlib.error as exc:
+            download_failed = True
+            if started_extracting:
+                download_err = SandboxStreamError(
+                    "internal",
+                    f"cp_from {remote_path} incomplete: corrupt gzip stream: {exc}",
+                )
         except asyncio.CancelledError:
             transfer_cancelled = True
             raise
@@ -3052,10 +3102,18 @@ class AsyncSandbox:
                 wait_cancel = None
                 put_exc = None
 
-        if extract_err:
-            # Taken off the list: its traceback holds this frame, which would be a cycle.
-            raise extract_err.pop(0)
-        return not download_failed
+        try:
+            if extract_err:
+                # Taken off the list: its traceback holds this frame, which would be a cycle.
+                raise extract_err.pop(0)
+            if download_err is not None:
+                err = download_err
+                download_err = None
+                raise err
+            return not download_failed
+        finally:
+            extract_err.clear()
+            download_err = None
 
     def port_forward(
         self,
@@ -3183,6 +3241,17 @@ def _is_retryable_create_error(exc: BaseException) -> bool:
     return False
 
 
+def _is_enveloped_503_refusal(exc: BaseException) -> bool:
+    """Return True if ``exc`` is an API-enveloped 503 UNAVAILABLE refusal that released the key."""
+    if not isinstance(exc, SandboxStreamError):
+        return False
+    return (
+        exc.details.get("http_status") == 503
+        and exc.code == "unavailable"
+        and _UNDECIDED_CREATE_503_PHRASE not in exc.message.lower()
+    )
+
+
 def _is_uncertain_post_error(exc: BaseException) -> bool:
     """Return True if a failed POST /sandboxes attempt may have reached the server."""
     if _is_definitely_unsent_error(exc):
@@ -3207,20 +3276,20 @@ def _is_uncertain_post_error(exc: BaseException) -> bool:
         # (a load balancer's, or another JSON shape such as a proxy's numeric code) and, from a
         # server that predates SANDBOX_START_UNKNOWN, the same undecided answer coded
         # UNAVAILABLE, which only its message tells apart.
-        if status == 503 and exc.code == "unavailable" and _UNDECIDED_CREATE_503_PHRASE not in exc.message.lower():
+        if _is_enveloped_503_refusal(exc):
             return False
         return True
     return False
 
 
 def _retry_delay(exc: BaseException | None, default_backoff: float, remaining: float) -> float:
-    """Compute the sleep: the backoff is a floor, and Retry-After can only lengthen it."""
+    """Compute the sleep: the backoff is a floor, and Retry-After is capped at 60 s."""
     delay = default_backoff
     if isinstance(exc, SandboxStreamError):
         ra = exc.details.get("retry_after")
         if isinstance(ra, (int, float)) and math.isfinite(ra) and ra >= 0:
-            delay = max(float(ra), default_backoff)
-    return max(0.0, min(delay, remaining))
+            delay = max(min(float(ra), _MAX_RETRY_AFTER_SECONDS), default_backoff)
+    return max(0.0, min(delay, remaining, _MAX_RETRY_AFTER_SECONDS))
 
 
 def _client_max_retries(client: Any) -> int:
@@ -3406,7 +3475,7 @@ async def _recover_and_stop_post_leak(
             raise
         except SandboxStreamError as exc:
             last_err = exc
-            if _is_permanent_create_4xx(exc):
+            if _is_permanent_create_4xx(exc) or _is_enveloped_503_refusal(exc):
                 _logger.warning(
                     "sandbox create recovery aborted on non-retryable error without confirming stop "
                     "(idempotency_key=%s%s): %s",
@@ -3449,6 +3518,9 @@ async def _recover_and_stop_post_leak(
 
         leaked_id = data.get("id")
         if isinstance(leaked_id, str) and leaked_id:
+            cur = asyncio.current_task()
+            if cur is not None:
+                setattr(cur, "_hedra_recovery_sandbox_id", leaked_id)
             if not stop_recovered:
                 _logger.warning(
                     "sandbox create recovery found sandbox %s (idempotency_key=%s%s); automatic stop skipped",
@@ -3751,6 +3823,12 @@ async def _list_tunnels_request(
     replica: int = 0,
     timeout: float | None = None,
 ) -> dict[int, SandboxTunnel]:
+    client_timeout = _client_timeout_seconds(client)
+    req_timeout: float | None = None
+    if timeout is not None:
+        min_timeout = timeout + 10.0
+        req_timeout = max(client_timeout, min_timeout) if client_timeout is not None else min_timeout
+
     sandboxes = _generated_sandboxes_client(client)
     fn = getattr(sandboxes, "list_tunnels", None) or getattr(sandboxes, "tunnels", None)
     params: dict[str, Any] = {}
@@ -3759,7 +3837,13 @@ async def _list_tunnels_request(
     if timeout is not None:
         params["timeout"] = timeout
     if callable(fn):
-        raw = await (fn(sandbox_id, **params) if params else fn(sandbox_id))
+        if req_timeout is not None:
+            try:
+                raw = await fn(sandbox_id, **params, request_options={"timeout": req_timeout})
+            except TypeError:
+                raw = await (fn(sandbox_id, **params) if params else fn(sandbox_id))
+        else:
+            raw = await (fn(sandbox_id, **params) if params else fn(sandbox_id))
     else:
         quoted = urllib.parse.quote(sandbox_id, safe="")
         _, raw = await _api_request(
@@ -3767,6 +3851,7 @@ async def _list_tunnels_request(
             "GET",
             f"sandboxes/{quoted}/tunnels",
             params=params or None,
+            timeout=req_timeout,
         )
 
     result: dict[int, SandboxTunnel] = {}
@@ -3945,6 +4030,11 @@ async def _delete_snapshot_request(client: Any, snapshot_id: str) -> None:
     await _api_request(client, "DELETE", f"sandboxes/snapshots/{quoted}")
 
 
+def _is_safe_transfer_url(url: Any) -> bool:
+    """Return True if ``url`` is a non-empty string safe for curl config and HTTP requests."""
+    return isinstance(url, str) and bool(url) and not any(ch in url for ch in ('"', "\n", "\r", "\x00"))
+
+
 _BLOB_PULL_SCRIPT = (
     'if [ -d "$1" ]; then target_dir="$1"; mode=dir\n'
     'elif [ "${1%/}" != "$1" ]; then exit 2\n'
@@ -3954,35 +4044,48 @@ _BLOB_PULL_SCRIPT = (
     "tmp=\n"
     'trap \'rm -f "$errf"; [ -n "$tmp" ] && rm -rf "$tmp"\' EXIT\n'
     "fetch_blob() {\n"
+    '  case "$_HEDRA_TRANSFER_URL" in *\'"\'*|*\'\n\'*|*\'\r\'*) return 2 ;; esac\n'
     "  if command -v python3 >/dev/null 2>&1; then\n"
     "    python3 -c 'import json, os, shutil, sys, urllib.request\n"
+    'url = os.environ["_HEDRA_TRANSFER_URL"]\n'
+    'if any(c in url for c in ("\\"", "\\n", "\\r")):\n'
+    "    raise SystemExit(2)\n"
     'hdrs = json.loads(os.environ.get("_HEDRA_TRANSFER_HEADERS") or "{}")\n'
-    'req = urllib.request.Request(os.environ["_HEDRA_TRANSFER_URL"], headers=hdrs, method="GET")\n'
-    "with urllib.request.urlopen(req) as resp:\n"
+    'req = urllib.request.Request(url, headers=hdrs, method="GET")\n'
+    "with urllib.request.urlopen(req, timeout=30) as resp:\n"
     "    shutil.copyfileobj(resp, sys.stdout.buffer, 65536)'\n"
     '  elif command -v curl >/dev/null 2>&1 && [ -z "${_HEDRA_TRANSFER_HEADERS:-}" ]; then\n'
-    '    printf \'url = "%s"\\n\' "$_HEDRA_TRANSFER_URL" | curl -fsSL -K -\n'
+    '    printf \'url = "%s"\\n\' "$_HEDRA_TRANSFER_URL" | curl -fsSL --connect-timeout 15 --speed-time 30 --speed-limit 1 -K -\n'
     "  else\n"
     "    return 127\n"
     "  fi\n"
     "}\n"
-    'if [ "$mode" = "new" ] && [ "$3" = "." ]; then mkdir -- "$1" && cd -- "$1" || exit $?; mode=dir; fi\n'
-    'if [ "$mode" = "dir" ] || [ "$3" = "$4" ]; then\n'
+    'if [ "$mode" = "dir" ]; then\n'
     '  (fetch_blob || echo $? > "$errf") | tar -xzf -\n'
     "  tar_rc=$?\n"
     '  if [ -s "$errf" ]; then exit "$(cat "$errf")"; fi\n'
     '  exit "$tar_rc"\n'
     "else\n"
     '  tmp=$(mktemp -d "$target_dir/.hedra-cp.XXXXXX") || exit 1\n'
-    '  (fetch_blob || echo $? > "$errf") | tar -xzf - -C "$tmp"\n'
-    "  tar_rc=$?\n"
-    '  if [ -s "$errf" ]; then exit "$(cat "$errf")"; fi\n'
-    '  if [ "$tar_rc" -ne 0 ]; then exit "$tar_rc"; fi\n'
-    '  rm -rf -- "$1" && mv -- "$tmp/$3" "$1"\n'
+    '  if [ "$3" = "." ]; then\n'
+    '    mkdir -- "$tmp/out" || exit 1\n'
+    '    (fetch_blob || echo $? > "$errf") | tar -xzf - -C "$tmp/out"\n'
+    "    tar_rc=$?\n"
+    '    if [ -s "$errf" ]; then exit "$(cat "$errf")"; fi\n'
+    '    if [ "$tar_rc" -ne 0 ]; then exit "$tar_rc"; fi\n'
+    '    rm -rf -- "$1" && mv -- "$tmp/out" "$1"\n'
+    "  else\n"
+    '    (fetch_blob || echo $? > "$errf") | tar -xzf - -C "$tmp"\n'
+    "    tar_rc=$?\n"
+    '    if [ -s "$errf" ]; then exit "$(cat "$errf")"; fi\n'
+    '    if [ "$tar_rc" -ne 0 ]; then exit "$tar_rc"; fi\n'
+    '    rm -rf -- "$1" && mv -- "$tmp/$3" "$1"\n'
+    "  fi\n"
     "fi"
 )
 
 _BLOB_PUSH_SCRIPT = (
+    'case "$_HEDRA_TRANSFER_URL" in *\'"\'*|*\'\n\'*|*\'\r\'*) exit 2 ;; esac\n'
     'tmp=$(mktemp "${TMPDIR:-/tmp}/.hedra-xfer.XXXXXX") || exit 1\n'
     "trap 'rm -f \"$tmp\"' EXIT\n"
     "h=\n"
@@ -3991,16 +4094,19 @@ _BLOB_PUSH_SCRIPT = (
     'export _HEDRA_TRANSFER_TMP="$tmp"\n'
     "if command -v python3 >/dev/null 2>&1; then\n"
     "  python3 -c 'import json, os, urllib.request\n"
+    'url = os.environ["_HEDRA_TRANSFER_URL"]\n'
+    'if any(c in url for c in ("\\"", "\\n", "\\r")):\n'
+    "    raise SystemExit(2)\n"
     'hdrs = json.loads(os.environ.get("_HEDRA_TRANSFER_HEADERS") or "{}")\n'
     'path = os.environ["_HEDRA_TRANSFER_TMP"]\n'
     'hdrs.setdefault("Content-Length", str(os.path.getsize(path)))\n'
     'with open(path, "rb") as f:\n'
-    '    req = urllib.request.Request(os.environ["_HEDRA_TRANSFER_URL"], data=f, headers=hdrs, method="PUT")\n'
-    "    with urllib.request.urlopen(req) as resp:\n"
+    '    req = urllib.request.Request(url, data=f, headers=hdrs, method="PUT")\n'
+    "    with urllib.request.urlopen(req, timeout=30) as resp:\n"
     "        if resp.status >= 400:\n"
     "            raise SystemExit(resp.status)'\n"
     'elif command -v curl >/dev/null 2>&1 && [ -z "${_HEDRA_TRANSFER_HEADERS:-}" ]; then\n'
-    '  printf \'url = "%s"\\n\' "$_HEDRA_TRANSFER_URL" | curl -fsSL -X PUT -T "$tmp" -K -\n'
+    '  printf \'url = "%s"\\n\' "$_HEDRA_TRANSFER_URL" | curl -fsSL --connect-timeout 15 --speed-time 30 --speed-limit 1 -X PUT -T "$tmp" -K -\n'
     "else\n"
     "  exit 127\n"
     "fi"

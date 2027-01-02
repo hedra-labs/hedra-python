@@ -1,0 +1,1396 @@
+"""Regression tests for sandbox tar/gzip/link safety, blob fallback, create ownership, and stream reliability."""
+
+from __future__ import annotations
+
+import asyncio
+import errno
+import gzip
+import http.server
+import io
+import logging
+import os
+import queue
+import subprocess
+import tarfile
+import threading
+from collections.abc import AsyncIterator
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import grpc  # type: ignore[import-untyped]
+import grpc.aio  # type: ignore[import-untyped]
+import httpx
+import pytest
+
+from hedra import AsyncHedra
+from hedra.sandbox_stream import sandbox as sandbox_mod
+from hedra.sandbox_stream import stream as stream_mod
+from hedra.sandbox_stream._proto import session_pb2, session_pb2_grpc
+from hedra.sandbox_stream.errors import SandboxStreamError
+from hedra.sandbox_stream.sandbox import AsyncSandbox
+from hedra.sandbox_stream.session import AsyncSandboxSessionManager, SessionCredentials
+from hedra.sandbox_stream.stream import (
+    AsyncSandboxStream,
+    _AutoGunzipDecoder,
+    _extract_tar,
+    _QueueReader,
+)
+
+
+def _make_tar_bytes(builder: Any, *, format: int = tarfile.DEFAULT_FORMAT) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=format) as tf:
+        builder(tf)
+    return buf.getvalue()
+
+
+def _make_queue_reader(payload: bytes) -> _QueueReader:
+    q: queue.Queue[bytes | stream_mod._StreamEnded | None] = queue.Queue()
+    q.put(payload)
+    q.put(None)
+    return _QueueReader(q)
+
+
+def _rpc_error(code: grpc.StatusCode, details: str = "") -> grpc.aio.AioRpcError:
+    return grpc.aio.AioRpcError(
+        code=code,
+        initial_metadata=grpc.aio.Metadata(),
+        trailing_metadata=grpc.aio.Metadata(),
+        details=details,
+    )
+
+
+# ------------------------------------------------------------------ Gzip & tar extraction safety
+
+
+def test_auto_gunzip_decoder_streams_bounded_chunks_for_high_expansion() -> None:
+    raw = b"\x00" * (512 * 1024)
+    compressed = gzip.compress(raw, compresslevel=9)
+    assert len(compressed) < 4096
+
+    dec = _AutoGunzipDecoder()
+    chunks = list(dec.iter_feed(compressed))
+    chunks.extend(dec.iter_finish())
+
+    assert len(chunks) >= 8
+    assert all(len(c) <= 65536 for c in chunks)
+    assert b"".join(chunks) == raw
+    assert dec.tar_bytes == len(raw)
+    assert dec.wire_bytes == len(compressed)
+
+
+def test_auto_gunzip_decoder_bounds_multi_member_nul_padded_and_raw_chunks() -> None:
+    p1 = b"A" * 4000
+    p2 = b"B" * 4000
+    combined = gzip.compress(p1) + gzip.compress(p2) + (b"\x00" * 2048)
+
+    dec = _AutoGunzipDecoder(max_chunk_size=1024)
+    chunks: list[bytes] = []
+    # Split header across two 1-byte chunks to exercise pending header accumulation.
+    chunks.extend(dec.iter_feed(combined[:1]))
+    chunks.extend(dec.iter_feed(combined[1:]))
+    chunks.extend(dec.iter_finish())
+    assert all(len(c) <= 1024 for c in chunks)
+    assert b"".join(chunks) == p1 + p2
+
+    raw_dec = _AutoGunzipDecoder(max_chunk_size=1024)
+    raw_chunks = list(raw_dec.iter_feed(b"R" * 3500))
+    raw_chunks.extend(raw_dec.iter_finish())
+    assert all(len(c) <= 1024 for c in raw_chunks)
+    assert b"".join(raw_chunks) == b"R" * 3500
+
+
+def test_extract_tar_rejects_nested_compressed_stream() -> None:
+    inner = _make_tar_bytes(
+        lambda tf: tf.addfile(tarfile.TarInfo("pkg/a.txt"), io.BytesIO(b"")),
+    )
+    gz_tar = gzip.compress(inner)
+    dest = Path(os.path.abspath(os.curdir))  # not written to
+    with pytest.raises(SandboxStreamError) as exc_info:
+        _extract_tar(_make_queue_reader(gz_tar), str(dest), "pkg", "pkg", umask=0o022)
+    assert exc_info.value.code == "internal"
+    assert "corrupt tar stream" in exc_info.value.message
+
+
+def test_extract_tar_enforces_byte_cap_including_sparse_files_and_member_cap(tmp_path: Path) -> None:
+    # 1. Regular file exceeding max_bytes is rejected and unlinked.
+    def add_big(tf: tarfile.TarFile) -> None:
+        info = tarfile.TarInfo("pkg/big.bin")
+        info.size = 2048
+        tf.addfile(info, io.BytesIO(b"x" * 2048))
+
+    big_tar = _make_tar_bytes(add_big)
+    dest1 = tmp_path / "cap_regular"
+    dest1.mkdir()
+    with pytest.raises(SandboxStreamError) as err1:
+        _extract_tar(_make_queue_reader(big_tar), str(dest1), "pkg", "pkg", umask=0o022, max_bytes=1024)
+    assert err1.value.code == "resource_exhausted"
+    assert not (dest1 / "pkg" / "big.bin").exists()
+
+    # 2. Sparse file exceeding max_bytes is caught by actual written bytes in the copy loop.
+    sparse_buf = io.BytesIO()
+    with tarfile.open(fileobj=sparse_buf, mode="w|", format=tarfile.PAX_FORMAT) as tf:
+        info = tarfile.TarInfo("pkg/sparse.bin")
+        info.pax_headers = {"GNU.sparse.map": "0,0", "GNU.sparse.size": str(256 * 1024)}
+        tf.addfile(info)
+    dest2 = tmp_path / "cap_sparse"
+    dest2.mkdir()
+    with pytest.raises(SandboxStreamError) as err2:
+        _extract_tar(
+            _make_queue_reader(sparse_buf.getvalue()),
+            str(dest2),
+            "pkg",
+            "pkg",
+            umask=0o022,
+            max_bytes=16384,
+        )
+    assert err2.value.code == "resource_exhausted"
+    assert not (dest2 / "pkg" / "sparse.bin").exists()
+
+    # 3. Member count cap is enforced.
+    def add_five(tf: tarfile.TarFile) -> None:
+        for idx in range(5):
+            ti = tarfile.TarInfo(f"pkg/f{idx}.txt")
+            ti.size = 1
+            tf.addfile(ti, io.BytesIO(b"a"))
+
+    many_tar = _make_tar_bytes(add_five)
+    dest3 = tmp_path / "cap_members"
+    dest3.mkdir()
+    with pytest.raises(SandboxStreamError) as err3:
+        _extract_tar(_make_queue_reader(many_tar), str(dest3), "pkg", "pkg", umask=0o022, max_members=3)
+    assert err3.value.code == "resource_exhausted"
+
+
+async def test_cp_from_and_blob_cp_from_abort_gzip_tar_bomb_early(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def build_bomb(tf: tarfile.TarFile) -> None:
+        info = tarfile.TarInfo("pkg/zeros.bin")
+        data = b"\x00" * (1 << 20)
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+
+    gz_bomb = gzip.compress(_make_tar_bytes(build_bomb), compresslevel=9)
+    monkeypatch.setattr(stream_mod, "_MAX_EXTRACT_BYTES", 16384)
+
+    async def mint(_sb: str, _rep: int) -> SessionCredentials:
+        return SessionCredentials(
+            token="tok-bomb",
+            broker_url="127.0.0.1:1",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+    mgr = AsyncSandboxSessionManager(mint, insecure=True)
+    stream = AsyncSandboxStream(mgr, "sb_bomb")
+
+    async def fake_exec(argv: Any, *, on_stdout: Any = None, on_stderr: Any = None, **kwargs: Any) -> Any:
+        assert on_stdout is not None
+        await on_stdout(gz_bomb)
+        return stream_mod.ExecResult(exit_code=0, stdout=b"", stderr=b"")
+
+    stream.exec = fake_exec  # type: ignore[method-assign]
+    dest_stream = tmp_path / "stream_bomb"
+    with pytest.raises(SandboxStreamError) as err_stream:
+        await stream.cp_from("/pkg", dest_stream, compress=True)
+    assert err_stream.value.code == "resource_exhausted"
+    assert not (dest_stream / "zeros.bin").exists()
+
+    # Same bomb via _try_blob_cp_from
+    real_async_client = httpx.AsyncClient
+
+    class _BombStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield gz_bomb
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/transfers"):
+            return httpx.Response(
+                201,
+                json={"upload_url": "https://blob.test/up", "download_url": "https://blob.test/down"},
+            )
+        if request.url.host == "blob.test":
+            return httpx.Response(200, stream=_BombStream())
+        return httpx.Response(404, json={"error": {"code": "not_found", "message": "not found"}})
+
+    client = AsyncHedra(
+        api_key="test-key",
+        httpx_client=real_async_client(transport=httpx.MockTransport(handler)),
+    )
+    sb = AsyncSandbox(client, {"id": "sb_blob_bomb", "name": "b", "status": "active"})
+
+    async def fake_push_exec(*args: Any, **kwargs: Any) -> Any:
+        return stream_mod.ExecResult(exit_code=0, stdout=b"", stderr=b"")
+
+    sb._stream = stream
+    stream.exec = fake_push_exec  # type: ignore[method-assign]
+
+    def patched_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        kwargs.setdefault("transport", httpx.MockTransport(handler))
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(sandbox_mod.httpx, "AsyncClient", patched_client)
+    dest_blob = tmp_path / "blob_bomb"
+    with pytest.raises(SandboxStreamError) as err_blob:
+        await sb._try_blob_cp_from("/pkg", dest_blob)
+    assert err_blob.value.code == "resource_exhausted"
+    assert not (dest_blob / "zeros.bin").exists()
+
+
+def test_extract_tar_hardlink_safety_no_host_files_no_dir_creation_windows_and_lstat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Pre-existing host file inside dest_root cannot be hardlinked by the archive.
+    dest1 = tmp_path / "host_file"
+    (dest1 / "pkg").mkdir(parents=True)
+    host_secret = dest1 / "pkg" / "existing.txt"
+    host_secret.write_text("host-secret", encoding="utf-8")
+
+    def link_to_host(tf: tarfile.TarFile) -> None:
+        lnk = tarfile.TarInfo("pkg/stolen.txt")
+        lnk.type = tarfile.LNKTYPE
+        lnk.linkname = "pkg/existing.txt"
+        tf.addfile(lnk)
+
+    with pytest.raises(SandboxStreamError) as err1:
+        _extract_tar(_make_queue_reader(_make_tar_bytes(link_to_host)), str(dest1), "pkg", "pkg", umask=0o022)
+    assert err1.value.code == "invalid_argument"
+    assert not (dest1 / "pkg" / "stolen.txt").exists()
+
+    # 2. Hardlink to a missing nested path must NOT create intermediate 0o700 directories on disk.
+    dest2 = tmp_path / "no_mkdir"
+    dest2.mkdir()
+
+    def link_to_missing_nested(tf: tarfile.TarFile) -> None:
+        lnk = tarfile.TarInfo("pkg/badlink")
+        lnk.type = tarfile.LNKTYPE
+        lnk.linkname = "pkg/ghost_a/ghost_b/target.txt"
+        tf.addfile(lnk)
+
+    with pytest.raises(SandboxStreamError) as err2:
+        _extract_tar(
+            _make_queue_reader(_make_tar_bytes(link_to_missing_nested)),
+            str(dest2),
+            "pkg",
+            "pkg",
+            umask=0o022,
+        )
+    assert err2.value.code == "invalid_argument"
+    assert not (dest2 / "pkg" / "ghost_a").exists()
+
+    # 3. Overwriting an extracted file with a symlink discards it from extracted_files.
+    dest3 = tmp_path / "overwrite_discard"
+    dest3.mkdir()
+
+    def overwrite_then_link(tf: tarfile.TarFile) -> None:
+        f1 = tarfile.TarInfo("pkg/a.txt")
+        f1.size = 3
+        tf.addfile(f1, io.BytesIO(b"old"))
+        f2 = tarfile.TarInfo("pkg/real.txt")
+        f2.size = 3
+        tf.addfile(f2, io.BytesIO(b"new"))
+        sym = tarfile.TarInfo("pkg/a.txt")
+        sym.type = tarfile.SYMTYPE
+        sym.linkname = "real.txt"
+        tf.addfile(sym)
+        lnk = tarfile.TarInfo("pkg/b.txt")
+        lnk.type = tarfile.LNKTYPE
+        lnk.linkname = "pkg/a.txt"
+        tf.addfile(lnk)
+
+    _extract_tar(_make_queue_reader(_make_tar_bytes(overwrite_then_link)), str(dest3), "pkg", "pkg", umask=0o022)
+    assert (dest3 / "pkg" / "b.txt").is_symlink()
+    assert os.readlink(dest3 / "pkg" / "b.txt") == "real.txt"
+
+    # 4. Windows fallback (os.link not in os.supports_follow_symlinks) calls os.link without follow_symlinks.
+    dest4 = tmp_path / "windows_link"
+    dest4.mkdir()
+    link_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    real_link = os.link
+
+    def spy_link(*args: Any, **kwargs: Any) -> None:
+        link_calls.append((args, kwargs))
+        real_link(*args, **kwargs)
+
+    def regular_and_hardlink(tf: tarfile.TarFile) -> None:
+        f = tarfile.TarInfo("pkg/orig.txt")
+        f.size = 2
+        tf.addfile(f, io.BytesIO(b"ok"))
+        lnk = tarfile.TarInfo("pkg/dup.txt")
+        lnk.type = tarfile.LNKTYPE
+        lnk.linkname = "pkg/orig.txt"
+        tf.addfile(lnk)
+
+    monkeypatch.setattr(os, "supports_follow_symlinks", set())
+    monkeypatch.setattr(os, "link", spy_link)
+    _extract_tar(_make_queue_reader(_make_tar_bytes(regular_and_hardlink)), str(dest4), "pkg", "pkg", umask=0o022)
+    assert len(link_calls) == 1
+    assert "follow_symlinks" not in link_calls[0][1]
+    assert (dest4 / "pkg" / "dup.txt").read_bytes() == b"ok"
+    monkeypatch.undo()
+
+    # 5. OSError classification uses lstat (not os.path.isdir which follows symlinks).
+    dest5 = tmp_path / "lstat_classify"
+    dest5.mkdir()
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+
+    def swapped_symlink_eperm(src: str, dst: str, **kwargs: Any) -> None:
+        os.unlink(src)
+        os.symlink(str(outside_dir), src)
+        raise OSError(errno.EPERM, os.strerror(errno.EPERM))
+
+    monkeypatch.setattr(os, "link", swapped_symlink_eperm)
+    with pytest.raises(SandboxStreamError) as err5:
+        _extract_tar(_make_queue_reader(_make_tar_bytes(regular_and_hardlink)), str(dest5), "pkg", "pkg", umask=0o022)
+    assert err5.value.code == "invalid_argument"
+    assert "not linkable" in err5.value.message
+    assert "a directory" not in err5.value.message
+
+
+def test_extract_tar_symlink_validation_rejects_nul_absolute_and_escape(tmp_path: Path) -> None:
+    bad_targets = [
+        ("pkg/nul_link", "foo\x00bar"),
+        ("pkg/abs_link", "/etc/passwd"),
+        ("pkg/esc_link", "../outside.txt"),
+        ("pkg/sub/esc_link", "../../outside.txt"),
+    ]
+    for member_name, target_text in bad_targets:
+        dest = tmp_path / f"bad_{member_name.replace('/', '_')}"
+        dest.mkdir()
+
+        def build(tf: tarfile.TarFile, mname: str = member_name, ltarget: str = target_text) -> None:
+            sym = tarfile.TarInfo(mname)
+            sym.type = tarfile.SYMTYPE
+            if "\x00" in ltarget:
+                sym.pax_headers = {"linkpath": ltarget}
+            else:
+                sym.linkname = ltarget
+            tf.addfile(sym)
+
+        with pytest.raises(SandboxStreamError) as err:
+            _extract_tar(
+                _make_queue_reader(_make_tar_bytes(build, format=tarfile.PAX_FORMAT)),
+                str(dest),
+                "pkg",
+                "pkg",
+                umask=0o022,
+            )
+        assert err.value.code == "invalid_argument", f"expected invalid_argument for {target_text!r}"
+
+    # Hardlink to a valid nested symlink whose relative target escapes at the shallower hardlink location.
+    dest_hard = tmp_path / "hard_sym_escape"
+    dest_hard.mkdir()
+
+    def build_hard_escape(tf: tarfile.TarFile) -> None:
+        sym = tarfile.TarInfo("pkg/sub/s")
+        sym.type = tarfile.SYMTYPE
+        sym.linkname = "../ok.txt"
+        tf.addfile(sym)
+        hard = tarfile.TarInfo("pkg/h")
+        hard.type = tarfile.LNKTYPE
+        hard.linkname = "pkg/sub/s"
+        tf.addfile(hard)
+
+    with pytest.raises(SandboxStreamError) as err_hard:
+        _extract_tar(_make_queue_reader(_make_tar_bytes(build_hard_escape)), str(dest_hard), "pkg", "pkg", umask=0o022)
+    assert err_hard.value.code == "invalid_argument"
+
+    # Valid internal relative symlink succeeds.
+    dest_ok = tmp_path / "valid_sym"
+    dest_ok.mkdir()
+
+    def build_ok(tf: tarfile.TarFile) -> None:
+        f = tarfile.TarInfo("pkg/ok.txt")
+        f.size = 2
+        tf.addfile(f, io.BytesIO(b"hi"))
+        sym = tarfile.TarInfo("pkg/sub/link")
+        sym.type = tarfile.SYMTYPE
+        sym.linkname = "../ok.txt"
+        tf.addfile(sym)
+
+    _extract_tar(_make_queue_reader(_make_tar_bytes(build_ok)), str(dest_ok), "pkg", "pkg", umask=0o022)
+    assert (dest_ok / "pkg" / "sub" / "link").is_symlink()
+    assert (dest_ok / "pkg" / "sub" / "link").read_bytes() == b"hi"
+
+
+# ------------------------------------------------------------------ Blob transfer mid-stream & script safety
+
+
+async def test_try_blob_cp_from_only_falls_back_before_extraction_starts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_async_client = httpx.AsyncClient
+
+    def build_two_files(tf: tarfile.TarFile) -> None:
+        # Exceed 64 KiB so resp.aiter_bytes(65536) yields a first chunk before mid-stream failure.
+        for fname, content in (("pkg/a.txt", b"a" * 80_000), ("pkg/b.txt", b"b" * 80_000)):
+            ti = tarfile.TarInfo(fname)
+            ti.size = len(content)
+            tf.addfile(ti, io.BytesIO(content))
+
+    good_tar = _make_tar_bytes(build_two_files)
+    # Incompressible payload ensures compressed stream exceeds 64 KiB so chunk 1 is yielded before truncation.
+    def build_random(tf: tarfile.TarFile) -> None:
+        ti = tarfile.TarInfo("pkg/rand.bin")
+        payload = os.urandom(90_000)
+        ti.size = len(payload)
+        tf.addfile(ti, io.BytesIO(payload))
+
+    random_tar = _make_tar_bytes(build_random)
+    good_gz = gzip.compress(random_tar, compresslevel=1)
+    assert len(good_gz) > 70_000
+
+    async def run_case(stream_cls: type[httpx.AsyncByteStream], dest: Path) -> bool:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST" and request.url.path.endswith("/transfers"):
+                return httpx.Response(
+                    201,
+                    json={"upload_url": "https://blob-fb.test/up", "download_url": "https://blob-fb.test/down"},
+                )
+            if request.url.host == "blob-fb.test":
+                return httpx.Response(200, stream=stream_cls())
+            return httpx.Response(404, json={"error": {"code": "not_found", "message": "not found"}})
+
+        client = AsyncHedra(
+            api_key="test-key",
+            httpx_client=real_async_client(transport=httpx.MockTransport(handler)),
+        )
+        sb = AsyncSandbox(client, {"id": "sb_fb", "name": "fb", "status": "active"})
+
+        async def mint(_sb: str, _rep: int) -> SessionCredentials:
+            return SessionCredentials(
+                token="tok",
+                broker_url="127.0.0.1:1",
+                expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            )
+
+        stream = AsyncSandboxStream(AsyncSandboxSessionManager(mint, insecure=True), "sb_fb")
+
+        async def fake_exec(*args: Any, **kwargs: Any) -> Any:
+            return stream_mod.ExecResult(exit_code=0, stdout=b"", stderr=b"")
+
+        stream.exec = fake_exec  # type: ignore[method-assign]
+        sb._stream = stream
+
+        def patched_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+            kwargs.setdefault("transport", httpx.MockTransport(handler))
+            return real_async_client(*args, **kwargs)
+
+        monkeypatch.setattr(sandbox_mod.httpx, "AsyncClient", patched_client)
+        return await sb._try_blob_cp_from("/pkg", dest)
+
+    # 1. Pre-extraction HTTPError -> returns False (safe to fall back to gRPC).
+    class _FailBeforeBytes(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            raise httpx.ReadError("connection reset before first byte")
+            yield b""  # pragma: no cover
+
+    assert await run_case(_FailBeforeBytes, tmp_path / "pre_http") is False
+
+    # 2. Pre-extraction zlib.error -> returns False (safe to fall back to gRPC).
+    class _CorruptGzipHeader(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"\x1f\x8b\xff\xff\xff\xff"
+
+    assert await run_case(_CorruptGzipHeader, tmp_path / "pre_zlib") is False
+
+    # 3. Mid-stream HTTPError AFTER decoded bytes were queued -> raises SandboxStreamError!
+    class _FailMidStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield good_tar[:70_000]
+            raise httpx.ReadError("connection dropped mid-stream")
+
+    with pytest.raises(SandboxStreamError) as err_mid_http:
+        await run_case(_FailMidStream, tmp_path / "mid_http")
+    assert err_mid_http.value.code == "internal"
+    assert "mid-stream" in err_mid_http.value.message
+
+    # 4. Mid-stream zlib.error (truncated gzip AFTER decoded bytes were queued) -> raises SandboxStreamError!
+    class _TruncatedGzipMidStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield good_gz[:70_000]
+
+    with pytest.raises(SandboxStreamError) as err_mid_zlib:
+        await run_case(_TruncatedGzipMidStream, tmp_path / "mid_zlib")
+    assert err_mid_zlib.value.code == "internal"
+    assert "gzip" in err_mid_zlib.value.message
+
+
+def test_blob_pull_script_stages_new_mode_in_tmp_has_timeouts_and_rejects_bad_urls(tmp_path: Path) -> None:
+    # 1. Verify timeout flags on both scripts.
+    for script in (sandbox_mod._BLOB_PULL_SCRIPT, sandbox_mod._BLOB_PUSH_SCRIPT):
+        assert "timeout=30" in script
+        assert "--connect-timeout 15 --speed-time 30 --speed-limit 1" in script
+
+    # 2. Spin up a tiny local HTTP server serving both valid and truncated gzip tarballs.
+    def build_same_name(tf: tarfile.TarFile) -> None:
+        ti = tarfile.TarInfo("pkg/file.txt")
+        data = b"hello-atomic"
+        ti.size = len(data)
+        tf.addfile(ti, io.BytesIO(data))
+
+    def build_dot_merge(tf: tarfile.TarFile) -> None:
+        ti = tarfile.TarInfo("inner.txt")
+        data = b"dot-contents"
+        ti.size = len(data)
+        tf.addfile(ti, io.BytesIO(data))
+
+    valid_same_gz = gzip.compress(_make_tar_bytes(build_same_name))
+    valid_dot_gz = gzip.compress(_make_tar_bytes(build_dot_merge))
+    truncated_gz = valid_same_gz[:20]
+
+    routes = {
+        "/valid-same": (200, valid_same_gz),
+        "/valid-dot": (200, valid_dot_gz),
+        "/truncated": (200, truncated_gz),
+    }
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            status, body = routes.get(self.path, (404, b"missing"))
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+
+        # 2a. mode=new with $3 == $4 ("pkg" == "pkg") on truncated download leaves NO target or temp dir!
+        parent1 = tmp_path / "p1"
+        parent1.mkdir()
+        target1 = parent1 / "pkg"
+        env1 = {**os.environ, "_HEDRA_TRANSFER_URL": f"{base_url}/truncated"}
+        res1 = subprocess.run(
+            ["sh", "-c", sandbox_mod._BLOB_PULL_SCRIPT, "cp", str(target1), str(parent1), "pkg", "pkg"],
+            env=env1,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res1.returncode != 0
+        assert not target1.exists()
+        assert list(parent1.iterdir()) == []
+
+        # 2b. mode=new with $3 == "." on truncated download leaves NO target or temp dir!
+        parent2 = tmp_path / "p2"
+        parent2.mkdir()
+        target2 = parent2 / "newdir"
+        env2 = {**os.environ, "_HEDRA_TRANSFER_URL": f"{base_url}/truncated"}
+        res2 = subprocess.run(
+            ["sh", "-c", sandbox_mod._BLOB_PULL_SCRIPT, "cp", str(target2), str(parent2), ".", "newdir"],
+            env=env2,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res2.returncode != 0
+        assert not target2.exists()
+        assert list(parent2.iterdir()) == []
+
+        # 2c. mode=new with $3 == $4 on valid download succeeds and cleans up temp dir.
+        env3 = {**os.environ, "_HEDRA_TRANSFER_URL": f"{base_url}/valid-same"}
+        res3 = subprocess.run(
+            ["sh", "-c", sandbox_mod._BLOB_PULL_SCRIPT, "cp", str(target1), str(parent1), "pkg", "pkg"],
+            env=env3,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res3.returncode == 0, res3.stderr
+        assert (target1 / "file.txt").read_bytes() == b"hello-atomic"
+        assert [p.name for p in parent1.iterdir()] == ["pkg"]
+
+        # 2d. mode=new with $3 == "." on valid download succeeds and cleans up temp dir.
+        env4 = {**os.environ, "_HEDRA_TRANSFER_URL": f"{base_url}/valid-dot"}
+        res4 = subprocess.run(
+            ["sh", "-c", sandbox_mod._BLOB_PULL_SCRIPT, "cp", str(target2), str(parent2), ".", "newdir"],
+            env=env4,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res4.returncode == 0, res4.stderr
+        assert (target2 / "inner.txt").read_bytes() == b"dot-contents"
+        assert [p.name for p in parent2.iterdir()] == ["newdir"]
+
+        # 3. Transfer URLs with quote / newline / CR are rejected in both Python helper and shell script.
+        for bad_url in (
+            f'{base_url}/valid-same"\noutput = /tmp/pwn',
+            f"{base_url}/valid-same\nfoo",
+            f"{base_url}/valid-same\rbar",
+        ):
+            assert sandbox_mod._is_safe_transfer_url(bad_url) is False
+            parent_bad = tmp_path / f"bad_{abs(hash(bad_url))}"
+            parent_bad.mkdir()
+            target_bad = parent_bad / "pkg"
+            res_bad = subprocess.run(
+                ["sh", "-c", sandbox_mod._BLOB_PULL_SCRIPT, "cp", str(target_bad), str(parent_bad), "pkg", "pkg"],
+                env={**os.environ, "_HEDRA_TRANSFER_URL": bad_url},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res_bad.returncode != 0
+            assert not target_bad.exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+async def test_try_blob_cp_to_and_from_reject_unsafe_transfer_urls(tmp_path: Path) -> None:
+    src_file = tmp_path / "data.bin"
+    src_file.write_bytes(b"z" * 128)
+    exec_called = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/transfers"):
+            return httpx.Response(
+                201,
+                json={
+                    "reused": True,
+                    "upload_url": 'https://evil.test/up"\nheader = X:1',
+                    "download_url": 'https://evil.test/down"\noutput = /tmp/x',
+                },
+            )
+        raise AssertionError(f"unexpected request {request.method} {request.url}")
+
+    client = AsyncHedra(
+        api_key="test-key",
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    sb = AsyncSandbox(client, {"id": "sb_badurl", "name": "bu", "status": "active"})
+
+    async def mint(_sb: str, _rep: int) -> SessionCredentials:
+        return SessionCredentials(
+            token="tok",
+            broker_url="127.0.0.1:1",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+    stream = AsyncSandboxStream(AsyncSandboxSessionManager(mint, insecure=True), "sb_badurl")
+
+    async def fake_exec(*args: Any, **kwargs: Any) -> Any:
+        nonlocal exec_called
+        exec_called = True
+        return stream_mod.ExecResult(exit_code=0, stdout=b"", stderr=b"")
+
+    stream.exec = fake_exec  # type: ignore[method-assign]
+    sb._stream = stream
+
+    assert await sb._try_blob_cp_to(src_file, "/work/data.bin", blob_threshold_bytes=64) is False
+    assert await sb._try_blob_cp_from("/work/data.bin", tmp_path / "dl.bin") is False
+    assert exec_called is False
+
+
+# ------------------------------------------------------------------ AsyncSandbox._create cleanup ownership
+
+
+async def test_create_wait_and_tunnel_failure_respects_cleanup_ownership(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    stopped_ids: list[str] = []
+
+    def make_handler(fail_stage: str) -> Any:
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if request.method == "GET" and path == "/v3/sandboxes/shared-name":
+                return httpx.Response(404, json={"error": {"code": "NOT_FOUND", "message": "Sandbox not found."}})
+            if request.method == "POST" and path == "/v3/sandboxes":
+                return httpx.Response(
+                    201,
+                    json={"id": "sb_own_1", "name": "shared-name", "status": "active", "instances": None},
+                )
+            if request.method == "GET" and path == "/v3/sandboxes/sb_own_1":
+                if fail_stage == "wait":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "id": "sb_own_1",
+                            "name": "shared-name",
+                            "status": "active",
+                            "instances": [
+                                {
+                                    "replica": 0,
+                                    "status": "failed",
+                                    "restarting": False,
+                                    "failure_reason": "image_pull_failed",
+                                    "failure_message": "pull failed",
+                                }
+                            ],
+                        },
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "sb_own_1",
+                        "name": "shared-name",
+                        "status": "active",
+                        "instances": [{"replica": 0, "status": "running", "restarting": False}],
+                    },
+                )
+            if request.method == "POST" and path == "/v3/sandboxes/sb_own_1/tunnels":
+                return httpx.Response(500, json={"error": {"code": "INTERNAL", "message": "tunnel boom"}})
+            if request.method == "POST" and path == "/v3/sandboxes/sb_own_1/stop":
+                stopped_ids.append("sb_own_1")
+                return httpx.Response(200, json={"id": "sb_own_1", "status": "stopping"})
+            raise AssertionError(f"unexpected {request.method} {request.url}")
+
+        return handler
+
+    # 1. Caller-supplied idempotency_key + wait failure -> skips stop, logs WARNING, attaches sandbox_id.
+    client1 = AsyncHedra(
+        api_key="test-key",
+        max_retries=0,
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(make_handler("wait"))),
+    )
+    meta1: dict[str, Any] = {}
+    with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.sandbox"):
+
+        async def _run_wait() -> None:
+            cur = asyncio.current_task()
+            assert cur is not None
+            setattr(cur, "_hedra_create_meta", meta1)
+            await AsyncSandbox.create(
+                client1,
+                image="python:3.12-slim",
+                name="shared-name",
+                labels={"team": "infra"},
+                idempotency_key="caller-key-1",
+                poll_interval=0.01,
+                probe_exec=False,
+            )
+
+        with pytest.raises(SandboxStreamError) as err1:
+            await asyncio.create_task(_run_wait())
+
+    assert stopped_ids == []
+    assert err1.value.details.get("sandbox_id") == "sb_own_1"
+    assert err1.value.details.get("idempotency_key") == "caller-key-1"
+    assert meta1.get("sandbox_id") == "sb_own_1"
+    assert any(
+        "sb_own_1" in r.message
+        and "caller-key-1" in r.message
+        and "name=shared-name" in r.message
+        and "labels=team=infra" in r.message
+        for r in caplog.records
+    )
+
+    # 2. Caller-supplied idempotency_key + open_tunnel failure -> skips stop, logs WARNING, attaches sandbox_id.
+    caplog.clear()
+    client2 = AsyncHedra(
+        api_key="test-key",
+        max_retries=0,
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(make_handler("tunnel"))),
+    )
+    with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.sandbox"):
+        with pytest.raises(SandboxStreamError) as err2:
+            await AsyncSandbox.create(
+                client2,
+                image="python:3.12-slim",
+                name="shared-name",
+                labels={"env": "staging"},
+                encrypted_ports=[8080],
+                idempotency_key="caller-key-2",
+                poll_interval=0.01,
+                probe_exec=False,
+            )
+    assert stopped_ids == []
+    assert err2.value.details.get("sandbox_id") == "sb_own_1"
+    assert any(
+        "sb_own_1" in r.message and "caller-key-2" in r.message and "labels=env=staging" in r.message
+        for r in caplog.records
+    )
+
+    # 3. create_if_not_exists (_adopt_existing_name=True) without caller key + tunnel failure -> skips stop!
+    caplog.clear()
+    client3 = AsyncHedra(
+        api_key="test-key",
+        max_retries=0,
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(make_handler("tunnel"))),
+    )
+    with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.sandbox"):
+        with pytest.raises(SandboxStreamError) as err3:
+            await AsyncSandbox.create_if_not_exists(
+                client3,
+                "shared-name",
+                image="python:3.12-slim",
+                encrypted_ports=[8080],
+                poll_interval=0.01,
+                probe_exec=False,
+            )
+    assert stopped_ids == []
+    assert err3.value.details.get("sandbox_id") == "sb_own_1"
+    assert any("sb_own_1" in r.message and "name=shared-name" in r.message for r in caplog.records)
+
+    # 4. Cancellation during wait with caller-supplied key attaches sandbox_id attribute + note and skips stop.
+    wait_entered = asyncio.Event()
+
+    async def slow_wait_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v3/sandboxes":
+            return httpx.Response(201, json={"id": "sb_own_cancel", "name": "cname", "status": "starting"})
+        if request.method == "GET" and request.url.path == "/v3/sandboxes/sb_own_cancel":
+            wait_entered.set()
+            await asyncio.sleep(10.0)
+            return httpx.Response(200, json={"id": "sb_own_cancel", "status": "starting"})
+        if request.method == "POST" and request.url.path == "/v3/sandboxes/sb_own_cancel/stop":
+            stopped_ids.append("sb_own_cancel")
+            return httpx.Response(200, json={"id": "sb_own_cancel", "status": "stopping"})
+        raise AssertionError(f"unexpected {request.method} {request.url}")
+
+    client4 = AsyncHedra(
+        api_key="test-key",
+        max_retries=0,
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(slow_wait_handler)),
+    )
+    meta4: dict[str, Any] = {}
+    caught_cancel: list[asyncio.CancelledError] = []
+
+    async def _run_cancel() -> None:
+        cur = asyncio.current_task()
+        assert cur is not None
+        setattr(cur, "_hedra_create_meta", meta4)
+        try:
+            await AsyncSandbox.create(
+                client4,
+                image="python:3.12-slim",
+                idempotency_key="caller-key-cancel",
+                probe_exec=False,
+            )
+        except asyncio.CancelledError as ce:
+            caught_cancel.append(ce)
+            raise
+
+    t = asyncio.create_task(_run_cancel())
+    await asyncio.wait_for(wait_entered.wait(), timeout=2.0)
+    t.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t
+    assert stopped_ids == []
+    assert meta4.get("sandbox_id") == "sb_own_cancel"
+    assert caught_cancel and getattr(caught_cancel[0], "sandbox_id", None) == "sb_own_cancel"
+    assert any("sandbox_id=sb_own_cancel" in n for n in getattr(caught_cancel[0], "__notes__", []))
+
+
+# ------------------------------------------------------------------ TTY auth retry & reconnect safety
+
+
+async def test_tty_read_frames_retries_unauthenticated_once_before_frame_or_input() -> None:
+    mints: list[str] = []
+    seen_tokens: list[str] = []
+
+    class _AuthOnceTTYServicer(session_pb2_grpc.SessionServiceServicer):
+        async def Exec(self, request_iterator: Any, context: Any) -> AsyncIterator[Any]:
+            meta = dict(context.invocation_metadata())
+            tok = str(meta.get("authorization") or "")
+            seen_tokens.append(tok)
+            await request_iterator.__anext__()
+            if tok == "Bearer tok-1":
+                await context.abort(grpc.StatusCode.UNAUTHENTICATED, "stale token")
+            yield session_pb2.ExecServerFrame(
+                data=session_pb2.ExecData(stream=session_pb2.STREAM_STDOUT, chunk=b"recovered")
+            )
+            yield session_pb2.ExecServerFrame(exit_code=0)
+
+    server = grpc.aio.server()
+    session_pb2_grpc.add_SessionServiceServicer_to_server(_AuthOnceTTYServicer(), server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+
+    async def mint(_sb: str, _rep: int) -> SessionCredentials:
+        tok = f"tok-{len(mints) + 1}"
+        mints.append(tok)
+        return SessionCredentials(
+            token=tok,
+            broker_url=f"127.0.0.1:{port}",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+    mgr = AsyncSandboxSessionManager(mint, insecure=True)
+    stream = AsyncSandboxStream(mgr, "sb_tty_auth_retry")
+    try:
+        async with stream.exec_tty(["sh"]) as tty:
+            out = b"".join([c async for c in tty.read_output()])
+            assert out == b"recovered"
+            assert tty.exit_code == 0
+        assert seen_tokens == ["Bearer tok-1", "Bearer tok-2"]
+        assert mints == ["tok-1", "tok-2"]
+    finally:
+        await mgr.aclose()
+        await server.stop(0)
+
+
+async def test_tty_reconnect_checks_input_under_write_lock_and_cancels_new_call_on_write_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created_calls: list[Any] = []
+    get_session_entered = asyncio.Event()
+    release_get_session = asyncio.Event()
+
+    class _FakeCall:
+        def __init__(
+            self,
+            *,
+            read_err: BaseException | None = None,
+            write_err: BaseException | None = None,
+        ) -> None:
+            self.read_err = read_err
+            self.write_err = write_err
+            self.cancelled = False
+            self.writes: list[Any] = []
+
+        def add_done_callback(self, cb: Any) -> None:
+            return
+
+        def cancel(self) -> None:
+            self.cancelled = True
+
+        def done(self) -> bool:
+            return False
+
+        async def write(self, frame: Any) -> None:
+            self.writes.append(frame)
+            if self.write_err is not None:
+                raise self.write_err
+
+        async def read(self) -> Any:
+            if self.read_err is not None:
+                raise self.read_err
+            return grpc.aio.EOF
+
+    class _FakeStub:
+        def __init__(self, _channel: Any) -> None:
+            pass
+
+        def Exec(self, **kwargs: Any) -> _FakeCall:
+            call = _FakeCall(write_err=_rpc_error(grpc.StatusCode.UNAVAILABLE, "write failed"))
+            created_calls.append(call)
+            return call
+
+    class _FakePb2Grpc:
+        SessionServiceStub = _FakeStub
+
+    monkeypatch.setattr(stream_mod, "require_proto", lambda: (session_pb2, _FakePb2Grpc))
+
+    # Case 1: send_stdin sets _any_input_sent while get_session is suspended -> stub.Exec never called!
+    first_call = _FakeCall(read_err=_rpc_error(grpc.StatusCode.UNAUTHENTICATED, "expired"))
+
+    async def mint_slow(_sb: str, _rep: int) -> SessionCredentials:
+        get_session_entered.set()
+        await release_get_session.wait()
+        return SessionCredentials(
+            token="tok-new",
+            broker_url="127.0.0.1:1",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+    mgr1 = AsyncSandboxSessionManager(mint_slow, insecure=True)
+    tty1 = stream_mod.AsyncTTYSession(
+        first_call,
+        manager=mgr1,
+        sandbox="sb_race",
+        replica=0,
+        token="tok-old",
+        start_kwargs={"argv": ["sh"], "tty": True, "env": {}},
+    )
+    try:
+        await asyncio.wait_for(get_session_entered.wait(), timeout=2.0)
+        await tty1.send_stdin(b"user-input")
+        release_get_session.set()
+        with pytest.raises(SandboxStreamError) as err1:
+            async for _ in tty1.read_output():
+                pass
+        assert err1.value.code == "unauthenticated"
+        assert created_calls == [], "stub.Exec must not be called once user input was sent"
+    finally:
+        await tty1.aclose()
+        await mgr1.aclose()
+
+    # Case 2: new_call.write failure cancels new_call cleanly.
+    created_calls.clear()
+    first_call2 = _FakeCall(read_err=_rpc_error(grpc.StatusCode.UNAUTHENTICATED, "expired"))
+
+    async def mint_fast(_sb: str, _rep: int) -> SessionCredentials:
+        return SessionCredentials(
+            token="tok-new-2",
+            broker_url="127.0.0.1:1",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+    mgr2 = AsyncSandboxSessionManager(mint_fast, insecure=True)
+    tty2 = stream_mod.AsyncTTYSession(
+        first_call2,
+        manager=mgr2,
+        sandbox="sb_write_fail",
+        replica=0,
+        token="tok-old-2",
+        start_kwargs={"argv": ["sh"], "tty": True, "env": {}},
+    )
+    try:
+        with pytest.raises(SandboxStreamError) as err2:
+            async for _ in tty2.read_output():
+                pass
+        assert err2.value.code == "unreachable"
+        assert len(created_calls) == 1
+        assert created_calls[0].cancelled is True
+    finally:
+        await tty2.aclose()
+        await mgr2.aclose()
+
+
+# ------------------------------------------------------------------ exec() finally cancellation propagation
+
+
+async def test_exec_finally_propagates_outer_cancelled_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    writer_started = asyncio.Event()
+    writer_in_finally = asyncio.Event()
+    release_writer = asyncio.Event()
+
+    class _SlowCancelCall:
+        def add_done_callback(self, cb: Any) -> None:
+            return
+
+        def cancel(self) -> None:
+            return
+
+        def done(self) -> bool:
+            return False
+
+        async def write(self, frame: Any) -> None:
+            writer_started.set()
+            try:
+                await asyncio.sleep(10.0)
+            except asyncio.CancelledError:
+                writer_in_finally.set()
+                await release_writer.wait()
+                raise
+
+        async def done_writing(self) -> None:
+            return
+
+        async def read(self) -> Any:
+            await writer_started.wait()
+            return grpc.aio.EOF
+
+    class _Stub:
+        def __init__(self, _ch: Any) -> None:
+            pass
+
+        def Exec(self, **kwargs: Any) -> _SlowCancelCall:
+            return _SlowCancelCall()
+
+    class _Pb2Grpc:
+        SessionServiceStub = _Stub
+
+    monkeypatch.setattr(stream_mod, "require_proto", lambda: (session_pb2, _Pb2Grpc))
+
+    async def mint(_sb: str, _rep: int) -> SessionCredentials:
+        return SessionCredentials(
+            token="tok",
+            broker_url="127.0.0.1:1",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+    mgr = AsyncSandboxSessionManager(mint, insecure=True)
+    stream = AsyncSandboxStream(mgr, "sb_exec_cancel")
+    task = asyncio.create_task(stream.exec(["true"]))
+    try:
+        await asyncio.wait_for(writer_in_finally.wait(), timeout=2.0)
+        # Cancel exec() while it is waiting on writer_task inside finally:.
+        task.cancel()
+        await asyncio.sleep(0.02)
+        release_writer.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2.0)
+    finally:
+        release_writer.set()
+        await mgr.aclose()
+
+
+# ------------------------------------------------------------------ create_if_not_exists, source_config, recovery, tunnels
+
+
+async def test_create_if_not_exists_does_not_treat_in_progress_409_as_name_conflict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sandbox_mod, "_IN_PROGRESS_RETRY_WINDOW_SECONDS", 0.05)
+    monkeypatch.setattr(sandbox_mod, "_POST_RECOVERY_BUDGET_SECONDS", 0.05)
+    get_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal get_calls
+        if request.method == "GET" and request.url.path == "/v3/sandboxes/busy-sb":
+            get_calls += 1
+            return httpx.Response(404, json={"error": {"code": "NOT_FOUND", "message": "Sandbox not found."}})
+        if request.method == "POST" and request.url.path == "/v3/sandboxes":
+            return httpx.Response(
+                409,
+                headers={"Retry-After": "0.02"},
+                json={"error": {"code": "ALREADY_IN_PROGRESS", "message": "create still in progress"}},
+            )
+        raise AssertionError(f"unexpected {request.method} {request.url}")
+
+    client = AsyncHedra(
+        api_key="test-key",
+        max_retries=0,
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(SandboxStreamError) as exc_info:
+        await AsyncSandbox.create_if_not_exists(client, "busy-sb", image="python:3.12-slim", wait=False)
+    assert exc_info.value.code == "already_in_progress"
+    assert get_calls == 1, "must not re-fetch via from_name on 409 already_in_progress"
+
+
+def test_extract_source_config_preserves_labels_and_volumes_when_omitted_or_none() -> None:
+    client = AsyncHedra(api_key="test-key")
+    create_cfg = {
+        "labels": {"team": "ml"},
+        "volumes": [{"name": "weights", "path": "/weights"}],
+    }
+
+    # 1. Omitted in self._data -> preserved from _create_config.
+    sb_omitted = AsyncSandbox(
+        client,
+        {"id": "sb_1", "name": "n1", "status": "active"},
+        create_config=create_cfg,
+    )
+    cfg1 = sb_omitted._extract_source_config()
+    assert cfg1["labels"] == {"team": "ml"}
+    assert cfg1["volumes"] == [{"name": "weights", "path": "/weights"}]
+
+    # 2. Explicitly None in self._data -> still preserved from _create_config.
+    sb_none = AsyncSandbox(
+        client,
+        {"id": "sb_2", "name": "n2", "status": "active", "labels": None, "volumes": None},
+        create_config=create_cfg,
+    )
+    cfg2 = sb_none._extract_source_config()
+    assert cfg2["labels"] == {"team": "ml"}
+    assert cfg2["volumes"] == [{"name": "weights", "path": "/weights"}]
+
+    # 3. Explicitly cleared in self._data (non-None empty dict/list) -> overlays _create_config.
+    sb_cleared = AsyncSandbox(
+        client,
+        {"id": "sb_3", "name": "n3", "status": "active", "labels": {}, "volumes": []},
+        create_config=create_cfg,
+    )
+    cfg3 = sb_cleared._extract_source_config()
+    assert cfg3["labels"] == {}
+    assert cfg3["volumes"] == []
+
+
+async def test_retry_after_capped_at_60s_in_409_and_recovery_loops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Direct unit check of _retry_delay cap against remaining > 60s.
+    err_big = SandboxStreamError("already_in_progress", "creating", {"http_status": 409, "retry_after": 90.0})
+    assert sandbox_mod._retry_delay(err_big, 0.25, 95.0) == 60.0
+
+    # End-to-end 409 in-progress loop & recovery loop sleep durations are capped at 60s.
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(sandbox_mod.asyncio, "sleep", fake_sleep)
+
+    attempts = 0
+
+    def handler_409(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(
+                409,
+                headers={"Retry-After": "90"},
+                json={"error": {"code": "ALREADY_IN_PROGRESS", "message": "creating"}},
+            )
+        return httpx.Response(201, json={"id": "sb_ra_ok", "status": "active"})
+
+    client1 = AsyncHedra(
+        api_key="test-key",
+        max_retries=0,
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_409)),
+    )
+    data = await sandbox_mod._create_sandbox_request(client1, {"image": "x"}, idempotency_key="k-ra-409")
+    assert data["id"] == "sb_ra_ok"
+    assert sleeps == [60.0]
+
+    sleeps.clear()
+    rec_attempts = 0
+
+    def handler_rec(request: httpx.Request) -> httpx.Response:
+        nonlocal rec_attempts
+        if request.url.path == "/v3/sandboxes":
+            rec_attempts += 1
+            if rec_attempts == 1:
+                return httpx.Response(
+                    409,
+                    headers={"Retry-After": "90"},
+                    json={"error": {"code": "ALREADY_IN_PROGRESS", "message": "creating"}},
+                )
+            return httpx.Response(201, json={"id": "sb_ra_rec", "status": "active"})
+        return httpx.Response(200, json={"id": "sb_ra_rec", "status": "ended"})
+
+    client2 = AsyncHedra(
+        api_key="test-key",
+        max_retries=0,
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_rec)),
+    )
+    leaked_id, rec_err = await sandbox_mod._recover_and_stop_post_leak(
+        client2,
+        {"image": "x"},
+        "k-ra-rec",
+        stop_recovered=True,
+        budget_seconds=95.0,
+    )
+    assert leaked_id == "sb_ra_rec"
+    assert rec_err is None
+    assert sleeps == [60.0]
+
+
+async def test_recovery_sets_task_sandbox_id_and_aborts_on_enveloped_503_refusal() -> None:
+    # 1. Task attribute _hedra_recovery_sandbox_id is populated as soon as leaked_id is discovered,
+    #    even while /stop is still running.
+    stop_started = asyncio.Event()
+    release_stop = asyncio.Event()
+
+    async def stop_slow_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v3/sandboxes":
+            return httpx.Response(201, json={"id": "sb_discovered_42", "status": "active"})
+        if request.url.path == "/v3/sandboxes/sb_discovered_42/stop":
+            stop_started.set()
+            await release_stop.wait()
+            return httpx.Response(200, json={"id": "sb_discovered_42", "status": "ended"})
+        raise AssertionError(request.url)
+
+    client1 = AsyncHedra(
+        api_key="test-key",
+        max_retries=0,
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(stop_slow_handler)),
+    )
+    rec_task = asyncio.create_task(
+        sandbox_mod._recover_and_stop_post_leak(client1, {"image": "x"}, "k-disc", stop_recovered=True)
+    )
+    sandbox_mod._track_recovery_task(client1, rec_task, idempotency_key="k-disc")
+    try:
+        await asyncio.wait_for(stop_started.wait(), timeout=2.0)
+        assert getattr(rec_task, "_hedra_recovery_sandbox_id", None) == "sb_discovered_42"
+    finally:
+        release_stop.set()
+        await asyncio.wait_for(rec_task, timeout=2.0)
+
+    # 2. Enveloped 503 UNAVAILABLE refusal aborts recovery immediately (1 attempt, no retries).
+    calls_503 = 0
+
+    def enveloped_503_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls_503
+        calls_503 += 1
+        return httpx.Response(
+            503,
+            json={"error": {"code": "UNAVAILABLE", "message": "no capacity available"}},
+        )
+
+    client2 = AsyncHedra(
+        api_key="test-key",
+        max_retries=0,
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(enveloped_503_handler)),
+    )
+    leaked2, err2 = await sandbox_mod._recover_and_stop_post_leak(
+        client2,
+        {"image": "x"},
+        "k-503-refusal",
+        budget_seconds=5.0,
+    )
+    assert leaked2 is None
+    assert isinstance(err2, SandboxStreamError) and err2.code == "unavailable"
+    assert calls_503 == 1
+
+    # 3. Undecided 503 (legacy message) still retries in recovery until resolved.
+    calls_undecided = 0
+
+    def undecided_503_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls_undecided
+        if request.url.path == "/v3/sandboxes":
+            calls_undecided += 1
+            if calls_undecided == 1:
+                return httpx.Response(
+                    503,
+                    json={
+                        "error": {
+                            "code": "UNAVAILABLE",
+                            "message": "could not tell whether the sandbox started",
+                        }
+                    },
+                )
+            return httpx.Response(201, json={"id": "sb_undecided", "status": "active"})
+        return httpx.Response(200, json={"id": "sb_undecided", "status": "ended"})
+
+    client3 = AsyncHedra(
+        api_key="test-key",
+        max_retries=0,
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(undecided_503_handler)),
+    )
+    leaked3, err3 = await sandbox_mod._recover_and_stop_post_leak(
+        client3,
+        {"image": "x"},
+        "k-503-undecided",
+        budget_seconds=5.0,
+    )
+    assert leaked3 == "sb_undecided"
+    assert err3 is None
+    assert calls_undecided == 2
+
+
+async def test_list_tunnels_request_extends_http_timeout_for_long_poll() -> None:
+    seen_timeouts: list[Any] = []
+
+    class _RecordingHttpClient:
+        async def request(self, path: str, **kwargs: Any) -> httpx.Response:
+            req_opts = kwargs.get("request_options") or {}
+            seen_timeouts.append((path, kwargs.get("params"), req_opts.get("timeout")))
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "t1", "port": 8080, "protocol": "encrypted", "auth_mode": "none"}]},
+            )
+
+    class _FakeWrapper:
+        def __init__(self, timeout: float | None) -> None:
+            self._timeout = timeout
+            self.httpx_client = _RecordingHttpClient()
+
+        def get_timeout(self) -> float | None:
+            return self._timeout
+
+    class _FakeClient:
+        def __init__(self, timeout: float | None) -> None:
+            self._client_wrapper = _FakeWrapper(timeout)
+
+    # client_timeout=30, long-poll timeout=45 -> max(30, 45+10) = 55.0
+    tunnels1 = await sandbox_mod._list_tunnels_request(_FakeClient(30.0), "sb_tun", timeout=45.0)
+    assert 8080 in tunnels1
+    assert seen_timeouts[-1] == ("sandboxes/sb_tun/tunnels", {"timeout": 45.0}, 55.0)
+
+    # client_timeout=120, long-poll timeout=45 -> max(120, 55) = 120.0
+    await sandbox_mod._list_tunnels_request(_FakeClient(120.0), "sb_tun", timeout=45.0)
+    assert seen_timeouts[-1] == ("sandboxes/sb_tun/tunnels", {"timeout": 45.0}, 120.0)
+
+    # client_timeout=None, long-poll timeout=20 -> 30.0
+    await sandbox_mod._list_tunnels_request(_FakeClient(None), "sb_tun", timeout=20.0)
+    assert seen_timeouts[-1] == ("sandboxes/sb_tun/tunnels", {"timeout": 20.0}, 30.0)
+
+    # timeout=None -> no timeout override
+    await sandbox_mod._list_tunnels_request(_FakeClient(30.0), "sb_tun", timeout=None)
+    assert seen_timeouts[-1] == ("sandboxes/sb_tun/tunnels", None, None)

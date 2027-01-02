@@ -21,7 +21,7 @@ import tarfile
 import threading
 import time
 import zlib
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -59,6 +59,9 @@ _LOGS_SESSION_SCOPES: tuple[str, ...] = ("sandbox:read",)
 _STDERR_MAX = 64 << 10
 _PROBE_MAX = 4 << 10
 _QUEUE_DEPTH = 16
+_GUNZIP_CHUNK_SIZE = 65536
+_MAX_EXTRACT_BYTES = 10 << 30
+_MAX_EXTRACT_MEMBERS = 100_000
 # Allow one frame to cross the budget. Include an estimate for the bytes
 # object and its queue slot so tiny frames cannot exhaust memory first.
 _TTY_READ_AHEAD_BYTES = 16 << 20
@@ -274,11 +277,13 @@ class AsyncTTYSession:
         fallback_client_timeout: float | None = None,
         first_status: _FirstRpcStatus | None = None,
         confirm_timeout_unsupported: bool = False,
+        auth_retried: bool = False,
     ) -> None:
         self._call = call
         self._first_status = first_status if first_status is not None else _watch_first_status(call)
         # See AsyncProcess: the first frame after a fallback retry confirms the `timeout_seconds` refusal.
         self._confirm_timeout_unsupported = confirm_timeout_unsupported
+        self._auth_retried = auth_retried
         self._manager = manager
         self._sandbox = sandbox
         self._replica = replica
@@ -485,6 +490,7 @@ class AsyncTTYSession:
         session_pb2, session_pb2_grpc = require_proto()
         received_exit_code = False
         dropped_server_timeout = False
+        auth_retried = self._auth_retried
         while True:
             try:
                 while True:
@@ -536,6 +542,37 @@ class AsyncTTYSession:
                     return
                 mapped = _from_rpc(exc)
                 if (
+                    _is_auth_error(exc)
+                    and not auth_retried
+                    and not self._received_any_frame
+                    and not self._any_input_sent
+                    and not self._closed
+                    and self._start_kwargs is not None
+                    and self._manager is not None
+                ):
+                    auth_retried = True
+                    stale_token = self._token
+                    retry_timeout: float | None = None
+                    if self._client_deadline is not None:
+                        retry_timeout = self._client_deadline - time.monotonic()
+                        if retry_timeout <= 0:
+                            self._timed_out = True
+                            self._exit_code = 124
+                            return
+                    if not await self._reconnect_without_timeout(
+                        self._start_kwargs,
+                        retry_timeout,
+                        session_pb2,
+                        session_pb2_grpc,
+                        force_refresh=True,
+                        stale_token=stale_token,
+                        error_prefix="reconnecting after auth refresh failed",
+                    ):
+                        if self._closed:
+                            return
+                        raise mapped from None
+                    continue
+                if (
                     mapped.code == "unsupported"
                     and not dropped_server_timeout
                     and not self._received_any_frame
@@ -561,7 +598,9 @@ class AsyncTTYSession:
                         if not await self._reconnect_without_timeout(
                             retry_kwargs, fallback_timeout, session_pb2, session_pb2_grpc
                         ):
-                            return
+                            if self._closed:
+                                return
+                            raise mapped from None
                         continue
                 raise mapped from None
 
@@ -571,43 +610,58 @@ class AsyncTTYSession:
         fallback_timeout: float | None,
         session_pb2: Any,
         session_pb2_grpc: Any,
+        *,
+        force_refresh: bool = False,
+        stale_token: str | None = None,
+        error_prefix: str = "reconnecting without timeout_seconds failed",
     ) -> bool:
-        """Open a new Exec stream for the `unsupported` fallback.
+        """Open a new Exec stream for the ``unsupported`` or auth-refresh retry.
 
-        Returns False if the session was closed meanwhile, and raises a
-        ``SandboxStreamError`` (never a raw ``grpc.aio.AioRpcError``) if the
-        reconnect fails.
+        Returns False if the session was closed or received user input meanwhile,
+        and raises a ``SandboxStreamError`` (never a raw ``grpc.aio.AioRpcError``)
+        if the reconnect fails.
         """
         _, grpc_aio = require_grpc()
         assert self._manager is not None
         new_first_status: _FirstRpcStatus | None = None
         try:
-            channel, creds = await self._manager.get_session(self._sandbox, self._replica)
-            if self._closed:
+            channel, creds = await self._manager.get_session(
+                self._sandbox,
+                self._replica,
+                force_refresh=force_refresh,
+                stale_token=stale_token,
+            )
+            if self._closed or self._any_input_sent:
                 return False
             stub = session_pb2_grpc.SessionServiceStub(channel)
             call_kwargs: dict[str, Any] = {"metadata": (("authorization", f"Bearer {creds.token}"),)}
             if fallback_timeout is not None and fallback_timeout > 0:
                 call_kwargs["timeout"] = fallback_timeout
-            new_call = stub.Exec(**call_kwargs)
-            new_first_status = _watch_first_status(new_call)
             async with self._write_lock:
+                if self._closed or self._any_input_sent:
+                    return False
+                new_call = stub.Exec(**call_kwargs)
+                new_first_status = _watch_first_status(new_call)
                 with contextlib.suppress(Exception):
                     self._call.cancel()
                 self._call = new_call
                 self._first_status = new_first_status
                 self._token = creds.token
-                if self._closed:
+                try:
+                    await new_call.write(session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**retry_kwargs)))
+                except BaseException:
                     with contextlib.suppress(Exception):
                         new_call.cancel()
-                    return False
-                await new_call.write(session_pb2.ExecClientFrame(start=session_pb2.ExecStart(**retry_kwargs)))
+                    raise
         except grpc_aio.AioRpcError as exc:
-            raise _from_rpc(_unmask_rpc_error(exc, new_first_status)) from None
+            unmasked = _unmask_rpc_error(exc, new_first_status)
+            if _is_auth_error(unmasked):
+                self._manager.invalidate(self._sandbox, self._replica, token=self._token)
+            raise _from_rpc(unmasked) from None
         except (SandboxStreamError, asyncio.CancelledError):
             raise
         except Exception as exc:  # e.g. a custom session minter raising its own error type
-            raise SandboxStreamError("internal", f"reconnecting without timeout_seconds failed: {exc!r}") from exc
+            raise SandboxStreamError("internal", f"{error_prefix}: {exc!r}") from exc
         return True
 
     async def aclose(self) -> None:
@@ -1186,7 +1240,10 @@ class _GzipStreamWriter(io.RawIOBase):
 class _AutoGunzipDecoder:
     """Streaming auto-detector that transparently gunzips ``\\x1f\\x8b`` streams and tracks raw tar bytes."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_chunk_size: int = _GUNZIP_CHUNK_SIZE) -> None:
+        if max_chunk_size <= 0:
+            raise ValueError(f"max_chunk_size must be > 0, got {max_chunk_size!r}")
+        self._max_chunk_size = max_chunk_size
         self._header = bytearray()
         self._mode: str = "pending"
         self._decomp: Any = None
@@ -1194,9 +1251,16 @@ class _AutoGunzipDecoder:
         self.wire_bytes: int = 0
         self.tar_bytes: int = 0
 
-    def _decompress_gzip(self, data: bytes) -> bytes:
+    def _iter_bounded_raw(self, data: bytes) -> Iterator[bytes]:
+        step = self._max_chunk_size
+        for offset in range(0, len(data), step):
+            part = data[offset : offset + step]
+            if part:
+                self.tar_bytes += len(part)
+                yield part
+
+    def _iter_decompress_gzip(self, data: bytes) -> Iterator[bytes]:
         assert self._decomp is not None
-        out = bytearray()
         buf = data
         while buf:
             if self._nul_trailer:
@@ -1205,9 +1269,16 @@ class _AutoGunzipDecoder:
                 if buf.strip(b"\x00"):
                     raise zlib.error("trailing garbage after gzip stream")
                 break
-            part = self._decomp.decompress(buf)
+            if self._decomp.eof:
+                if buf[:1] == b"\x00":
+                    self._nul_trailer = True
+                    continue
+                self._decomp = zlib.decompressobj(wbits=31)
+            prev_len = len(buf)
+            part = self._decomp.decompress(buf, self._max_chunk_size)
             if part:
-                out.extend(part)
+                self.tar_bytes += len(part)
+                yield part
             if self._decomp.eof:
                 buf = self._decomp.unused_data
                 if buf[:1] == b"\x00":
@@ -1216,49 +1287,60 @@ class _AutoGunzipDecoder:
                     # Support concatenated multi-member gzip streams.
                     self._decomp = zlib.decompressobj(wbits=31)
             else:
-                break
-        return bytes(out)
+                buf = self._decomp.unconsumed_tail
+                if not buf or (not part and len(buf) == prev_len):
+                    break
 
-    def feed(self, chunk: bytes) -> bytes:
+    def iter_feed(self, chunk: bytes) -> Iterator[bytes]:
+        """Incrementally decode ``chunk``, yielding bounded ``<= max_chunk_size`` tar byte chunks."""
         if not chunk:
-            return b""
+            return
         self.wire_bytes += len(chunk)
         if self._mode == "pending":
             self._header.extend(chunk)
             if len(self._header) < 2:
-                return b""
+                return
             data = bytes(self._header)
             self._header.clear()
             if data[:2] == b"\x1f\x8b":
                 self._mode = "gzip"
                 self._decomp = zlib.decompressobj(wbits=31)
-                out = self._decompress_gzip(data)
-                self.tar_bytes += len(out)
-                return out
+                yield from self._iter_decompress_gzip(data)
+                return
             self._mode = "raw"
-            self.tar_bytes += len(data)
-            return data
+            yield from self._iter_bounded_raw(data)
+            return
         if self._mode == "raw":
-            self.tar_bytes += len(chunk)
-            return chunk
-        out = self._decompress_gzip(chunk)
-        self.tar_bytes += len(out)
-        return out
+            yield from self._iter_bounded_raw(chunk)
+            return
+        yield from self._iter_decompress_gzip(chunk)
 
-    def finish(self) -> bytes:
+    def iter_finish(self) -> Iterator[bytes]:
+        """Flush any buffered decoder state, yielding bounded ``<= max_chunk_size`` chunks."""
         if self._mode == "pending":
             data = bytes(self._header)
             self._header.clear()
             self._mode = "raw"
-            self.tar_bytes += len(data)
-            return data
+            if data:
+                yield from self._iter_bounded_raw(data)
+            return
         if self._mode == "gzip" and self._decomp is not None:
+            while self._decomp.unconsumed_tail:
+                tail_in = self._decomp.unconsumed_tail
+                yield from self._iter_decompress_gzip(tail_in)
+                if self._decomp.eof:
+                    break
             tail = bytes(self._decomp.flush())
-            self.tar_bytes += len(tail)
+            if tail:
+                yield from self._iter_bounded_raw(tail)
             if not self._decomp.eof:
                 raise zlib.error("truncated gzip stream")
-            return tail
-        return b""
+
+    def feed(self, chunk: bytes) -> bytes:
+        return b"".join(self.iter_feed(chunk))
+
+    def finish(self) -> bytes:
+        return b"".join(self.iter_finish())
 
 
 def _write_tar(fileobj: Any, src: str, arcname: str, *, compress: bool = False) -> None:
@@ -1358,7 +1440,7 @@ def _mkdir_over(path: str) -> None:
             raise SandboxStreamError("invalid_argument", f"{path} exists and is not a directory") from None
 
 
-def _safe_join(root: str, rel_posix: str) -> str:
+def _safe_join(root: str, rel_posix: str, *, create_parents: bool = True) -> str:
     """Resolve ``rel_posix`` under ``root``, rejecting traversal, drive prefixes, and symlink components."""
     if rel_posix == ".":
         return root
@@ -1368,17 +1450,49 @@ def _safe_join(root: str, rel_posix: str) -> str:
     if any(_has_unsafe_path_component(p) for p in parts):
         raise SandboxStreamError("invalid_argument", f"unsafe archive path {rel_posix!r}")
     cur = root
+    missing_parent = False
     for i, part in enumerate(parts):
         cur = os.path.join(cur, part)
-        if i < len(parts) - 1:
+        if i < len(parts) - 1 and not missing_parent:
             try:
                 st = os.lstat(cur)
             except FileNotFoundError:
-                os.mkdir(cur, 0o700)
+                if create_parents:
+                    os.mkdir(cur, 0o700)
+                else:
+                    missing_parent = True
             else:
                 if not stat.S_ISDIR(st.st_mode):
                     raise SandboxStreamError("invalid_argument", f"cannot traverse non-directory {cur!r}")
     return cur
+
+
+def _validate_symlink_target(local: str, name: str, linkname: str, member_name: str) -> None:
+    """Reject NUL bytes, absolute targets, and relative symlink targets that escape the destination."""
+    if not linkname or "\x00" in linkname:
+        raise SandboxStreamError(
+            "invalid_argument",
+            f"refused {member_name!r}: unsafe symlink target {linkname!r}",
+        )
+    if linkname.startswith("/") or os.path.isabs(linkname):
+        raise SandboxStreamError(
+            "invalid_argument",
+            f"refused {member_name!r}: absolute symlink target {linkname!r} is not allowed",
+        )
+    if os.sep != "/":
+        if "\\" in linkname or bool(os.path.splitdrive(linkname)[0]) or any(":" in p for p in linkname.split("/")):
+            raise SandboxStreamError(
+                "invalid_argument",
+                f"refused {member_name!r}: unsafe symlink target {linkname!r}",
+            )
+    rel_link = local if name == "." else posixpath.relpath(local, name)
+    parent_rel = posixpath.dirname(rel_link)
+    resolved = posixpath.normpath(posixpath.join(parent_rel, linkname))
+    if resolved == ".." or resolved.startswith("../") or resolved.startswith("/"):
+        raise SandboxStreamError(
+            "invalid_argument",
+            f"refused {member_name!r}: symlink target {linkname!r} escapes destination",
+        )
 
 
 class _CheckedReader:
@@ -1393,6 +1507,26 @@ class _CheckedReader:
         return self._source.read(size)
 
 
+class _CappedWriter:
+    """Writable wrapper enforcing a cumulative extracted-bytes limit across all members."""
+
+    def __init__(self, inner: IO[bytes], remaining_budget: list[int], member_name: str) -> None:
+        self._inner = inner
+        self._remaining_budget = remaining_budget
+        self._member_name = member_name
+
+    def write(self, data: bytes | bytearray | memoryview) -> int:
+        n = len(data)
+        if n > self._remaining_budget[0]:
+            raise SandboxStreamError(
+                "resource_exhausted",
+                f"archive extraction exceeded maximum byte limit while extracting {self._member_name!r}",
+            )
+        written = self._inner.write(data)
+        self._remaining_budget[0] -= n
+        return written
+
+
 def _extract_tar(
     reader: _QueueReader,
     dest_dir: str,
@@ -1402,12 +1536,25 @@ def _extract_tar(
     umask: int,
     on_member: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
+    max_bytes: int | None = None,
+    max_members: int | None = None,
 ) -> None:
+    effective_max_bytes = _MAX_EXTRACT_BYTES if max_bytes is None else max_bytes
+    effective_max_members = _MAX_EXTRACT_MEMBERS if max_members is None else max_members
+    if effective_max_bytes < 0:
+        raise ValueError(f"max_bytes must be >= 0, got {effective_max_bytes!r}")
+    if effective_max_members < 0:
+        raise ValueError(f"max_members must be >= 0, got {effective_max_members!r}")
+
     dest_root = os.path.abspath(dest_dir)
     pending_dirs: list[tuple[str, int, float]] = []
     # Symlinks are created after every other member so none can redirect a later write
     # (target path -> link text; a later member at the same path replaces it).
     pending_links: dict[str, str] = {}
+    extracted_files: set[str] = set()
+    extracted_dirs: set[str] = set()
+    remaining_bytes = [effective_max_bytes]
+    member_count = 0
     open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
 
     def _check_cancelled() -> None:
@@ -1415,9 +1562,15 @@ def _extract_tar(
             raise _StreamEnded()
 
     try:
-        with tarfile.open(fileobj=cast(IO[bytes], reader), mode="r|*") as archive:
+        with tarfile.open(fileobj=cast(IO[bytes], reader), mode="r|") as archive:
             for member in archive:
                 _check_cancelled()
+                member_count += 1
+                if member_count > effective_max_members:
+                    raise SandboxStreamError(
+                        "resource_exhausted",
+                        f"archive extraction exceeded maximum member count ({effective_max_members})",
+                    )
                 local = _local_name(member.name, base, name)
                 if local == name and not (member.isfile() or member.isdir()):
                     raise SandboxStreamError(
@@ -1428,11 +1581,13 @@ def _extract_tar(
                     on_member(local)
                 target = _safe_join(dest_root, local)
                 pending_links.pop(target, None)
+                extracted_files.discard(target)
                 mode = (member.mode & 0o777) & ~umask
                 mtime = float(member.mtime)
 
                 if member.isdir():
                     _mkdir_over(target)
+                    extracted_dirs.add(target)
                     if local != ".":
                         pending_dirs.append((target, mode, mtime))
                 elif member.isfile():
@@ -1446,7 +1601,8 @@ def _extract_tar(
                         with os.fdopen(fd, "wb") as sink:
                             # A hole needs nothing from the stream, so ending the stream can't stop it.
                             source = _CheckedReader(extracted, _check_cancelled) if member.issparse() else extracted
-                            shutil.copyfileobj(source, sink, _STDIN_CHUNK)
+                            capped_sink = _CappedWriter(sink, remaining_bytes, member.name)
+                            shutil.copyfileobj(source, cast(IO[bytes], capped_sink), _STDIN_CHUNK)
                     except BaseException:
                         with contextlib.suppress(OSError):
                             cur_stat = os.lstat(target)
@@ -1455,7 +1611,9 @@ def _extract_tar(
                         raise
                     _check_cancelled()
                     os.utime(target, (mtime, mtime))
+                    extracted_files.add(target)
                 elif member.issym():
+                    _validate_symlink_target(local, name, member.linkname, member.name)
                     pending_links[target] = member.linkname
                 elif member.islnk():
                     link_local = _local_name(member.linkname, base, name)
@@ -1464,15 +1622,41 @@ def _extract_tar(
                             "invalid_argument",
                             f"refused {member.name!r}: a hard link to the copy's top",
                         )
-                    link_src = _safe_join(dest_root, link_local)
-                    _replace_non_dir(target)
+                    link_src = _safe_join(dest_root, link_local, create_parents=False)
                     if link_src in pending_links:
                         # A hard link to a symlink member is another symlink with the same text;
                         # the symlink itself is not on disk yet.
+                        _validate_symlink_target(local, name, pending_links[link_src], member.name)
+                        _replace_non_dir(target)
                         pending_links[target] = pending_links[link_src]
                         continue
+                    if link_src not in extracted_files:
+                        is_dir = link_src in extracted_dirs
+                        if not is_dir:
+                            with contextlib.suppress(OSError):
+                                is_dir = stat.S_ISDIR(os.lstat(link_src).st_mode)
+                        if is_dir:
+                            raise SandboxStreamError(
+                                "invalid_argument",
+                                f"refused {member.name!r}: hard link target {member.linkname!r} is a directory",
+                            )
+                        raise SandboxStreamError(
+                            "invalid_argument",
+                            f"refused {member.name!r}: hard link target {member.linkname!r} does not exist in archive",
+                        )
+                    _replace_non_dir(target)
                     try:
-                        os.link(link_src, target, follow_symlinks=False)
+                        if os.link in os.supports_follow_symlinks:
+                            os.link(link_src, target, follow_symlinks=False)
+                        else:
+                            src_st = os.lstat(link_src)
+                            if not stat.S_ISREG(src_st.st_mode):
+                                kind = "a directory" if stat.S_ISDIR(src_st.st_mode) else "not linkable"
+                                raise SandboxStreamError(
+                                    "invalid_argument",
+                                    f"refused {member.name!r}: hard link target {member.linkname!r} is {kind}",
+                                )
+                            os.link(link_src, target)
                     except FileNotFoundError as exc:
                         raise SandboxStreamError(
                             "invalid_argument",
@@ -1481,7 +1665,10 @@ def _extract_tar(
                     except OSError as exc:
                         # Only a target that can't be hard-linked is the archive's fault; anything
                         # else (ENOSPC, EIO, ...) propagates as it does for regular members.
-                        if os.path.isdir(link_src):
+                        is_dir = False
+                        with contextlib.suppress(OSError):
+                            is_dir = stat.S_ISDIR(os.lstat(link_src).st_mode)
+                        if is_dir:
                             kind = "a directory"
                         elif exc.errno in (errno.EPERM, errno.EMLINK, errno.EXDEV):
                             kind = "not linkable"
@@ -1492,6 +1679,7 @@ def _extract_tar(
                             f"refused {member.name!r}: hard link target {member.linkname!r} is {kind}"
                             f" ({exc.strerror or exc})",
                         ) from exc
+                    extracted_files.add(target)
     except tarfile.TarError as exc:
         raise SandboxStreamError("internal", f"corrupt tar stream: {exc}") from exc
 
@@ -1842,8 +2030,7 @@ class AsyncSandboxStream:
             finally:
                 if not writer_task.done():
                     writer_task.cancel()
-                with contextlib.suppress(BaseException):
-                    await writer_task
+                await asyncio.gather(writer_task, return_exceptions=True)
 
             if should_retry:
                 continue
@@ -1948,6 +2135,7 @@ class AsyncSandboxStream:
                         else None
                     ),
                     confirm_timeout_unsupported=confirm_timeout_unsupported,
+                    auth_retried=auth_retried,
                 )
                 break
             except grpc_aio.AioRpcError as exc:
@@ -2238,15 +2426,14 @@ class AsyncSandboxStream:
             if extract_failed.is_set():
                 raise _CopyAborted()
             try:
-                decoded = decoder.feed(chunk)
+                for decoded in decoder.iter_feed(chunk):
+                    await _enqueue(decoded)
             except zlib.error as exc:
                 decode_err = SandboxStreamError(
                     "internal",
                     f"cp_from {remote_path} incomplete: corrupt gzip stream: {exc}",
                 )
                 raise _CopyAborted() from exc
-            if decoded:
-                await _enqueue(decoded)
 
         def on_stderr(chunk: bytes) -> None:
             if extract_failed.is_set():
@@ -2267,15 +2454,17 @@ class AsyncSandboxStream:
             )
             if not aborted and (result is None or result.exit_code == 0):
                 try:
-                    tail = decoder.finish()
+                    for tail in decoder.iter_finish():
+                        if extract_failed.is_set():
+                            break
+                        if not await _put_queue_item(recv_q, tail, stop_event=extract_failed):
+                            break
                 except zlib.error as exc:
                     decode_err = SandboxStreamError(
                         "internal",
                         f"cp_from {remote_path} incomplete: {exc}",
                     )
                 else:
-                    if tail and not extract_failed.is_set():
-                        await _put_queue_item(recv_q, tail, stop_event=extract_failed)
                     if not extract_failed.is_set():
                         completed = True
         except _CopyAborted:

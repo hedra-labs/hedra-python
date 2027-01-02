@@ -165,7 +165,7 @@ async def test_r2r_cancel_mid_post_recovery_handles_409_503_and_unreachable_past
                 return httpx.Response(
                     503,
                     headers={"Retry-After": "0.02"},
-                    json={"error": {"code": "UNAVAILABLE", "message": "burst"}},
+                    text="Service Unavailable",
                 )
             if replay_attempts == 6:
                 raise httpx.ReadTimeout("transient read timeout during recovery")
@@ -1240,7 +1240,7 @@ async def test_r12_exec_tty_write_before_read_and_write_after_deadline() -> None
         async def Exec(self, request_iterator: Any, context: Any) -> AsyncIterator[Any]:
             meta = dict(context.invocation_metadata())
             await request_iterator.__anext__()
-            if mode == "unauth_once" and meta.get("authorization") == "Bearer jwt-1":
+            if mode == "unauth_once" and meta.get("authorization") in ("Bearer jwt-1", "Bearer jwt-2"):
                 await context.abort(grpc.StatusCode.UNAUTHENTICATED, "token revoked")
             if mode == "hang":
                 await asyncio.sleep(10.0)
@@ -1265,20 +1265,21 @@ async def test_r12_exec_tty_write_before_read_and_write_after_deadline() -> None
     mgr = AsyncSandboxSessionManager(mint, insecure=True)
     stream = AsyncSandboxStream(mgr, "sb_tty")
     try:
-        # 1. Write-before-read when server aborts UNAUTHENTICATED
+        # 1. Write-before-read when server aborts UNAUTHENTICATED (including after 1 read auth retry)
         async with stream.exec_tty(["sh"]) as tty:
-            # Wait until the broker's abort has ended the RPC, so the write fails for certain.
+            # Wait until the pump finishes retrying and the final RPC has ended, so the write fails for certain.
+            await asyncio.wait_for(asyncio.shield(tty._pump_task), timeout=5.0)
             await _wait_rpc_done(tty._call)
             with pytest.raises(SandboxStreamError) as exc_info:
                 await tty.send_stdin(b"hello\n")
             assert exc_info.value.code == "unauthenticated"
 
-        # Token jwt-1 MUST have been invalidated so next call mints jwt-2 and succeeds!
+        # Tokens jwt-1 and jwt-2 MUST have been invalidated so next call mints jwt-3 and succeeds!
         async with stream.exec_tty(["sh"]) as tty2:
             out = b"".join([c async for c in tty2.read_output()])
             assert out == b"ok"
             assert tty2.exit_code == 0
-        assert len(mints) == 2
+        assert len(mints) == 3
 
         # 2. Write-after-deadline on unread TTY and AsyncProcess
         mode = "hang"

@@ -1042,9 +1042,12 @@ async def test_r12_start_and_read_auth_failures_drop_the_token(
         assert dropped == ["tok-1"]
         await _close(handle, kind)
 
-        # Read, before any frame: the token that failed is dropped.
+        # Read, before any frame: the token that failed is dropped (tty retries auth once on read).
         dropped.clear()
-        calls.append(_ScriptedCall(read_error=expired))
+        if kind == "tty":
+            calls.extend([_ScriptedCall(read_error=expired), _ScriptedCall(read_error=expired)])
+        else:
+            calls.append(_ScriptedCall(read_error=expired))
         stream = AsyncSandboxStream(manager, f"sb_auth_read_{kind}")
         with pytest.raises(SandboxStreamError) as err:
             if kind == "spawn":
@@ -1055,7 +1058,8 @@ async def test_r12_start_and_read_auth_failures_drop_the_token(
                     async for _ in tty.read_output():
                         pass
         assert err.value.code == "unauthenticated"
-        assert dropped and set(dropped) == {"tok-3"}, dropped
+        expected_dropped = {"tok-3", "tok-4"} if kind == "tty" else {"tok-3"}
+        assert dropped and set(dropped) == expected_dropped, dropped
     finally:
         await manager.aclose()
 

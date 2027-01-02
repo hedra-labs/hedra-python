@@ -462,9 +462,11 @@ def test_r2r_sync_second_keyboard_interrupt_copies_meta_and_warning_has_sandbox_
 
     # 2. Timed-out wait warning includes sandbox_id (when known during wait_until_active) AND caller stacklevel!
     wait_started = threading.Event()
+    sent_keys: list[str] = []
 
     async def wait_handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST" and request.url.path == "/v3/sandboxes":
+            sent_keys.append(request.headers["Idempotency-Key"])
             return httpx.Response(201, json={"id": "sb_warn_id", "name": "w", "status": "starting"})
         if request.method == "GET" and request.url.path == "/v3/sandboxes/sb_warn_id":
             wait_started.set()
@@ -501,11 +503,11 @@ def test_r2r_sync_second_keyboard_interrupt_copies_meta_and_warning_has_sandbox_
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             with pytest.raises(KeyboardInterrupt):
-                SyncSandbox.create(client2, image="python:3.12-slim", idempotency_key="warn-key-2", probe_exec=False)
+                SyncSandbox.create(client2, image="python:3.12-slim", probe_exec=False)
         rt_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
         assert len(rt_warns) == 1
         msg = str(rt_warns[0].message)
-        assert "idempotency_key=warn-key-2" in msg
+        assert sent_keys and f"idempotency_key={sent_keys[0]}" in msg
         assert "sandbox_id=sb_warn_id" in msg
         assert os.path.basename(rt_warns[0].filename) == os.path.basename(__file__)
     finally:
