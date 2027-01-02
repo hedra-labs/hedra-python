@@ -8,6 +8,7 @@ import contextlib
 import errno
 import inspect
 import io
+import logging
 import math
 import os
 import posixpath
@@ -60,8 +61,9 @@ _STDERR_MAX = 64 << 10
 _PROBE_MAX = 4 << 10
 _QUEUE_DEPTH = 16
 _GUNZIP_CHUNK_SIZE = 65536
-_MAX_EXTRACT_BYTES = 10 << 30
-_MAX_EXTRACT_MEMBERS = 100_000
+_MAX_EXTRACT_BYTES: int | None = None
+_MAX_EXTRACT_MEMBERS: int | None = None
+_logger = logging.getLogger(__name__)
 # Allow one frame to cross the budget. Include an estimate for the bytes
 # object and its queue slot so tiny frames cannot exhaust memory first.
 _TTY_READ_AHEAD_BYTES = 16 << 20
@@ -553,9 +555,6 @@ class AsyncTTYSession:
                     auth_retried = True
                     stale_token = self._token
                     retry_kwargs = dict(self._start_kwargs)
-                    if dropped_server_timeout:
-                        retry_kwargs.pop("timeout_seconds", None)
-                        self._start_kwargs = retry_kwargs
                     retry_timeout: float | None = None
                     if self._client_deadline is not None:
                         retry_timeout = self._client_deadline - time.monotonic()
@@ -572,7 +571,7 @@ class AsyncTTYSession:
                         stale_token=stale_token,
                         error_prefix="reconnecting after auth refresh failed",
                     ):
-                        if self._closed:
+                        if self._closed or self._timed_out:
                             return
                         raise mapped from None
                     continue
@@ -602,7 +601,7 @@ class AsyncTTYSession:
                         if not await self._reconnect_without_timeout(
                             retry_kwargs, fallback_timeout, session_pb2, session_pb2_grpc
                         ):
-                            if self._closed:
+                            if self._closed or self._timed_out:
                                 return
                             raise mapped from None
                         continue
@@ -625,22 +624,44 @@ class AsyncTTYSession:
         and raises a ``SandboxStreamError`` (never a raw ``grpc.aio.AioRpcError``)
         if the reconnect fails.
         """
-        _, grpc_aio = require_grpc()
+        grpc, grpc_aio = require_grpc()
         assert self._manager is not None
         new_first_status: _FirstRpcStatus | None = None
         try:
-            channel, creds = await self._manager.get_session(
+            get_session_coro = self._manager.get_session(
                 self._sandbox,
                 self._replica,
                 force_refresh=force_refresh,
                 stale_token=stale_token,
             )
+            if self._client_deadline is not None:
+                mint_remaining = self._client_deadline - time.monotonic()
+                if mint_remaining <= 0:
+                    get_session_coro.close()
+                    self._timed_out = True
+                    self._exit_code = 124
+                    return False
+                try:
+                    channel, creds = await asyncio.wait_for(get_session_coro, timeout=mint_remaining)
+                except asyncio.TimeoutError:
+                    self._timed_out = True
+                    self._exit_code = 124
+                    return False
+            else:
+                channel, creds = await get_session_coro
             if self._closed or self._any_input_sent:
                 return False
+            effective_timeout = fallback_timeout
+            if self._client_deadline is not None:
+                effective_timeout = self._client_deadline - time.monotonic()
+                if effective_timeout <= 0:
+                    self._timed_out = True
+                    self._exit_code = 124
+                    return False
             stub = session_pb2_grpc.SessionServiceStub(channel)
             call_kwargs: dict[str, Any] = {"metadata": (("authorization", f"Bearer {creds.token}"),)}
-            if fallback_timeout is not None and fallback_timeout > 0:
-                call_kwargs["timeout"] = fallback_timeout
+            if effective_timeout is not None and effective_timeout > 0:
+                call_kwargs["timeout"] = effective_timeout
             async with self._write_lock:
                 if self._closed or self._any_input_sent:
                     return False
@@ -661,6 +682,10 @@ class AsyncTTYSession:
             unmasked = _unmask_rpc_error(exc, new_first_status)
             if _is_auth_error(unmasked):
                 self._manager.invalidate(self._sandbox, self._replica, token=self._token)
+            if self._client_deadline is not None and unmasked.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
+                self._timed_out = True
+                self._exit_code = 124
+                return False
             raise _from_rpc(unmasked) from None
         except (SandboxStreamError, asyncio.CancelledError):
             raise
@@ -1472,6 +1497,23 @@ def _safe_join(root: str, rel_posix: str, *, create_parents: bool = True) -> str
 
 
 _MAX_SYMLINK_DEPTH = 40
+_MAX_SYMLINK_TARGET_BYTES = 4096
+
+
+def _truncate_for_log(text: str, limit: int = 120) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"... ({len(text)} chars)"
+
+
+def _rollback_symlink(link_target: str, created_stat: os.stat_result, prev_symlink_target: str | None) -> None:
+    """Remove a newly-created symlink (if still the same inode) and restore any pre-existing link."""
+    with contextlib.suppress(OSError):
+        cur_stat = os.lstat(link_target)
+        if cur_stat.st_dev == created_stat.st_dev and cur_stat.st_ino == created_stat.st_ino:
+            os.unlink(link_target)
+            if prev_symlink_target is not None:
+                os.symlink(prev_symlink_target, link_target)
 
 
 def _is_within_root(root_real: str, candidate_real: str) -> bool:
@@ -1507,8 +1549,14 @@ def _resolve_pending_symlink_target(
     """Iteratively resolve ``linkname`` through ``pending_real`` and existing filesystem symlinks.
 
     Raises ``SandboxStreamError("invalid_argument", ...)`` if resolution escapes
-    ``dest_top_real`` at any step or exceeds ``_MAX_SYMLINK_DEPTH`` (including cycles).
+    ``dest_top_real`` at any step, exceeds ``_MAX_SYMLINK_TARGET_BYTES``, or
+    exceeds ``_MAX_SYMLINK_DEPTH`` (including cycles).
     """
+    if len(linkname.encode("utf-8", "surrogateescape")) > _MAX_SYMLINK_TARGET_BYTES:
+        raise SandboxStreamError(
+            "invalid_argument",
+            f"refused {member_name!r}: symlink target exceeds {_MAX_SYMLINK_TARGET_BYTES} bytes",
+        )
     cur = os.path.dirname(link_real)
     abs_root, initial_parts = _split_symlink_parts(linkname)
     if abs_root is not None:
@@ -1564,6 +1612,11 @@ def _resolve_pending_symlink_target(
                 "invalid_argument",
                 f"refused {member_name!r}: unsafe symlink target {linkname!r}",
             )
+        if len(target_text.encode("utf-8", "surrogateescape")) > _MAX_SYMLINK_TARGET_BYTES:
+            raise SandboxStreamError(
+                "invalid_argument",
+                f"refused {member_name!r}: symlink target exceeds {_MAX_SYMLINK_TARGET_BYTES} bytes",
+            )
         next_abs_root, next_parts = _split_symlink_parts(target_text)
         if next_abs_root is not None:
             cur = next_abs_root
@@ -1578,11 +1631,16 @@ def _resolve_pending_symlink_target(
 
 
 def _validate_symlink_target(local: str, name: str, linkname: str, member_name: str) -> None:
-    """Reject NUL bytes, absolute targets, and relative symlink targets that escape the destination."""
+    """Reject NUL bytes, overlong targets, absolute targets, and relative symlink targets that escape dest."""
     if not linkname or "\x00" in linkname:
         raise SandboxStreamError(
             "invalid_argument",
             f"refused {member_name!r}: unsafe symlink target {linkname!r}",
+        )
+    if len(linkname.encode("utf-8", "surrogateescape")) > _MAX_SYMLINK_TARGET_BYTES:
+        raise SandboxStreamError(
+            "invalid_argument",
+            f"refused {member_name!r}: symlink target exceeds {_MAX_SYMLINK_TARGET_BYTES} bytes",
         )
     if linkname.startswith("/") or os.path.isabs(linkname):
         raise SandboxStreamError(
@@ -1637,6 +1695,19 @@ class _CappedWriter:
         return written
 
 
+def _validate_extract_limits(
+    max_bytes: int | None,
+    max_members: int | None,
+) -> tuple[int | None, int | None]:
+    effective_max_bytes = _MAX_EXTRACT_BYTES if max_bytes is None else max_bytes
+    effective_max_members = _MAX_EXTRACT_MEMBERS if max_members is None else max_members
+    if effective_max_bytes is not None and (isinstance(effective_max_bytes, bool) or effective_max_bytes < 0):
+        raise ValueError(f"max_bytes must be >= 0, got {effective_max_bytes!r}")
+    if effective_max_members is not None and (isinstance(effective_max_members, bool) or effective_max_members < 0):
+        raise ValueError(f"max_members must be >= 0, got {effective_max_members!r}")
+    return effective_max_bytes, effective_max_members
+
+
 def _extract_tar(
     reader: _QueueReader,
     dest_dir: str,
@@ -1649,22 +1720,18 @@ def _extract_tar(
     max_bytes: int | None = None,
     max_members: int | None = None,
 ) -> None:
-    effective_max_bytes = _MAX_EXTRACT_BYTES if max_bytes is None else max_bytes
-    effective_max_members = _MAX_EXTRACT_MEMBERS if max_members is None else max_members
-    if effective_max_bytes < 0:
-        raise ValueError(f"max_bytes must be >= 0, got {effective_max_bytes!r}")
-    if effective_max_members < 0:
-        raise ValueError(f"max_members must be >= 0, got {effective_max_members!r}")
+    effective_max_bytes, effective_max_members = _validate_extract_limits(max_bytes, max_members)
 
     dest_root = os.path.abspath(dest_dir)
     pending_dirs: list[tuple[str, int, float]] = []
     # Symlinks are created after every other member so none can redirect a later write
     # (target path -> link text; a later member at the same path replaces it).
     pending_links: dict[str, str] = {}
+    pending_link_locals: dict[str, str] = {}
     pending_link_names: dict[str, str] = {}
     extracted_files: set[str] = set()
     extracted_dirs: set[str] = set()
-    remaining_bytes = [effective_max_bytes]
+    remaining_bytes = [effective_max_bytes] if effective_max_bytes is not None else None
     member_count = 0
     open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
 
@@ -1677,7 +1744,7 @@ def _extract_tar(
             for member in archive:
                 _check_cancelled()
                 member_count += 1
-                if member_count > effective_max_members:
+                if effective_max_members is not None and member_count > effective_max_members:
                     raise SandboxStreamError(
                         "resource_exhausted",
                         f"archive extraction exceeded maximum member count ({effective_max_members})",
@@ -1692,6 +1759,7 @@ def _extract_tar(
                     on_member(local)
                 target = _safe_join(dest_root, local)
                 pending_links.pop(target, None)
+                pending_link_locals.pop(target, None)
                 pending_link_names.pop(target, None)
                 extracted_files.discard(target)
                 mode = (member.mode & 0o777) & ~umask
@@ -1713,8 +1781,12 @@ def _extract_tar(
                         with os.fdopen(fd, "wb") as sink:
                             # A hole needs nothing from the stream, so ending the stream can't stop it.
                             source = _CheckedReader(extracted, _check_cancelled) if member.issparse() else extracted
-                            capped_sink = _CappedWriter(sink, remaining_bytes, member.name)
-                            shutil.copyfileobj(source, cast(IO[bytes], capped_sink), _STDIN_CHUNK)
+                            dest_sink: Any = (
+                                _CappedWriter(sink, remaining_bytes, member.name)
+                                if remaining_bytes is not None
+                                else sink
+                            )
+                            shutil.copyfileobj(source, dest_sink, _STDIN_CHUNK)
                     except BaseException:
                         with contextlib.suppress(OSError):
                             cur_stat = os.lstat(target)
@@ -1725,8 +1797,8 @@ def _extract_tar(
                     os.utime(target, (mtime, mtime))
                     extracted_files.add(target)
                 elif member.issym():
-                    _validate_symlink_target(local, name, member.linkname, member.name)
                     pending_links[target] = member.linkname
+                    pending_link_locals[target] = local
                     pending_link_names[target] = member.name
                 elif member.islnk():
                     link_local = _local_name(member.linkname, base, name)
@@ -1739,9 +1811,8 @@ def _extract_tar(
                     if link_src in pending_links:
                         # A hard link to a symlink member is another symlink with the same text;
                         # the symlink itself is not on disk yet.
-                        _validate_symlink_target(local, name, pending_links[link_src], member.name)
-                        _replace_non_dir(target)
                         pending_links[target] = pending_links[link_src]
+                        pending_link_locals[target] = local
                         pending_link_names[target] = member.name
                         continue
                     if link_src not in extracted_files:
@@ -1803,41 +1874,70 @@ def _extract_tar(
         dest_top = dest_root if name == "." else _safe_join(dest_root, name, create_parents=False)
         dest_top_real = os.path.realpath(dest_top)
         pending_real = {
-            os.path.join(dest_root_real, os.path.relpath(lp, dest_root)): ln
-            for lp, ln in pending_links.items()
+            os.path.join(dest_root_real, os.path.relpath(lp, dest_root)): ln for lp, ln in pending_links.items()
         }
+        safe_links: list[tuple[str, str, str]] = []
         for link_target, linkname in pending_links.items():
             _check_cancelled()
+            member_name = pending_link_names.get(link_target, link_target)
+            link_local = pending_link_locals[link_target]
             link_real = os.path.join(dest_root_real, os.path.relpath(link_target, dest_root))
-            _resolve_pending_symlink_target(
-                link_real,
-                linkname,
-                dest_top_real,
-                pending_real,
-                pending_link_names.get(link_target, link_target),
-            )
+            try:
+                _validate_symlink_target(link_local, name, linkname, member_name)
+                _resolve_pending_symlink_target(
+                    link_real,
+                    linkname,
+                    dest_top_real,
+                    pending_real,
+                    member_name,
+                )
+            except SandboxStreamError as exc:
+                _logger.warning(
+                    "skipping unsafe symlink %r -> %r: %s",
+                    member_name,
+                    _truncate_for_log(linkname),
+                    exc.message,
+                )
+                continue
+            safe_links.append((link_target, linkname, member_name))
 
-        created_links: list[str] = []
+        created_links: list[tuple[str, os.stat_result, str | None, str, str]] = []
         try:
-            for link_target, linkname in pending_links.items():
+            for link_target, linkname, member_name in safe_links:
                 _check_cancelled()
+                prev_symlink_target: str | None = None
+                with contextlib.suppress(OSError):
+                    prev_st = os.lstat(link_target)
+                    if stat.S_ISLNK(prev_st.st_mode):
+                        prev_symlink_target = os.readlink(link_target)
                 _replace_non_dir(link_target)
-                os.symlink(linkname, link_target)
-                created_links.append(link_target)
+                try:
+                    os.symlink(linkname, link_target)
+                except BaseException:
+                    if prev_symlink_target is not None:
+                        with contextlib.suppress(OSError):
+                            os.symlink(prev_symlink_target, link_target)
+                    raise
+                created_stat = os.lstat(link_target)
+                created_links.append((link_target, created_stat, prev_symlink_target, member_name, linkname))
 
-            for link_target in created_links:
+            unsafe_created: list[tuple[str, os.stat_result, str | None, str, str]] = []
+            for entry in created_links:
                 _check_cancelled()
+                link_target, _created_stat, _prev, member_name, linkname = entry
                 resolved_real = os.path.realpath(link_target)
                 if not _is_within_root(dest_top_real, resolved_real):
-                    raise SandboxStreamError(
-                        "invalid_argument",
-                        f"refused {pending_link_names.get(link_target, link_target)!r}: "
-                        f"symlink target {pending_links[link_target]!r} escapes destination",
-                    )
+                    unsafe_created.append(entry)
+            for link_target, created_stat, prev_symlink_target, member_name, linkname in reversed(unsafe_created):
+                _logger.warning(
+                    "dropping unsafe symlink %r -> %r: symlink target escapes destination",
+                    member_name,
+                    _truncate_for_log(linkname),
+                )
+                _rollback_symlink(link_target, created_stat, prev_symlink_target)
         except SandboxStreamError:
-            for created in reversed(created_links):
-                with contextlib.suppress(OSError):
-                    os.unlink(created)
+            for link_target, created_stat, prev_symlink_target, _member_name, _linkname in reversed(created_links):
+                _rollback_symlink(link_target, created_stat, prev_symlink_target)
             raise
 
     for dir_path, dir_mode, dir_mtime in reversed(pending_dirs):
@@ -2507,13 +2607,19 @@ class AsyncSandboxStream:
         local_path: str | os.PathLike[str],
         *,
         compress: bool = True,
+        max_bytes: int | None = None,
+        max_members: int | None = None,
+        _resolved_target: tuple[str, str] | None = None,
     ) -> None:
         """Stream a remote file or directory from ``remote_path`` to ``local_path``.
 
         If cancelled or timed out while extracting locally, waits for any
         in-progress file write to finish before raising so no background
-        extractor thread can race with a subsequent retry.
+        extractor thread can race with a subsequent retry. ``max_bytes`` and
+        ``max_members`` optionally bound total extracted bytes and archive
+        members (``None`` for unlimited).
         """
+        _validate_extract_limits(max_bytes, max_members)
         clean_remote = _validate_remote(remote_path)
         if clean_remote == "/":
             raise ValueError("cannot cp_from '/' directly")
@@ -2524,7 +2630,9 @@ class AsyncSandboxStream:
             parent = posixpath.dirname(clean_remote) or "/"
             base = posixpath.basename(clean_remote)
 
-        dest_dir, target_name = _local_target(os.fspath(local_path), base)
+        dest_dir, target_name = (
+            _resolved_target if _resolved_target is not None else _local_target(os.fspath(local_path), base)
+        )
         umask = _process_umask()
 
         recv_q: queue.Queue[bytes | _StreamEnded | None] = queue.Queue(maxsize=_QUEUE_DEPTH)
@@ -2548,6 +2656,8 @@ class AsyncSandboxStream:
                     umask=umask,
                     on_member=record_member,
                     cancel_event=cancel_extract,
+                    max_bytes=max_bytes,
+                    max_members=max_members,
                 )
             except _StreamEnded:
                 pass

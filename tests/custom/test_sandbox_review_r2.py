@@ -165,7 +165,7 @@ async def test_r2r_cancel_mid_post_recovery_handles_409_503_and_unreachable_past
                 return httpx.Response(
                     503,
                     headers={"Retry-After": "0.02"},
-                    text="Service Unavailable",
+                    json={"error": {"code": "UNAVAILABLE", "message": "burst"}},
                 )
             if replay_attempts == 6:
                 raise httpx.ReadTimeout("transient read timeout during recovery")

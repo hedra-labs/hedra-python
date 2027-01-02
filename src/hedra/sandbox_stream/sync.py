@@ -2255,6 +2255,8 @@ class SyncSandbox:
         compress: bool = True,
         use_blob_transfer: bool = False,
         blob_threshold_bytes: int = 4 << 20,
+        max_bytes: int | None = None,
+        max_members: int | None = None,
     ) -> None:
         """Copy a remote file or directory from ``remote_path`` to ``local_path``.
 
@@ -2262,7 +2264,9 @@ class SyncSandbox:
         write to finish before raising, so that a retry does not race with it.
         That wait has a limit: it gives up after about 110 seconds, on a second
         Ctrl-C, or when the client is closed and its drain timeout passes, and
-        the write may then still be running.
+        the write may then still be running. ``max_bytes`` and ``max_members``
+        optionally bound total extracted bytes and archive members (``None`` for
+        unlimited).
         """
         self._runner.run(
             self._inner.cp_from(
@@ -2271,6 +2275,8 @@ class SyncSandbox:
                 compress=compress,
                 use_blob_transfer=use_blob_transfer,
                 blob_threshold_bytes=blob_threshold_bytes,
+                max_bytes=max_bytes,
+                max_members=max_members,
             )
         )
 
@@ -2300,6 +2306,8 @@ class SyncSandbox:
         compress: bool = True,
         use_blob_transfer: bool = False,
         blob_threshold_bytes: int = 4 << 20,
+        max_bytes: int | None = None,
+        max_members: int | None = None,
     ) -> None:
         """Alias for ``cp_from(...)``."""
         self.cp_from(
@@ -2308,6 +2316,8 @@ class SyncSandbox:
             compress=compress,
             use_blob_transfer=use_blob_transfer,
             blob_threshold_bytes=blob_threshold_bytes,
+            max_bytes=max_bytes,
+            max_members=max_members,
         )
 
     def port_forward(
