@@ -1602,16 +1602,20 @@ def _rollback_symlink(
         except FileNotFoundError:
             pass
         except OSError as exc:
-            if backup_path is not None:
-                _logger.warning(
-                    "failed to read symlink %r during rollback (%s); preserving backup file %r",
-                    link_target,
-                    exc,
-                    backup_path,
-                )
+            if exc.errno == errno.EINVAL:
+                # Path was concurrently replaced with a non-symlink (for example, a regular file).
+                pass
             else:
-                _logger.warning("failed to read symlink %r during rollback (%s)", link_target, exc)
-            return backup_path is None, False
+                if backup_path is not None:
+                    _logger.warning(
+                        "failed to read symlink %r during rollback (%s); preserving backup file %r",
+                        link_target,
+                        exc,
+                        backup_path,
+                    )
+                else:
+                    _logger.warning("failed to read symlink %r during rollback (%s)", link_target, exc)
+                return backup_path is None, False
     if ours:
         if backup_path is not None:
             try:
@@ -1691,9 +1695,10 @@ def _resolve_pending_symlink_target(
 ) -> str:
     """Iteratively resolve ``linkname`` through ``pending_real`` and existing filesystem symlinks.
 
-    Raises ``SandboxStreamError("invalid_argument", ...)`` if resolution escapes
-    ``dest_top_real`` at any step, contains ``..`` after a path name, exceeds
-    ``_MAX_SYMLINK_TARGET_BYTES``, or exceeds ``_MAX_SYMLINK_DEPTH`` (including cycles).
+    Validates against ``pending_real`` and what is on disk during the copy (not against
+    future symlink creations by later copies). Raises ``SandboxStreamError("invalid_argument", ...)``
+    if resolution escapes ``dest_top_real`` at any step, contains ``..`` after a path name,
+    exceeds ``_MAX_SYMLINK_TARGET_BYTES``, or exceeds ``_MAX_SYMLINK_DEPTH`` (including cycles).
     """
     if len(linkname.encode("utf-8", "surrogateescape")) > _MAX_SYMLINK_TARGET_BYTES:
         raise SandboxStreamError(
@@ -1708,10 +1713,22 @@ def _resolve_pending_symlink_target(
             f"refused {member_name!r}: absolute symlink target {linkname!r} is not allowed",
         )
 
-    def _check_dotdot(parts: list[str]) -> None:
+    def _check_dotdot(
+        parts: list[str],
+        *,
+        via_path: str | None = None,
+        via_target: str | None = None,
+        via_on_disk: bool = False,
+    ) -> None:
         # ".." after a name can point elsewhere once that entry changes, so only allow it at the start.
         first_name = next((i for i, part in enumerate(parts) if part != ".."), len(parts))
         if ".." in parts[first_name:]:
+            if via_path is not None and via_target is not None:
+                source_kind = "existing symlink" if via_on_disk else "followed symlink"
+                raise SandboxStreamError(
+                    "invalid_argument",
+                    f"refused {member_name!r}: {source_kind} {via_path!r} -> {via_target!r} has '..' after a name",
+                )
             raise SandboxStreamError(
                 "invalid_argument",
                 f"refused {member_name!r}: symlink target {linkname!r} has '..' after a name",
@@ -1736,6 +1753,7 @@ def _resolve_pending_symlink_target(
 
         next_path = os.path.join(cur, part)
         target_text: str | None = pending_real.get(next_path)
+        from_disk = False
         if target_text is None:
             try:
                 st = os.lstat(next_path)
@@ -1755,6 +1773,7 @@ def _resolve_pending_symlink_target(
                         "invalid_argument",
                         f"refused {member_name!r}: unable to read symlink {next_path!r}: {exc}",
                     ) from exc
+                from_disk = True
 
         if target_text is None:
             cur = next_path
@@ -1777,7 +1796,7 @@ def _resolve_pending_symlink_target(
                 f"refused {member_name!r}: symlink target exceeds {_MAX_SYMLINK_TARGET_BYTES} bytes",
             )
         next_abs_root, next_parts = _split_symlink_parts(target_text)
-        _check_dotdot(next_parts)
+        _check_dotdot(next_parts, via_path=next_path, via_target=target_text, via_on_disk=from_disk)
         if next_abs_root is not None:
             cur = next_abs_root
         stack.extend(reversed(next_parts))
@@ -2073,7 +2092,20 @@ def _extract_tar(
         created_links: list[tuple[str, os.stat_result, str | None, str, str]] = []
         rolled_back_ids: set[int] = set()
         stashed_backups: set[str] = set()
-        preserved_backups: set[str] = set()
+        preserved_backups: dict[str, None] = {}
+
+        def _rollback_remaining() -> None:
+            for entry in reversed(created_links):
+                if id(entry) in rolled_back_ids:
+                    continue
+                link_target, created_stat, backup_path, _member_name, linkname = entry
+                backup_handled, _ = _rollback_symlink(link_target, created_stat, linkname, backup_path)
+                if not backup_handled and backup_path is not None:
+                    preserved_backups[backup_path] = None
+                if backup_path is not None:
+                    stashed_backups.discard(backup_path)
+                rolled_back_ids.add(id(entry))
+
         try:
             for link_target, linkname, member_name in safe_links:
                 _check_cancelled()
@@ -2089,7 +2121,7 @@ def _extract_tar(
                             os.replace(backup_path, link_target)
                             stashed_backups.discard(backup_path)
                         except OSError as restore_exc:
-                            preserved_backups.add(backup_path)
+                            preserved_backups[backup_path] = None
                             _logger.warning(
                                 "failed to restore %r from backup %r after symlink failure (%s); preserving backup file",
                                 link_target,
@@ -2099,12 +2131,14 @@ def _extract_tar(
                     raise
                 created_links.append((link_target, created_stat, backup_path, member_name, linkname))
 
+            # Archive symlinks are validated against what is on disk during the copy (not against
+            # future symlink creations by later copies); iterate until every remaining link is safe.
             unremoved_unsafe_links: list[str] = []
             remaining = list(created_links)
             while remaining:
                 link_ids: list[tuple[int, int] | None] = []
-                unsafe_ids: set[tuple[int, int]] = set()
-                unsafe_indices: set[int] = set()
+                unsafe_reasons_by_id: dict[tuple[int, int], str] = {}
+                unsafe_reasons_by_idx: dict[int, str] = {}
                 for idx, entry in enumerate(remaining):
                     _check_cancelled()
                     link_target = entry[0]
@@ -2114,8 +2148,10 @@ def _extract_tar(
                     except OSError:
                         link_id = None
                     link_ids.append(link_id)
-                    unsafe = not _is_within_root(dest_top_real, os.path.realpath(link_target))
-                    if not unsafe:
+                    reason: str | None = None
+                    if not _is_within_root(dest_top_real, os.path.realpath(link_target)):
+                        reason = "symlink target escapes destination"
+                    else:
                         # realpath() treats an unreadable path as a plain one, this check refuses it.
                         try:
                             _resolve_pending_symlink_target(
@@ -2125,33 +2161,37 @@ def _extract_tar(
                                 {},
                                 entry[3],
                             )
-                        except SandboxStreamError:
-                            unsafe = True
-                    if unsafe:
-                        unsafe_indices.add(idx)
+                        except SandboxStreamError as exc:
+                            reason = exc.message
+                    if reason is not None:
+                        unsafe_reasons_by_idx[idx] = reason
                         if link_id is not None:
-                            unsafe_ids.add(link_id)
-                if not unsafe_indices:
+                            unsafe_reasons_by_id.setdefault(link_id, reason)
+                if not unsafe_reasons_by_idx:
                     break
-                unsafe_created: list[tuple[str, os.stat_result, str | None, str, str]] = []
+                unsafe_created: list[tuple[tuple[str, os.stat_result, str | None, str, str], str]] = []
                 next_remaining: list[tuple[str, os.stat_result, str | None, str, str]] = []
                 for idx, (entry, link_id) in enumerate(zip(remaining, link_ids)):
-                    if idx in unsafe_indices or (link_id is not None and link_id in unsafe_ids):
-                        unsafe_created.append(entry)
+                    entry_reason = unsafe_reasons_by_idx.get(idx)
+                    if entry_reason is None and link_id is not None:
+                        entry_reason = unsafe_reasons_by_id.get(link_id)
+                    if entry_reason is not None:
+                        unsafe_created.append((entry, entry_reason))
                     else:
                         next_remaining.append(entry)
-                for entry in reversed(unsafe_created):
+                for entry, reason in reversed(unsafe_created):
                     link_target, created_stat, backup_path, member_name, linkname = entry
                     skipped_symlinks += 1
                     if skipped_symlinks <= _MAX_SKIPPED_SYMLINK_WARNINGS:
                         _logger.warning(
-                            "dropping unsafe symlink %r -> %r: symlink target escapes destination",
+                            "dropping unsafe symlink %r -> %r: %s",
                             member_name,
                             _truncate_for_log(linkname),
+                            reason,
                         )
                     backup_handled, link_removed = _rollback_symlink(link_target, created_stat, linkname, backup_path)
                     if not backup_handled and backup_path is not None:
-                        preserved_backups.add(backup_path)
+                        preserved_backups[backup_path] = None
                     if backup_path is not None:
                         stashed_backups.discard(backup_path)
                     rolled_back_ids.add(id(entry))
@@ -2159,23 +2199,22 @@ def _extract_tar(
                         unremoved_unsafe_links.append(link_target)
                 remaining = next_remaining
             if unremoved_unsafe_links:
+                _rollback_remaining()
                 listed = ", ".join(repr(path) for path in unremoved_unsafe_links[:5])
                 suffix = f" (and {len(unremoved_unsafe_links) - 5} more)" if len(unremoved_unsafe_links) > 5 else ""
+                backup_note = ""
+                if preserved_backups:
+                    preserved_list = list(preserved_backups)
+                    listed_backups = ", ".join(repr(path) for path in preserved_list[:5])
+                    backup_suffix = f" (and {len(preserved_list) - 5} more)" if len(preserved_list) > 5 else ""
+                    backup_note = f"; preserved original file backup(s) at: {listed_backups}{backup_suffix}"
                 raise SandboxStreamError(
                     "internal",
                     f"failed to remove unsafe symlink(s) during rollback: {listed}{suffix}; "
-                    "delete the listed symlink(s) before copying again",
+                    f"delete the listed symlink(s) before copying again{backup_note}",
                 )
         except BaseException:
-            for entry in reversed(created_links):
-                if id(entry) in rolled_back_ids:
-                    continue
-                link_target, created_stat, backup_path, _member_name, linkname = entry
-                backup_handled, _ = _rollback_symlink(link_target, created_stat, linkname, backup_path)
-                if not backup_handled and backup_path is not None:
-                    preserved_backups.add(backup_path)
-                if backup_path is not None:
-                    stashed_backups.discard(backup_path)
+            _rollback_remaining()
             raise
         finally:
             for backup_path in list(stashed_backups):
@@ -2878,7 +2917,8 @@ class AsyncSandboxStream:
         contain ``..`` after a path name, form a loop, exceed 4096 bytes, or
         resolve outside the copied directory are skipped with a warning; copy a
         parent directory holding both the symlink and its target to preserve
-        them.
+        them. Archive symlinks are validated against what is on disk during the
+        copy (not against future symlink creations by later copies).
         """
         _validate_extract_limits(max_bytes, max_members)
         clean_remote = _validate_remote(remote_path)

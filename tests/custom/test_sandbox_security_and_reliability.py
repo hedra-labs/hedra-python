@@ -5353,3 +5353,378 @@ def test_rollback_symlink_fails_closed_when_readlink_raises_oserror(
     backups3 = [p for p in pkg3.iterdir() if p.name.startswith(".hedra-link-bak.")]
     assert len(backups3) == 1
     assert backups3[0].read_bytes() == b"original-user-file-3"
+
+
+def test_rollback_symlink_handles_einval_when_replaced_with_regular_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """If another process replaces the symlink with a regular file before os.readlink, EINVAL does not fail rollback or unlink the file."""
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+
+    def build_tar(tf: tarfile.TarFile) -> None:
+        for fname, content in (("pkg/target", b"inside"), ("pkg/safe.txt", b"ok")):
+            ti = tarfile.TarInfo(fname)
+            ti.size = len(content)
+            tf.addfile(ti, io.BytesIO(content))
+        for mname, ltarget in (("pkg/keep", "safe.txt"), ("pkg/escape", "target")):
+            sym = tarfile.TarInfo(mname)
+            sym.type = tarfile.SYMTYPE
+            sym.linkname = ltarget
+            tf.addfile(sym)
+
+    archive_bytes = _make_tar_bytes(build_tar)
+    real_realpath = os.path.realpath
+    real_readlink = os.readlink
+
+    # 1. With pre-existing file stashed to backup: concurrent replacement with a regular file raises EINVAL in readlink.
+    dest1 = tmp_path / "readlink_einval_with_backup"
+    pkg1 = dest1 / "pkg"
+    pkg1.mkdir(parents=True)
+    escape1 = pkg1 / "escape"
+    keep1 = pkg1 / "keep"
+    target1 = pkg1 / "target"
+    escape1.write_bytes(b"original-user-file")
+    mutated1 = False
+    trigger_einval1 = False
+    saw_einval1 = False
+
+    def racing_realpath1(path: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal mutated1, trigger_einval1
+        if not mutated1 and os.fspath(path) == str(escape1):
+            mutated1 = True
+            target1.unlink()
+            os.symlink(str(outside_dir), str(target1))
+            res = real_realpath(path, *args, **kwargs)
+            trigger_einval1 = True
+            return res
+        return real_realpath(path, *args, **kwargs)
+
+    def einval_readlink1(path: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal saw_einval1
+        if trigger_einval1 and os.fspath(path) == str(escape1):
+            escape1.unlink()
+            escape1.write_bytes(b"concurrent-regular-file")
+            try:
+                return real_readlink(path, *args, **kwargs)
+            except OSError as exc:
+                assert exc.errno == errno.EINVAL
+                saw_einval1 = True
+                raise
+        return real_readlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", racing_realpath1)
+    monkeypatch.setattr(os, "readlink", einval_readlink1)
+    with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.stream"):
+        _extract_tar(_make_queue_reader(archive_bytes), str(dest1), "pkg", "pkg", umask=0o022)
+    monkeypatch.setattr(os.path, "realpath", real_realpath)
+    monkeypatch.setattr(os, "readlink", real_readlink)
+
+    assert mutated1 is True
+    assert saw_einval1 is True
+    assert escape1.is_file()
+    assert not escape1.is_symlink()
+    assert escape1.read_bytes() == b"concurrent-regular-file"
+    assert keep1.is_symlink()
+    assert keep1.read_bytes() == b"ok"
+    backups1 = [p for p in pkg1.iterdir() if p.name.startswith(".hedra-link-bak.")]
+    assert len(backups1) == 1
+    assert backups1[0].read_bytes() == b"original-user-file"
+    warnings1 = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING]
+    assert any("modified concurrently" in msg and str(escape1) in msg for msg in warnings1)
+    assert not any("failed to read symlink" in msg for msg in warnings1)
+
+    # 2. Without backup: concurrent replacement with a regular file also succeeds without unlinking the regular file.
+    dest2 = tmp_path / "readlink_einval_no_backup"
+    pkg2 = dest2 / "pkg"
+    pkg2.mkdir(parents=True)
+    escape2 = pkg2 / "escape"
+    keep2 = pkg2 / "keep"
+    target2 = pkg2 / "target"
+    mutated2 = False
+    trigger_einval2 = False
+    saw_einval2 = False
+
+    def racing_realpath2(path: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal mutated2, trigger_einval2
+        if not mutated2 and os.fspath(path) == str(escape2):
+            mutated2 = True
+            target2.unlink()
+            os.symlink(str(outside_dir), str(target2))
+            res = real_realpath(path, *args, **kwargs)
+            trigger_einval2 = True
+            return res
+        return real_realpath(path, *args, **kwargs)
+
+    def einval_readlink2(path: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal saw_einval2
+        if trigger_einval2 and os.fspath(path) == str(escape2):
+            escape2.unlink()
+            escape2.write_bytes(b"concurrent-regular-file-2")
+            try:
+                return real_readlink(path, *args, **kwargs)
+            except OSError as exc:
+                assert exc.errno == errno.EINVAL
+                saw_einval2 = True
+                raise
+        return real_readlink(path, *args, **kwargs)
+
+    caplog.clear()
+    monkeypatch.setattr(os.path, "realpath", racing_realpath2)
+    monkeypatch.setattr(os, "readlink", einval_readlink2)
+    with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.stream"):
+        _extract_tar(_make_queue_reader(archive_bytes), str(dest2), "pkg", "pkg", umask=0o022)
+    monkeypatch.setattr(os.path, "realpath", real_realpath)
+    monkeypatch.setattr(os, "readlink", real_readlink)
+
+    assert mutated2 is True
+    assert saw_einval2 is True
+    assert escape2.is_file()
+    assert not escape2.is_symlink()
+    assert escape2.read_bytes() == b"concurrent-regular-file-2"
+    assert keep2.is_symlink()
+    assert keep2.read_bytes() == b"ok"
+    assert not any("failed to read symlink" in rec.getMessage() for rec in caplog.records)
+
+
+def test_post_creation_recheck_preserves_specific_error_reason(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Post-creation on-disk validation preserves the specific _resolve_pending_symlink_target error reason in warnings."""
+    dest = tmp_path / "post_check_reason"
+    pkg_dir = dest / "pkg"
+    lock_dir = pkg_dir / "lock"
+    lock_dir.mkdir(parents=True)
+    (lock_dir / "inner.txt").write_bytes(b"inner")
+    os.symlink("lock", pkg_dir / "k")
+
+    def build_tar(tf: tarfile.TarFile) -> None:
+        lock = tarfile.TarInfo("pkg/lock")
+        lock.type = tarfile.DIRTYPE
+        lock.mode = 0o755
+        tf.addfile(lock)
+        # Refused absolute k hides on-disk k -> lock during pre-check.
+        k = tarfile.TarInfo("pkg/k")
+        k.type = tarfile.SYMTYPE
+        k.linkname = os.path.realpath(pkg_dir / "dummy")
+        tf.addfile(k)
+        m = tarfile.TarInfo("pkg/m")
+        m.type = tarfile.SYMTYPE
+        m.linkname = "k/inner.txt"
+        tf.addfile(m)
+
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    real_lstat = os.lstat
+
+    try:
+        lock_dir.chmod(0o000)
+        if is_root:
+            locked_prefix = str(lock_dir) + os.sep
+
+            def eacces_when_mode_zero(path: Any, *args: Any, **kwargs: Any) -> Any:
+                p = os.fspath(path)
+                if p.startswith(locked_prefix) and stat.S_IMODE(real_lstat(lock_dir).st_mode) == 0:
+                    raise PermissionError(errno.EACCES, "Permission denied", p)
+                return real_lstat(path, *args, **kwargs)
+
+            monkeypatch.setattr(os, "lstat", eacces_when_mode_zero)
+
+        with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.stream"):
+            _extract_tar(_make_queue_reader(_make_tar_bytes(build_tar)), str(dest), "pkg", "pkg", umask=0o022)
+
+        assert not (pkg_dir / "m").exists()
+        assert not (pkg_dir / "m").is_symlink()
+        drop_warnings = [
+            rec.getMessage()
+            for rec in caplog.records
+            if rec.levelno == logging.WARNING
+            and "dropping unsafe symlink" in rec.getMessage()
+            and "pkg/m" in rec.getMessage()
+        ]
+        assert len(drop_warnings) == 1
+        assert "unable to check" in drop_warnings[0]
+        assert "symlink target escapes destination" not in drop_warnings[0]
+    finally:
+        monkeypatch.setattr(os, "lstat", real_lstat)
+        if lock_dir.exists():
+            with contextlib.suppress(OSError):
+                lock_dir.chmod(0o755)
+
+
+def test_dotdot_error_attributes_existing_user_symlink_accurately(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When '..' after a name comes from an existing on-disk user symlink, the error names that symlink instead of blaming the archive member's target."""
+    dest = tmp_path / "dotdot_attribution"
+    pkg_dir = dest / "pkg"
+    pkg_dir.mkdir(parents=True)
+    user_link = pkg_dir / "u"
+    os.symlink("d/x/..", user_link)
+
+    # 1. Direct pre-check against existing user symlink.
+    def build_tar(tf: tarfile.TarFile) -> None:
+        m = tarfile.TarInfo("pkg/m")
+        m.type = tarfile.SYMTYPE
+        m.linkname = "u/secret"
+        tf.addfile(m)
+
+    with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.stream"):
+        _extract_tar(_make_queue_reader(_make_tar_bytes(build_tar)), str(dest), "pkg", "pkg", umask=0o022)
+
+    assert not (pkg_dir / "m").exists()
+    assert not (pkg_dir / "m").is_symlink()
+    skip_warnings = [
+        rec.getMessage()
+        for rec in caplog.records
+        if rec.levelno == logging.WARNING
+        and "skipping unsafe symlink" in rec.getMessage()
+        and "pkg/m" in rec.getMessage()
+    ]
+    assert len(skip_warnings) == 1
+    assert "existing symlink" in skip_warnings[0]
+    assert "d/x/.." in skip_warnings[0]
+    assert "has '..' after a name" in skip_warnings[0]
+    assert "symlink target 'u/secret' has '..' after a name" not in skip_warnings[0]
+
+    # 2. Post-creation re-check against existing user symlink hidden during pre-check by a refused absolute member.
+    dest2 = tmp_path / "dotdot_post_check"
+    pkg2 = dest2 / "pkg"
+    pkg2.mkdir(parents=True)
+    os.symlink("d/x/..", pkg2 / "k")
+
+    def build_tar2(tf: tarfile.TarFile) -> None:
+        k = tarfile.TarInfo("pkg/k")
+        k.type = tarfile.SYMTYPE
+        k.linkname = os.path.realpath(pkg2 / "dummy")
+        tf.addfile(k)
+        m = tarfile.TarInfo("pkg/m")
+        m.type = tarfile.SYMTYPE
+        m.linkname = "k/secret"
+        tf.addfile(m)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.stream"):
+        _extract_tar(_make_queue_reader(_make_tar_bytes(build_tar2)), str(dest2), "pkg", "pkg", umask=0o022)
+
+    assert not (pkg2 / "m").exists()
+    assert not (pkg2 / "m").is_symlink()
+    drop_warnings = [
+        rec.getMessage()
+        for rec in caplog.records
+        if rec.levelno == logging.WARNING
+        and "dropping unsafe symlink" in rec.getMessage()
+        and "pkg/m" in rec.getMessage()
+    ]
+    assert len(drop_warnings) == 1
+    assert "existing symlink" in drop_warnings[0]
+    assert "d/x/.." in drop_warnings[0]
+    assert "has '..' after a name" in drop_warnings[0]
+    assert "symlink target escapes destination" not in drop_warnings[0]
+    assert "symlink target 'k/secret' has '..' after a name" not in drop_warnings[0]
+
+
+def test_rollback_error_message_includes_preserved_backup_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When rollback fails and preserves backup file(s) on disk, the raised SandboxStreamError includes the backup path(s)."""
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+
+    def build_tar(tf: tarfile.TarFile) -> None:
+        for fname, content in (("pkg/target", b"inside"), ("pkg/safe.txt", b"ok")):
+            ti = tarfile.TarInfo(fname)
+            ti.size = len(content)
+            tf.addfile(ti, io.BytesIO(content))
+        for mname, ltarget in (("pkg/keep", "safe.txt"), ("pkg/escape", "target")):
+            sym = tarfile.TarInfo(mname)
+            sym.type = tarfile.SYMTYPE
+            sym.linkname = ltarget
+            tf.addfile(sym)
+
+    archive_bytes = _make_tar_bytes(build_tar)
+    real_realpath = os.path.realpath
+    real_replace = os.replace
+    real_unlink = os.unlink
+
+    # 1. Both the failing unsafe link and a sibling link have preserved backups; both paths appear in the raised error.
+    dest = tmp_path / "rollback_error_backup_paths"
+    pkg_dir = dest / "pkg"
+    pkg_dir.mkdir(parents=True)
+    escape_path = pkg_dir / "escape"
+    keep_path = pkg_dir / "keep"
+    target_path = pkg_dir / "target"
+    escape_path.write_bytes(b"original-escape-file")
+    keep_path.write_bytes(b"original-keep-file")
+    mutated = False
+
+    def racing_realpath(path: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal mutated
+        if not mutated and os.fspath(path) == str(escape_path):
+            mutated = True
+            target_path.unlink()
+            os.symlink(str(outside_dir), str(target_path))
+        return real_realpath(path, *args, **kwargs)
+
+    def failing_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+        if os.fspath(dst) in (str(escape_path), str(keep_path)):
+            raise OSError(errno.EACCES, "Permission denied")
+        return real_replace(src, dst, *args, **kwargs)
+
+    def failing_unlink(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if os.fspath(path) == str(escape_path):
+            raise OSError(errno.EACCES, "Permission denied")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", racing_realpath)
+    monkeypatch.setattr(os, "replace", failing_replace)
+    monkeypatch.setattr(os, "unlink", failing_unlink)
+    with pytest.raises(SandboxStreamError) as exc_info:
+        _extract_tar(_make_queue_reader(archive_bytes), str(dest), "pkg", "pkg", umask=0o022)
+    monkeypatch.setattr(os.path, "realpath", real_realpath)
+    monkeypatch.setattr(os, "replace", real_replace)
+    monkeypatch.setattr(os, "unlink", real_unlink)
+
+    assert mutated is True
+    backups = sorted(p for p in pkg_dir.iterdir() if p.name.startswith(".hedra-link-bak."))
+    assert len(backups) == 2
+    assert {p.read_bytes() for p in backups} == {b"original-escape-file", b"original-keep-file"}
+    assert "preserved original file backup(s) at:" in exc_info.value.message
+    for backup in backups:
+        assert str(backup) in exc_info.value.message
+
+    # 2. When no backup was created, the raised error does not mention preserved backups.
+    dest2 = tmp_path / "rollback_error_no_backup"
+    pkg2 = dest2 / "pkg"
+    pkg2.mkdir(parents=True)
+    escape2 = pkg2 / "escape"
+    target2 = pkg2 / "target"
+    mutated2 = False
+
+    def racing_realpath2(path: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal mutated2
+        if not mutated2 and os.fspath(path) == str(escape2):
+            mutated2 = True
+            target2.unlink()
+            os.symlink(str(outside_dir), str(target2))
+        return real_realpath(path, *args, **kwargs)
+
+    def failing_unlink2(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if os.fspath(path) == str(escape2):
+            raise OSError(errno.EPERM, "Operation not permitted")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", racing_realpath2)
+    monkeypatch.setattr(os, "unlink", failing_unlink2)
+    with pytest.raises(SandboxStreamError) as exc_info2:
+        _extract_tar(_make_queue_reader(archive_bytes), str(dest2), "pkg", "pkg", umask=0o022)
+    monkeypatch.setattr(os.path, "realpath", real_realpath)
+    monkeypatch.setattr(os, "unlink", real_unlink)
+
+    assert mutated2 is True
+    assert "preserved original file backup" not in exc_info2.value.message

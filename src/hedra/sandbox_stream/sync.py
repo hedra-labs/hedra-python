@@ -2274,7 +2274,9 @@ class SyncSandbox:
         unlimited). Symlinks whose targets are absolute, contain ``..`` after a
         path name, form a loop, exceed 4096 bytes, or resolve outside the copied
         directory are skipped with a warning; copy a parent directory holding
-        both the symlink and its target to preserve them.
+        both the symlink and its target to preserve them. Archive symlinks are
+        validated against what is on disk during the copy (not against future
+        symlink creations by later copies).
         """
         self._runner.run(
             self._inner.cp_from(
@@ -2322,7 +2324,9 @@ class SyncSandbox:
         Symlinks whose targets are absolute, contain ``..`` after a path name,
         form a loop, exceed 4096 bytes, or resolve outside the copied directory
         are skipped with a warning; copy a parent directory holding both the
-        symlink and its target to preserve them.
+        symlink and its target to preserve them. Archive symlinks are validated
+        against what is on disk during the copy (not against future symlink
+        creations by later copies).
         """
         self.cp_from(
             remote_path,
