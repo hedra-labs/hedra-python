@@ -130,4 +130,11 @@ def quote_path_param(obj: Any) -> str:
     """
     if isinstance(obj, bool):
         return "true" if obj else "false"
-    return quote(str(jsonable_encoder(obj)), safe="")
+    if obj is None:
+        raise ValueError("Path parameter must not be None")
+    value = str(jsonable_encoder(obj))
+    # Legacy model IDs contain slashes. Check each part before Fern quotes
+    # the whole ID, since a router can decode slashes before matching.
+    if any(part in ("", ".", "..") for part in value.split("/")):
+        raise ValueError("Invalid path parameter: empty, '.' and '..' segments are not allowed")
+    return quote(value, safe="")
