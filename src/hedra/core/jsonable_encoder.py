@@ -117,13 +117,16 @@ def encode_path_param(obj: Any) -> str:
 
     Ensures proper string conversion for all types, including
     booleans which need lowercase 'true'/'false' rather than
-    Python's 'True'/'False'. The result is percent-encoded, and empty,
-    "." and ".." are rejected, so a value cannot leave its resource's
-    path or reach the query string or fragment.
+    Python's 'True'/'False'. The result is percent-encoded, and None or
+    a value with an empty, "." or ".." segment between slashes is
+    rejected, so a value cannot leave its resource's path or reach the
+    query string or fragment.
     """
+    if obj is None:
+        raise ValueError("Path parameter must not be None")
     encoded = quote_path_param(obj)
-    if encoded in _REROUTING_SEGMENTS:
-        raise ValueError(f"Invalid path parameter: {obj!r}")
+    if not _REROUTING_SEGMENTS.isdisjoint(encoded.split("%2F")):
+        raise ValueError(f"Invalid path parameter {obj!r}: empty, '.' and '..' segments are not allowed")
     return encoded
 
 
