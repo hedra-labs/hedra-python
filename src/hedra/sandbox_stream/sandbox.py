@@ -4222,7 +4222,12 @@ _BLOB_PULL_SCRIPT = (
     "  }\n"
     "  stat_owner() {\n"
     '    [ -e "$1" ] || return 1\n'
-    "    stat -L -c '%u:%g' -- \"$1\" 2>/dev/null || stat -L -f '%u:%g' -- \"$1\" 2>/dev/null\n"
+    "    o=$(stat -L -c '%u:%g' -- \"$1\" 2>/dev/null) || o=$(stat -L -f '%u:%g' -- \"$1\" 2>/dev/null) || return 1\n"
+    '    case "$o" in\n'
+    "      ''|*[!0-9:]*|*:*:*) return 1 ;;\n"
+    "      [0-9]*:[0-9]*) printf '%s\\n' \"$o\" ;;\n"
+    "      *) return 1 ;;\n"
+    "    esac\n"
     "  }\n"
     '  tmp=$(mktemp -d "$target_dir/.hedra-cp.XXXXXX") || exit 1\n'
     '  if [ "$3" = "." ]; then\n'

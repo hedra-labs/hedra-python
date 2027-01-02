@@ -1562,14 +1562,24 @@ def _rollback_symlink(
     created_stat: os.stat_result,
     linkname: str,
     backup_path: str | None,
-) -> bool:
+) -> tuple[bool, bool]:
     """Remove a newly-created symlink (if still the same symlink inode and target) and restore any stashed entry.
 
-    Returns True if any stashed backup was restored or is no longer needed, and False if
-    restoring the backup failed or was skipped and the backup file was preserved on disk.
+    Returns ``(backup_handled, link_removed)`` where ``backup_handled`` is True if any stashed backup
+    was restored or is no longer needed (False if restoring failed or was skipped and the backup file
+    was preserved on disk), and ``link_removed`` is True unless our symlink could not be removed.
     """
     try:
         cur_stat = os.lstat(link_target)
+    except FileNotFoundError:
+        if backup_path is not None:
+            _logger.warning(
+                "failed to stat %r during rollback (missing); preserving backup file %r",
+                link_target,
+                backup_path,
+            )
+            return False, True
+        return True, True
     except OSError as exc:
         if backup_path is not None:
             _logger.warning(
@@ -1578,8 +1588,9 @@ def _rollback_symlink(
                 exc,
                 backup_path,
             )
-            return False
-        return True
+            return False, False
+        _logger.warning("failed to stat %r during rollback (%s)", link_target, exc)
+        return True, False
     ours = False
     if (
         stat.S_ISLNK(cur_stat.st_mode)
@@ -1593,27 +1604,46 @@ def _rollback_symlink(
             try:
                 os.replace(backup_path, link_target)
             except OSError as exc:
-                with contextlib.suppress(OSError):
+                link_removed = True
+                try:
                     os.unlink(link_target)
+                except FileNotFoundError:
+                    pass
+                except OSError as unlink_exc:
+                    link_removed = False
+                    _logger.warning(
+                        "failed to unlink unsafe symlink %r during rollback (%s)",
+                        link_target,
+                        unlink_exc,
+                    )
                 _logger.warning(
                     "failed to restore %r from backup %r during rollback (%s); preserving backup file",
                     link_target,
                     backup_path,
                     exc,
                 )
-                return False
-            return True
-        with contextlib.suppress(OSError):
+                return False, link_removed
+            return True, True
+        try:
             os.unlink(link_target)
-        return True
+        except FileNotFoundError:
+            return True, True
+        except OSError as unlink_exc:
+            _logger.warning(
+                "failed to unlink unsafe symlink %r during rollback (%s)",
+                link_target,
+                unlink_exc,
+            )
+            return True, False
+        return True, True
     if backup_path is not None:
         _logger.warning(
             "skipping rollback of %r because it was modified concurrently; preserving backup file %r",
             link_target,
             backup_path,
         )
-        return False
-    return True
+        return False, True
+    return True, True
 
 
 def _is_within_root(root_real: str, candidate_real: str) -> bool:
@@ -1664,6 +1694,34 @@ def _resolve_pending_symlink_target(
             "invalid_argument",
             f"refused {member_name!r}: absolute symlink target {linkname!r} is not allowed",
         )
+    probe = cur
+    left_real_dirs = False
+    for part in initial_parts:
+        if not part or part == ".":
+            continue
+        if part == "..":
+            if left_real_dirs:
+                raise SandboxStreamError(
+                    "invalid_argument",
+                    f"refused {member_name!r}: symlink target {linkname!r} goes up from an entry that is not a directory",
+                )
+            parent = os.path.dirname(probe)
+            if not _is_within_root(dest_top_real, parent):
+                raise SandboxStreamError(
+                    "invalid_argument",
+                    f"refused {member_name!r}: symlink target {linkname!r} escapes destination",
+                )
+            probe = parent
+            continue
+        probe = os.path.join(probe, part)
+        if not left_real_dirs:
+            if probe in pending_real:
+                left_real_dirs = True
+            else:
+                try:
+                    left_real_dirs = not stat.S_ISDIR(os.lstat(probe).st_mode)
+                except OSError:
+                    left_real_dirs = True
     stack = list(reversed(initial_parts))
     hops = 0
     while stack:
@@ -1685,9 +1743,14 @@ def _resolve_pending_symlink_target(
         if target_text is None:
             try:
                 st = os.lstat(next_path)
-            except OSError:
+            except (FileNotFoundError, NotADirectoryError):
                 cur = next_path
                 continue
+            except OSError as exc:
+                raise SandboxStreamError(
+                    "invalid_argument",
+                    f"refused {member_name!r}: unable to check {next_path!r}: {exc}",
+                ) from exc
             if stat.S_ISLNK(st.st_mode):
                 try:
                     target_text = os.readlink(next_path)
@@ -2039,6 +2102,7 @@ def _extract_tar(
                     raise
                 created_links.append((link_target, created_stat, backup_path, member_name, linkname))
 
+            unremoved_unsafe_links: list[str] = []
             remaining = list(created_links)
             while remaining:
                 link_ids: list[tuple[int, int] | None] = []
@@ -2076,21 +2140,29 @@ def _extract_tar(
                             member_name,
                             _truncate_for_log(linkname),
                         )
-                    rolled_back_ids.add(id(entry))
-                    if (
-                        not _rollback_symlink(link_target, created_stat, linkname, backup_path)
-                        and backup_path is not None
-                    ):
+                    backup_handled, link_removed = _rollback_symlink(link_target, created_stat, linkname, backup_path)
+                    if not backup_handled and backup_path is not None:
                         preserved_backups.add(backup_path)
                     if backup_path is not None:
                         stashed_backups.discard(backup_path)
+                    rolled_back_ids.add(id(entry))
+                    if not link_removed:
+                        unremoved_unsafe_links.append(link_target)
                 remaining = next_remaining
+            if unremoved_unsafe_links:
+                listed = ", ".join(repr(path) for path in unremoved_unsafe_links[:5])
+                suffix = f" (and {len(unremoved_unsafe_links) - 5} more)" if len(unremoved_unsafe_links) > 5 else ""
+                raise SandboxStreamError(
+                    "internal",
+                    f"failed to remove unsafe symlink(s) during rollback: {listed}{suffix}",
+                )
         except BaseException:
             for entry in reversed(created_links):
                 if id(entry) in rolled_back_ids:
                     continue
                 link_target, created_stat, backup_path, _member_name, linkname = entry
-                if not _rollback_symlink(link_target, created_stat, linkname, backup_path) and backup_path is not None:
+                backup_handled, _ = _rollback_symlink(link_target, created_stat, linkname, backup_path)
+                if not backup_handled and backup_path is not None:
                     preserved_backups.add(backup_path)
                 if backup_path is not None:
                     stashed_backups.discard(backup_path)

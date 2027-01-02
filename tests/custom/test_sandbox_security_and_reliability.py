@@ -3043,6 +3043,70 @@ def test_blob_pull_script_bsd_stat_and_posix_chmod_chown_portability(tmp_path: P
         assert any(
             "-m 750" in line and str(target2) in line for line in mkdir_log.read_text(encoding="utf-8").splitlines()
         )
+
+        # 3. GNU/BusyBox stat -f emits filesystem info when -c fails: stat_owner must reject both
+        #    non-zero exit and non-uid:gid output so chown is never invoked with filesystem info.
+        for case_name, fs_exit_code in (("gnu_fs_nonzero", 1), ("gnu_fs_zero", 0)):
+            gnu_bin = tmp_path / f"bin_{case_name}"
+            gnu_bin.mkdir()
+            gnu_chown_log = tmp_path / f"chown_{case_name}.log"
+            for tool in ("tar", "mv", "chmod", "mkdir"):
+                shutil.copy2(fake_bin / tool, gnu_bin / tool)
+            gnu_chown_wrap = gnu_bin / "chown"
+            gnu_chown_wrap.write_text(
+                f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{gnu_chown_log}"\nexec "{real_chown}" "$@"\n',
+                encoding="utf-8",
+            )
+            gnu_chown_wrap.chmod(0o755)
+            gnu_stat_wrap = gnu_bin / "stat"
+            gnu_stat_wrap.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                "args = sys.argv[1:]\n"
+                "if '-c' in args:\n"
+                "    fmt = args[args.index('-c') + 1]\n"
+                "    if fmt == '%a':\n"
+                "        st = os.stat(args[-1])\n"
+                "        print(f'{st.st_mode & 0o777:o}')\n"
+                "        sys.exit(0)\n"
+                "    sys.exit(1)\n"
+                "if '-f' in args:\n"
+                "    print('  File: \"' + args[-1] + '\"')\n"
+                "    print('    ID: 12345678 Namelen: 255     Type: ext2/ext3')\n"
+                f"    sys.exit({fs_exit_code})\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            gnu_stat_wrap.chmod(0o755)
+            parent3 = tmp_path / f"parent_{case_name}"
+            parent3.mkdir()
+            target3 = parent3 / "dest"
+            fetch_started.clear()
+            release_fetch.clear()
+            proc3 = subprocess.Popen(
+                ["sh", "-c", sandbox_mod._BLOB_PULL_SCRIPT, "cp", str(target3), str(parent3), "pkg", "dest"],
+                env={
+                    **os.environ,
+                    "PATH": f"{gnu_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+                    "_HEDRA_TRANSFER_URL": f"{base_url}/existing",
+                },
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                umask=0o022,
+            )
+            assert fetch_started.wait(timeout=5.0)
+            target3.mkdir(mode=0o700)
+            target3.chmod(0o700)
+            release_fetch.set()
+            _out3, err3 = proc3.communicate(timeout=10.0)
+            assert proc3.returncode == 0, err3
+            assert stat.S_IMODE(target3.stat().st_mode) == 0o700
+            assert (target3 / "item.txt").read_bytes() == b"ok"
+            assert not gnu_chown_log.exists(), (
+                f"chown must not be called with filesystem info ({case_name}): "
+                f"{gnu_chown_log.read_text(encoding='utf-8') if gnu_chown_log.exists() else ''}"
+            )
     finally:
         release_fetch.set()
         server.shutdown()
@@ -4484,6 +4548,8 @@ def test_extract_tar_symlink_rollback_groups_same_inode_aliases(
     alias_b = pkg_dir / "link"
     unrelated = pkg_dir / "keep"
     alias_a.write_bytes(b"original-alias-a")
+    if alias_b.exists():
+        pytest.skip("requires a case-sensitive filesystem")
 
     def build_tar(tf: tarfile.TarFile) -> None:
         ok = tarfile.TarInfo("pkg/ok.txt")
@@ -4621,3 +4687,302 @@ def test_rollback_symlink_unlinks_unsafe_link_when_backup_restore_fails(
     assert any(
         "failed to restore" in msg and str(escape_path) in msg and str(backups[0]) in msg for msg in warning_messages
     )
+
+
+def test_extract_tar_multi_copy_refuses_dotdot_after_non_directory_symlink_component(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Copy 1 refuses m -> d/x/../secret when d/x is not a real directory so copy 2 (d/x -> ..) cannot escape."""
+    dest = tmp_path / "multi_copy_dotdot"
+    dest.mkdir()
+    (dest / "secret").write_bytes(b"outside-secret")
+
+    def build_copy1(tf: tarfile.TarFile) -> None:
+        d = tarfile.TarInfo("pkg/d")
+        d.type = tarfile.DIRTYPE
+        d.mode = 0o755
+        tf.addfile(d)
+        ok = tarfile.TarInfo("pkg/ok.txt")
+        ok.size = 2
+        tf.addfile(ok, io.BytesIO(b"ok"))
+        m = tarfile.TarInfo("pkg/m")
+        m.type = tarfile.SYMTYPE
+        m.linkname = "d/x/../secret"
+        tf.addfile(m)
+
+    def build_copy2(tf: tarfile.TarFile) -> None:
+        dx = tarfile.TarInfo("pkg/d/x")
+        dx.type = tarfile.SYMTYPE
+        dx.linkname = ".."
+        tf.addfile(dx)
+
+    with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.stream"):
+        _extract_tar(_make_queue_reader(_make_tar_bytes(build_copy1)), str(dest), "pkg", "pkg", umask=0o022)
+
+    pkg_dir = dest / "pkg"
+    assert (pkg_dir / "ok.txt").read_bytes() == b"ok"
+    assert not (pkg_dir / "m").exists()
+    assert not (pkg_dir / "m").is_symlink()
+    assert any(
+        "skipping unsafe symlink" in r.message and "pkg/m" in r.message and "not a directory" in r.message
+        for r in caplog.records
+    )
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.stream"):
+        _extract_tar(_make_queue_reader(_make_tar_bytes(build_copy2)), str(dest), "pkg", "pkg", umask=0o022)
+
+    assert (pkg_dir / "d" / "x").is_symlink()
+    assert os.readlink(pkg_dir / "d" / "x") == ".."
+    assert not (pkg_dir / "m").exists()
+    assert not (pkg_dir / "m").is_symlink()
+
+    # When d/realdir IS a real directory on disk, '..' after it remains allowed.
+    dest_real = tmp_path / "real_dir_dotdot"
+    dest_real.mkdir()
+
+    def build_real_dir_dotdot(tf: tarfile.TarFile) -> None:
+        d = tarfile.TarInfo("pkg/d/realdir")
+        d.type = tarfile.DIRTYPE
+        d.mode = 0o755
+        tf.addfile(d)
+        ok = tarfile.TarInfo("pkg/d/ok.txt")
+        ok.size = 4
+        tf.addfile(ok, io.BytesIO(b"safe"))
+        sym = tarfile.TarInfo("pkg/safe")
+        sym.type = tarfile.SYMTYPE
+        sym.linkname = "d/realdir/../ok.txt"
+        tf.addfile(sym)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.stream"):
+        _extract_tar(
+            _make_queue_reader(_make_tar_bytes(build_real_dir_dotdot)),
+            str(dest_real),
+            "pkg",
+            "pkg",
+            umask=0o022,
+        )
+    assert (dest_real / "pkg" / "safe").is_symlink()
+    assert (dest_real / "pkg" / "safe").read_bytes() == b"safe"
+    assert caplog.records == []
+
+
+def test_extract_tar_fails_closed_on_unreadable_directory_component(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An unreadable mode-0 directory from an earlier copy cannot hide a symlink unlocked by a later copy."""
+    dest = tmp_path / "unreadable_dir_dest"
+    dest.mkdir()
+    (dest / "secret").write_bytes(b"outside-secret")
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "secret").write_bytes(b"host-secret")
+
+    pkg_dir = dest / "pkg"
+    lock_dir = pkg_dir / "lock"
+    lock2_dir = pkg_dir / "lock2"
+
+    def build_copy1(tf: tarfile.TarFile) -> None:
+        lock = tarfile.TarInfo("pkg/lock")
+        lock.type = tarfile.DIRTYPE
+        lock.mode = 0o000
+        tf.addfile(lock)
+        sym = tarfile.TarInfo("pkg/lock/S")
+        sym.type = tarfile.SYMTYPE
+        sym.linkname = ".."
+        tf.addfile(sym)
+
+    def build_copy2(tf: tarfile.TarFile) -> None:
+        lock = tarfile.TarInfo("pkg/lock")
+        lock.type = tarfile.DIRTYPE
+        lock.mode = 0o755
+        tf.addfile(lock)
+        m = tarfile.TarInfo("pkg/m")
+        m.type = tarfile.SYMTYPE
+        m.linkname = "lock/S/../secret"
+        tf.addfile(m)
+
+    def build_copy3(tf: tarfile.TarFile) -> None:
+        lock2 = tarfile.TarInfo("pkg/lock2")
+        lock2.type = tarfile.DIRTYPE
+        lock2.mode = 0o755
+        tf.addfile(lock2)
+        m2 = tarfile.TarInfo("pkg/m2")
+        m2.type = tarfile.SYMTYPE
+        m2.linkname = "lock2/S2/secret"
+        tf.addfile(m2)
+
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    real_lstat = os.lstat
+
+    try:
+        _extract_tar(_make_queue_reader(_make_tar_bytes(build_copy1)), str(dest), "pkg", "pkg", umask=0o022)
+        assert stat.S_IMODE(real_lstat(lock_dir).st_mode) == 0o000
+
+        # Prepare a second mode-0 directory containing a pre-existing symlink to outside_dir
+        # to exercise the direct component-traversal OSError fail-closed path without '..'.
+        lock2_dir.mkdir(parents=True, exist_ok=True)
+        os.symlink(str(outside_dir), lock2_dir / "S2")
+        lock2_dir.chmod(0o000)
+
+        if is_root:
+            locked_prefixes = (str(lock_dir) + os.sep, str(lock2_dir) + os.sep)
+
+            def eacces_when_mode_zero(path: Any, *args: Any, **kwargs: Any) -> Any:
+                p = os.fspath(path)
+                for locked_dir, prefix in ((lock_dir, locked_prefixes[0]), (lock2_dir, locked_prefixes[1])):
+                    if p.startswith(prefix) and stat.S_IMODE(real_lstat(locked_dir).st_mode) == 0:
+                        raise PermissionError(errno.EACCES, "Permission denied", p)
+                return real_lstat(path, *args, **kwargs)
+
+            monkeypatch.setattr(os, "lstat", eacces_when_mode_zero)
+
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.stream"):
+            _extract_tar(_make_queue_reader(_make_tar_bytes(build_copy2)), str(dest), "pkg", "pkg", umask=0o022)
+        assert not (pkg_dir / "m").exists()
+        assert not (pkg_dir / "m").is_symlink()
+        assert any("skipping unsafe symlink" in r.message and "pkg/m" in r.message for r in caplog.records)
+        assert stat.S_IMODE(real_lstat(lock_dir).st_mode) == 0o755
+        assert (lock_dir / "S").is_symlink()
+        assert os.readlink(lock_dir / "S") == ".."
+
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.stream"):
+            _extract_tar(_make_queue_reader(_make_tar_bytes(build_copy3)), str(dest), "pkg", "pkg", umask=0o022)
+        assert not (pkg_dir / "m2").exists()
+        assert not (pkg_dir / "m2").is_symlink()
+        assert any(
+            "skipping unsafe symlink" in r.message and "pkg/m2" in r.message and "unable to check" in r.message
+            for r in caplog.records
+        )
+        assert stat.S_IMODE(real_lstat(lock2_dir).st_mode) == 0o755
+    finally:
+        monkeypatch.setattr(os, "lstat", real_lstat)
+        for locked_dir in (lock_dir, lock2_dir):
+            if locked_dir.exists():
+                with contextlib.suppress(OSError):
+                    locked_dir.chmod(0o755)
+
+
+def test_rollback_symlink_raises_when_restore_and_unlink_both_fail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When both os.replace and os.unlink fail during unsafe symlink rollback, _extract_tar raises SandboxStreamError."""
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+
+    # 1. Pre-existing file stashed to backup; both restore (os.replace) and fallback os.unlink fail.
+    dest = tmp_path / "both_fail_dest"
+    pkg_dir = dest / "pkg"
+    pkg_dir.mkdir(parents=True)
+    escape_path = pkg_dir / "escape"
+    keep_path = pkg_dir / "keep"
+    target_path = pkg_dir / "target"
+    escape_path.write_bytes(b"original-user-file")
+
+    def build_tar(tf: tarfile.TarFile) -> None:
+        for fname, content in (("pkg/target", b"inside"), ("pkg/safe.txt", b"ok")):
+            ti = tarfile.TarInfo(fname)
+            ti.size = len(content)
+            tf.addfile(ti, io.BytesIO(content))
+        for mname, ltarget in (("pkg/keep", "safe.txt"), ("pkg/escape", "target")):
+            sym = tarfile.TarInfo(mname)
+            sym.type = tarfile.SYMTYPE
+            sym.linkname = ltarget
+            tf.addfile(sym)
+
+    archive_bytes = _make_tar_bytes(build_tar)
+
+    real_realpath = os.path.realpath
+    real_replace = os.replace
+    real_unlink = os.unlink
+    mutated = False
+    replace_failed = False
+    unlink_failed = False
+
+    def racing_realpath(path: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal mutated
+        if not mutated and os.fspath(path) == str(escape_path):
+            mutated = True
+            target_path.unlink()
+            os.symlink(str(outside_dir), str(target_path))
+        return real_realpath(path, *args, **kwargs)
+
+    def failing_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal replace_failed
+        if os.fspath(dst) == str(escape_path):
+            replace_failed = True
+            raise OSError(errno.EACCES, "Permission denied")
+        return real_replace(src, dst, *args, **kwargs)
+
+    def failing_unlink(path: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal unlink_failed
+        if os.fspath(path) == str(escape_path):
+            unlink_failed = True
+            raise OSError(errno.EACCES, "Permission denied")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", racing_realpath)
+    monkeypatch.setattr(os, "replace", failing_replace)
+    monkeypatch.setattr(os, "unlink", failing_unlink)
+    with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.stream"):
+        with pytest.raises(SandboxStreamError) as exc_info:
+            _extract_tar(_make_queue_reader(archive_bytes), str(dest), "pkg", "pkg", umask=0o022)
+    monkeypatch.setattr(os.path, "realpath", real_realpath)
+    monkeypatch.setattr(os, "replace", real_replace)
+    monkeypatch.setattr(os, "unlink", real_unlink)
+
+    assert mutated is True
+    assert replace_failed is True
+    assert unlink_failed is True
+    assert exc_info.value.code == "internal"
+    assert "failed to remove unsafe symlink" in exc_info.value.message
+    assert str(escape_path) in exc_info.value.message
+    # Unsafe symlink remained on disk (because unlink failed), backup was preserved, and keep was rolled back.
+    assert escape_path.is_symlink()
+    assert not keep_path.exists()
+    assert not keep_path.is_symlink()
+    backups = [p for p in pkg_dir.iterdir() if p.name.startswith(".hedra-link-bak.")]
+    assert len(backups) == 1
+    assert backups[0].read_bytes() == b"original-user-file"
+
+    # 2. Fresh unsafe symlink (no backup) where os.unlink raises OSError also raises SandboxStreamError.
+    dest2 = tmp_path / "fresh_unlink_fail_dest"
+    pkg2_dir = dest2 / "pkg"
+    pkg2_dir.mkdir(parents=True)
+    escape2_path = pkg2_dir / "escape"
+    target2_path = pkg2_dir / "target"
+    mutated2 = False
+
+    def racing_realpath2(path: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal mutated2
+        if not mutated2 and os.fspath(path) == str(escape2_path):
+            mutated2 = True
+            target2_path.unlink()
+            os.symlink(str(outside_dir), str(target2_path))
+        return real_realpath(path, *args, **kwargs)
+
+    def failing_unlink2(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if os.fspath(path) == str(escape2_path):
+            raise OSError(errno.EPERM, "Operation not permitted")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", racing_realpath2)
+    monkeypatch.setattr(os, "unlink", failing_unlink2)
+    with pytest.raises(SandboxStreamError) as exc_info2:
+        _extract_tar(_make_queue_reader(archive_bytes), str(dest2), "pkg", "pkg", umask=0o022)
+    monkeypatch.setattr(os.path, "realpath", real_realpath)
+    monkeypatch.setattr(os, "unlink", real_unlink)
+
+    assert mutated2 is True
+    assert exc_info2.value.code == "internal"
+    assert "failed to remove unsafe symlink" in exc_info2.value.message
+    assert str(escape2_path) in exc_info2.value.message
+    assert escape2_path.is_symlink()
