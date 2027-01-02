@@ -128,6 +128,15 @@ def quote_path_param(obj: Any) -> str:
     that a value containing "/" or ".." cannot change which endpoint
     the request resolves to.
     """
-    if isinstance(obj, bool):
-        return "true" if obj else "false"
-    return quote(str(jsonable_encoder(obj)), safe="")
+    encoded = jsonable_encoder(obj)
+    if encoded is None:
+        raise ValueError("Path parameter cannot be None")
+    if isinstance(encoded, bool):
+        value = "true" if encoded else "false"
+    else:
+        value = str(encoded)
+    # Legacy model IDs contain slashes. Check each part before Fern quotes
+    # the whole ID, since a router can decode slashes before matching.
+    if any(part in ("", ".", "..") for part in value.split("/")):
+        raise ValueError("Invalid path parameter: empty, '.' and '..' segments are not allowed")
+    return quote(value, safe="")
