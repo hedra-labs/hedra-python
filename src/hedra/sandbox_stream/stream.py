@@ -1593,6 +1593,8 @@ def _rollback_symlink(
             try:
                 os.replace(backup_path, link_target)
             except OSError as exc:
+                with contextlib.suppress(OSError):
+                    os.unlink(link_target)
                 _logger.warning(
                     "failed to restore %r from backup %r during rollback (%s); preserving backup file",
                     link_target,
@@ -2009,6 +2011,7 @@ def _extract_tar(
             safe_links.append((link_target, linkname, member_name))
 
         created_links: list[tuple[str, os.stat_result, str | None, str, str]] = []
+        rolled_back_ids: set[int] = set()
         stashed_backups: set[str] = set()
         preserved_backups: set[str] = set()
         try:
@@ -2036,27 +2039,57 @@ def _extract_tar(
                     raise
                 created_links.append((link_target, created_stat, backup_path, member_name, linkname))
 
-            unsafe_created: list[tuple[str, os.stat_result, str | None, str, str]] = []
-            for entry in created_links:
-                _check_cancelled()
-                link_target, _created_stat, _backup, member_name, linkname = entry
-                resolved_real = os.path.realpath(link_target)
-                if not _is_within_root(dest_top_real, resolved_real):
-                    unsafe_created.append(entry)
-            for link_target, created_stat, backup_path, member_name, linkname in reversed(unsafe_created):
-                skipped_symlinks += 1
-                if skipped_symlinks <= _MAX_SKIPPED_SYMLINK_WARNINGS:
-                    _logger.warning(
-                        "dropping unsafe symlink %r -> %r: symlink target escapes destination",
-                        member_name,
-                        _truncate_for_log(linkname),
-                    )
-                if not _rollback_symlink(link_target, created_stat, linkname, backup_path) and backup_path is not None:
-                    preserved_backups.add(backup_path)
-                if backup_path is not None:
-                    stashed_backups.discard(backup_path)
+            remaining = list(created_links)
+            while remaining:
+                link_ids: list[tuple[int, int] | None] = []
+                unsafe_ids: set[tuple[int, int]] = set()
+                unsafe_indices: set[int] = set()
+                for idx, entry in enumerate(remaining):
+                    _check_cancelled()
+                    link_target = entry[0]
+                    try:
+                        entry_stat = os.lstat(link_target)
+                        link_id: tuple[int, int] | None = (entry_stat.st_dev, entry_stat.st_ino)
+                    except OSError:
+                        link_id = None
+                    link_ids.append(link_id)
+                    resolved_real = os.path.realpath(link_target)
+                    if not _is_within_root(dest_top_real, resolved_real):
+                        unsafe_indices.add(idx)
+                        if link_id is not None:
+                            unsafe_ids.add(link_id)
+                if not unsafe_indices:
+                    break
+                unsafe_created: list[tuple[str, os.stat_result, str | None, str, str]] = []
+                next_remaining: list[tuple[str, os.stat_result, str | None, str, str]] = []
+                for idx, (entry, link_id) in enumerate(zip(remaining, link_ids)):
+                    if idx in unsafe_indices or (link_id is not None and link_id in unsafe_ids):
+                        unsafe_created.append(entry)
+                    else:
+                        next_remaining.append(entry)
+                for entry in reversed(unsafe_created):
+                    link_target, created_stat, backup_path, member_name, linkname = entry
+                    skipped_symlinks += 1
+                    if skipped_symlinks <= _MAX_SKIPPED_SYMLINK_WARNINGS:
+                        _logger.warning(
+                            "dropping unsafe symlink %r -> %r: symlink target escapes destination",
+                            member_name,
+                            _truncate_for_log(linkname),
+                        )
+                    rolled_back_ids.add(id(entry))
+                    if (
+                        not _rollback_symlink(link_target, created_stat, linkname, backup_path)
+                        and backup_path is not None
+                    ):
+                        preserved_backups.add(backup_path)
+                    if backup_path is not None:
+                        stashed_backups.discard(backup_path)
+                remaining = next_remaining
         except BaseException:
-            for link_target, created_stat, backup_path, _member_name, linkname in reversed(created_links):
+            for entry in reversed(created_links):
+                if id(entry) in rolled_back_ids:
+                    continue
+                link_target, created_stat, backup_path, _member_name, linkname = entry
                 if not _rollback_symlink(link_target, created_stat, linkname, backup_path) and backup_path is not None:
                     preserved_backups.add(backup_path)
                 if backup_path is not None:

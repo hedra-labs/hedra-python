@@ -16,6 +16,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tarfile
 import threading
 import time
@@ -2773,6 +2774,7 @@ def test_blob_pull_script_non_gnu_tar_streams_dot_and_preserves_dir_mode(tmp_pat
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            umask=0o022,
         )
         assert fetch_started.wait(timeout=5.0)
         target1.mkdir(mode=0o700)
@@ -2798,7 +2800,8 @@ def test_blob_pull_script_non_gnu_tar_streams_dot_and_preserves_dir_mode(tmp_pat
         assert any("700" in line and ".hedra-cp." in line for line in chmod_calls_1)
         assert not any(str(target1) in line for line in chmod_calls_1)
 
-        expected_owner = f"{os.getuid()}:{os.getgid()}"
+        target1_st = target1.stat()
+        expected_owner = f"{target1_st.st_uid}:{target1_st.st_gid}"
         chown_calls_1 = chown_log.read_text(encoding="utf-8").splitlines()
         assert any(expected_owner in line and ".hedra-cp." in line for line in chown_calls_1)
         assert not any(str(target1) in line for line in chown_calls_1)
@@ -2840,6 +2843,206 @@ def test_blob_pull_script_non_gnu_tar_streams_dot_and_preserves_dir_mode(tmp_pat
         ]
         assert len(pack_calls_2) == 1
         assert pack_calls_2[0].endswith(" .")
+    finally:
+        release_fetch.set()
+        server.shutdown()
+        server.server_close()
+
+
+def test_blob_pull_script_bsd_stat_and_posix_chmod_chown_portability(tmp_path: Path) -> None:
+    """Non-GNU tar path works with BSD stat (-f instead of -c) and non-permuting BSD chmod/chown."""
+    real_tar = shutil.which("tar")
+    real_mv = shutil.which("mv")
+    real_chmod = shutil.which("chmod")
+    real_chown = shutil.which("chown")
+    real_mkdir = shutil.which("mkdir")
+    assert (
+        real_tar is not None
+        and real_mv is not None
+        and real_chmod is not None
+        and real_chown is not None
+        and real_mkdir is not None
+    )
+
+    def build_tar_with_mode(dir_mode: int) -> bytes:
+        def _add(tf: tarfile.TarFile) -> None:
+            d = tarfile.TarInfo("pkg")
+            d.type = tarfile.DIRTYPE
+            d.mode = dir_mode
+            tf.addfile(d)
+            ti = tarfile.TarInfo("pkg/item.txt")
+            ti.size = 2
+            tf.addfile(ti, io.BytesIO(b"ok"))
+
+        return gzip.compress(_make_tar_bytes(_add))
+
+    tar_existing = build_tar_with_mode(0o755)
+    tar_fresh = build_tar_with_mode(0o750)
+    fetch_started = threading.Event()
+    release_fetch = threading.Event()
+    payloads = {"/existing": tar_existing, "/fresh": tar_fresh}
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/existing":
+                fetch_started.set()
+                release_fetch.wait(timeout=5.0)
+            body = payloads[self.path]
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    chmod_log = tmp_path / "bsd_chmod.log"
+    chown_log = tmp_path / "bsd_chown.log"
+    mkdir_log = tmp_path / "bsd_mkdir.log"
+    fake_bin = tmp_path / "bsd_bin"
+    fake_bin.mkdir()
+
+    # Simulate BSD stat: reject GNU -c and support BSD -L -f '%u:%g' and -L -f '%Mp%03Lp'.
+    stat_wrap = fake_bin / "stat"
+    stat_wrap.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "args = sys.argv[1:]\n"
+        "follow = False\n"
+        "fmt = None\n"
+        "i = 0\n"
+        "while i < len(args):\n"
+        "    a = args[i]\n"
+        "    if a == '--':\n"
+        "        i += 1\n"
+        "        break\n"
+        "    if a == '-L':\n"
+        "        follow = True\n"
+        "        i += 1\n"
+        "    elif a == '-f' and i + 1 < len(args):\n"
+        "        fmt = args[i + 1]\n"
+        "        i += 2\n"
+        "    else:\n"
+        "        sys.exit(1)\n"
+        "if fmt is None or i >= len(args):\n"
+        "    sys.exit(1)\n"
+        "st = os.stat(args[i]) if follow else os.lstat(args[i])\n"
+        "if fmt == '%u:%g':\n"
+        "    print(f'{st.st_uid}:{st.st_gid}')\n"
+        "elif fmt == '%Mp%03Lp':\n"
+        "    print(f'{(st.st_mode >> 9) & 0o7:o}{st.st_mode & 0o777:03o}')\n"
+        "else:\n"
+        "    sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    stat_wrap.chmod(0o755)
+
+    tar_wrap = fake_bin / "tar"
+    tar_wrap.write_text(
+        "#!/bin/sh\n"
+        'for arg in "$@"; do\n'
+        '  if [ "$arg" = "--no-overwrite-dir" ]; then exit 1; fi\n'
+        "done\n"
+        f'exec "{real_tar}" "$@"\n',
+        encoding="utf-8",
+    )
+    tar_wrap.chmod(0o755)
+
+    mv_wrap = fake_bin / "mv"
+    mv_wrap.write_text(
+        f'#!/bin/sh\nfor arg in "$@"; do\n  if [ "$arg" = "-T" ]; then exit 1; fi\ndone\nexec "{real_mv}" "$@"\n',
+        encoding="utf-8",
+    )
+    mv_wrap.chmod(0o755)
+
+    # Enforce BSD non-permuting getopt: reject '--' appearing after a non-option positional operand.
+    for tool_name, real_tool, log_path in (
+        ("chmod", real_chmod, chmod_log),
+        ("chown", real_chown, chown_log),
+    ):
+        wrap = fake_bin / tool_name
+        wrap.write_text(
+            "#!/bin/sh\n"
+            f'printf "%s\\n" "$*" >> "{log_path}"\n'
+            "seen_pos=\n"
+            'for arg in "$@"; do\n'
+            '  if [ -n "$seen_pos" ] && [ "$arg" = "--" ]; then exit 1; fi\n'
+            '  case "$arg" in --) break ;; -*) ;; *) seen_pos=1 ;; esac\n'
+            "done\n"
+            f'exec "{real_tool}" "$@"\n',
+            encoding="utf-8",
+        )
+        wrap.chmod(0o755)
+
+    mkdir_wrap = fake_bin / "mkdir"
+    mkdir_wrap.write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{mkdir_log}"\nexec "{real_mkdir}" "$@"\n',
+        encoding="utf-8",
+    )
+    mkdir_wrap.chmod(0o755)
+
+    env_base = {
+        **os.environ,
+        "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+    }
+
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+
+        # 1. Existing 0700 directory preserves mode and invokes POSIX chmod/chown with BSD stat -f.
+        parent1 = tmp_path / "bsd_existing"
+        parent1.mkdir()
+        target1 = parent1 / "dest"
+        proc1 = subprocess.Popen(
+            ["sh", "-c", sandbox_mod._BLOB_PULL_SCRIPT, "cp", str(target1), str(parent1), "pkg", "dest"],
+            env={**env_base, "_HEDRA_TRANSFER_URL": f"{base_url}/existing"},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            umask=0o022,
+        )
+        assert fetch_started.wait(timeout=5.0)
+        target1.mkdir(mode=0o700)
+        target1.chmod(0o700)
+        release_fetch.set()
+        _out1, err1 = proc1.communicate(timeout=10.0)
+        assert proc1.returncode == 0, err1
+        assert stat.S_IMODE(target1.stat().st_mode) == 0o700
+        assert (target1 / "item.txt").read_bytes() == b"ok"
+        target1_st = target1.stat()
+        expected_owner = f"{target1_st.st_uid}:{target1_st.st_gid}"
+        assert any(
+            "-- 700 " in line and ".hedra-cp." in line for line in chmod_log.read_text(encoding="utf-8").splitlines()
+        )
+        assert any(
+            f"-- {expected_owner} " in line and ".hedra-cp." in line
+            for line in chown_log.read_text(encoding="utf-8").splitlines()
+        )
+
+        # 2. Fresh directory creates target with mkdir -m 750 via BSD stat -f %Mp%03Lp.
+        parent2 = tmp_path / "bsd_fresh"
+        parent2.mkdir()
+        target2 = parent2 / "dest"
+        proc2 = subprocess.run(
+            ["sh", "-c", sandbox_mod._BLOB_PULL_SCRIPT, "cp", str(target2), str(parent2), "pkg", "dest"],
+            env={**env_base, "_HEDRA_TRANSFER_URL": f"{base_url}/fresh"},
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+            umask=0o022,
+        )
+        assert proc2.returncode == 0, proc2.stderr
+        assert stat.S_IMODE(target2.stat().st_mode) == 0o750
+        assert (target2 / "item.txt").read_bytes() == b"ok"
+        assert any(
+            "-m 750" in line and str(target2) in line for line in mkdir_log.read_text(encoding="utf-8").splitlines()
+        )
     finally:
         release_fetch.set()
         server.shutdown()
@@ -4211,3 +4414,210 @@ def test_extract_tar_rollback_removes_escaping_symlink_after_ctime_change(
     assert backups == []
     warning_messages = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING]
     assert any("dropping unsafe symlink" in msg and "pkg/escape" in msg for msg in warning_messages)
+
+
+def test_extract_tar_iterative_symlink_rollback_drops_transitively_escaping_links(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Rolling back an unsafe symlink that restores a pre-existing link re-checks remaining created links to fixpoint."""
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "pkg").mkdir(parents=True)
+    (elsewhere / "pkg" / "ok").write_bytes(b"outside-secret")
+
+    dest = tmp_path / "dest"
+    pkg_dir = dest / "pkg"
+    (pkg_dir / "deep" / "er").mkdir(parents=True)
+    os.symlink("..", pkg_dir / "u")
+    os.symlink(str(elsewhere), pkg_dir / "l")
+
+    def build_tar(tf: tarfile.TarFile) -> None:
+        for member_name, linkname in (
+            ("pkg/z", "deep/er"),
+            ("pkg/u", "z/../.."),
+            ("pkg/l", "u"),
+            ("pkg/m", "l/pkg/ok"),
+        ):
+            sym = tarfile.TarInfo(member_name)
+            sym.type = tarfile.SYMTYPE
+            sym.linkname = linkname
+            tf.addfile(sym)
+
+    archive_bytes = _make_tar_bytes(build_tar)
+    with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.stream"):
+        _extract_tar(_make_queue_reader(archive_bytes), str(dest), "pkg", "pkg", umask=0o022)
+
+    # Safe archive link z remains in place.
+    assert (pkg_dir / "z").is_symlink()
+    assert os.readlink(pkg_dir / "z") == "deep/er"
+    # Pre-existing u and l symlinks are preserved/restored.
+    assert (pkg_dir / "u").is_symlink()
+    assert os.readlink(pkg_dir / "u") == ".."
+    assert (pkg_dir / "l").is_symlink()
+    assert os.readlink(pkg_dir / "l") == str(elsewhere)
+    # Archive link m escapes via restored pre-existing l -> elsewhere, so fixpoint rollback must drop m too.
+    assert not (pkg_dir / "m").exists()
+    assert not (pkg_dir / "m").is_symlink()
+    # No stale backup files remain on disk.
+    backups = [p for p in pkg_dir.iterdir() if p.name.startswith(".hedra-link-bak.")]
+    assert backups == []
+    # Warnings logged for skipping pkg/u and dropping both pkg/l and pkg/m.
+    warning_messages = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING]
+    assert any("skipping unsafe symlink" in msg and "pkg/u" in msg for msg in warning_messages)
+    assert any("dropping unsafe symlink" in msg and "pkg/l" in msg for msg in warning_messages)
+    assert any("dropping unsafe symlink" in msg and "pkg/m" in msg for msg in warning_messages)
+
+
+def test_extract_tar_symlink_rollback_groups_same_inode_aliases(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Created symlink entries aliasing the same (st_dev, st_ino) are dropped together on rollback."""
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+
+    dest = tmp_path / "same_inode_dest"
+    pkg_dir = dest / "pkg"
+    pkg_dir.mkdir(parents=True)
+    alias_a = pkg_dir / "Link"
+    alias_b = pkg_dir / "link"
+    unrelated = pkg_dir / "keep"
+    alias_a.write_bytes(b"original-alias-a")
+
+    def build_tar(tf: tarfile.TarFile) -> None:
+        ok = tarfile.TarInfo("pkg/ok.txt")
+        ok.size = 2
+        tf.addfile(ok, io.BytesIO(b"ok"))
+        for member_name in ("pkg/Link", "pkg/link", "pkg/keep"):
+            sym = tarfile.TarInfo(member_name)
+            sym.type = tarfile.SYMTYPE
+            sym.linkname = "ok.txt"
+            tf.addfile(sym)
+
+    archive_bytes = _make_tar_bytes(build_tar)
+
+    real_lstat = os.lstat
+    real_realpath = os.path.realpath
+    real_unlink = os.unlink
+    alias_b_created = False
+    alias_b_rolled_back = False
+
+    def aliasing_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal alias_b_created
+        p = os.fspath(path)
+        st = real_lstat(path, *args, **kwargs)
+        if p == str(alias_b) and stat.S_ISLNK(st.st_mode):
+            alias_b_created = True
+        # While alias_b is live (before rollback removes it), alias_a aliases alias_b's (st_dev, st_ino).
+        if p == str(alias_a) and alias_b_created and not alias_b_rolled_back:
+            return real_lstat(str(alias_b))
+        return st
+
+    def escaping_b_realpath(path: Any, *args: Any, **kwargs: Any) -> Any:
+        p = os.fspath(path)
+        # Only alias_b reports an outside path; alias_a reports inside so dropping alias_a proves same-inode grouping.
+        if p == str(alias_b) and alias_b_created and not alias_b_rolled_back:
+            return str(outside_dir)
+        return real_realpath(path, *args, **kwargs)
+
+    def tracking_unlink(path: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal alias_b_rolled_back
+        if os.fspath(path) == str(alias_b):
+            alias_b_rolled_back = True
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", aliasing_lstat)
+    monkeypatch.setattr(os.path, "realpath", escaping_b_realpath)
+    monkeypatch.setattr(os, "unlink", tracking_unlink)
+    with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.stream"):
+        _extract_tar(_make_queue_reader(archive_bytes), str(dest), "pkg", "pkg", umask=0o022)
+    monkeypatch.setattr(os, "lstat", real_lstat)
+    monkeypatch.setattr(os.path, "realpath", real_realpath)
+    monkeypatch.setattr(os, "unlink", real_unlink)
+
+    assert alias_b_created is True
+    assert alias_b_rolled_back is True
+    # alias_b was removed and alias_a was grouped with it and rolled back to its original file.
+    assert not alias_b.exists()
+    assert not alias_b.is_symlink()
+    assert not alias_a.is_symlink()
+    assert alias_a.read_bytes() == b"original-alias-a"
+    # Unrelated safe symlink with a distinct inode was kept.
+    assert unrelated.is_symlink()
+    assert os.readlink(unrelated) == "ok.txt"
+    backups = [p for p in pkg_dir.iterdir() if p.name.startswith(".hedra-link-bak.")]
+    assert backups == []
+    warning_messages = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING]
+    assert any("dropping unsafe symlink" in msg and "pkg/Link" in msg for msg in warning_messages)
+    assert any("dropping unsafe symlink" in msg and "pkg/link" in msg for msg in warning_messages)
+
+
+def test_rollback_symlink_unlinks_unsafe_link_when_backup_restore_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When os.replace fails to restore a backup during rollback, the unsafe symlink is still unlinked and backup preserved."""
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+
+    dest = tmp_path / "restore_fail_dest"
+    pkg_dir = dest / "pkg"
+    pkg_dir.mkdir(parents=True)
+    escape_path = pkg_dir / "escape"
+    target_path = pkg_dir / "target"
+    escape_path.write_bytes(b"original-user-file")
+
+    def build_tar(tf: tarfile.TarFile) -> None:
+        tgt = tarfile.TarInfo("pkg/target")
+        tgt.size = 6
+        tf.addfile(tgt, io.BytesIO(b"inside"))
+        sym = tarfile.TarInfo("pkg/escape")
+        sym.type = tarfile.SYMTYPE
+        sym.linkname = "target"
+        tf.addfile(sym)
+
+    archive_bytes = _make_tar_bytes(build_tar)
+
+    real_realpath = os.path.realpath
+    real_replace = os.replace
+    mutated = False
+    restore_failed = False
+
+    def racing_realpath(path: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal mutated
+        if not mutated and os.fspath(path) == str(escape_path):
+            mutated = True
+            target_path.unlink()
+            os.symlink(str(outside_dir), str(target_path))
+        return real_realpath(path, *args, **kwargs)
+
+    def failing_restore_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal restore_failed
+        if os.fspath(dst) == str(escape_path):
+            restore_failed = True
+            raise OSError(errno.EACCES, "Permission denied")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", racing_realpath)
+    monkeypatch.setattr(os, "replace", failing_restore_replace)
+    with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.stream"):
+        _extract_tar(_make_queue_reader(archive_bytes), str(dest), "pkg", "pkg", umask=0o022)
+    monkeypatch.setattr(os.path, "realpath", real_realpath)
+    monkeypatch.setattr(os, "replace", real_replace)
+
+    assert mutated is True
+    assert restore_failed is True
+    # Unsafe symlink at escape_path was unlinked even though restoring its backup failed.
+    assert not escape_path.exists()
+    assert not escape_path.is_symlink()
+    # Backup file was preserved on disk with the original user content.
+    backups = [p for p in pkg_dir.iterdir() if p.name.startswith(".hedra-link-bak.")]
+    assert len(backups) == 1
+    assert backups[0].read_bytes() == b"original-user-file"
+    # Warning was logged naming both link_target and the preserved backup path.
+    warning_messages = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING]
+    assert any(
+        "failed to restore" in msg and str(escape_path) in msg and str(backups[0]) in msg for msg in warning_messages
+    )

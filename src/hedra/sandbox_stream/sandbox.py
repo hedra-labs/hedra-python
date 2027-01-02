@@ -4213,6 +4213,17 @@ _BLOB_PULL_SCRIPT = (
     "else\n"
     "  tar_x_opts=\n"
     '  if tar --no-overwrite-dir --version >/dev/null 2>&1; then tar_x_opts="--no-overwrite-dir -p"; fi\n'
+    "  stat_mode() {\n"
+    '    [ -e "$1" ] || return 1\n'
+    '    stat -L -c %a -- "$1" 2>/dev/null && return 0\n'
+    '    m=$(stat -L -f %Mp%03Lp -- "$1" 2>/dev/null) || return 1\n'
+    '    case "$m" in 0???) m=${m#0} ;; esac\n'
+    "    printf '%s\\n' \"$m\"\n"
+    "  }\n"
+    "  stat_owner() {\n"
+    '    [ -e "$1" ] || return 1\n'
+    "    stat -L -c '%u:%g' -- \"$1\" 2>/dev/null || stat -L -f '%u:%g' -- \"$1\" 2>/dev/null\n"
+    "  }\n"
     '  tmp=$(mktemp -d "$target_dir/.hedra-cp.XXXXXX") || exit 1\n'
     '  if [ "$3" = "." ]; then\n'
     '    staged="$tmp/out"\n'
@@ -4230,7 +4241,7 @@ _BLOB_PULL_SCRIPT = (
     '    if [ -L "$1" ] || [ -e "$1" ]; then rm -f -- "$1" 2>/dev/null; fi\n'
     '    mv -T -- "$staged" "$1" 2>/dev/null && exit 0\n'
     '    if [ -d "$staged" ]; then\n'
-    '      smode=$(stat -L -c %a -- "$staged" 2>/dev/null)\n'
+    '      smode=$(stat_mode "$staged")\n'
     '      if [ -n "$smode" ]; then\n'
     '        if mkdir -m "$smode" -- "$1" 2>/dev/null; then fresh=1\n'
     '        elif [ ! -d "$1" ]; then mkdir -p -m "$smode" -- "$1" || exit $?; fi\n'
@@ -4245,10 +4256,10 @@ _BLOB_PULL_SCRIPT = (
     '      (tar -cf - -C "$staged" -- . || echo $? > "$errf") | tar $tar_x_opts -xf - -C "$1"\n'
     "    else\n"
     '      if [ -z "$fresh" ]; then\n'
-    "        owner=$(stat -L -c '%u:%g' -- \"$1\" 2>/dev/null)\n"
-    '        perm=$(stat -L -c %a -- "$1" 2>/dev/null)\n'
-    '        if [ -n "$owner" ]; then chown "$owner" -- "$staged" 2>/dev/null; fi\n'
-    '        if [ -n "$perm" ]; then chmod "$perm" -- "$staged" 2>/dev/null; fi\n'
+    '        owner=$(stat_owner "$1")\n'
+    '        perm=$(stat_mode "$1")\n'
+    '        if [ -n "$owner" ]; then chown -- "$owner" "$staged" 2>/dev/null; fi\n'
+    '        if [ -n "$perm" ]; then chmod -- "$perm" "$staged" 2>/dev/null; fi\n'
     "      fi\n"
     '      (tar -cf - -C "$staged" . || echo $? > "$errf") | tar -xf - -C "$1"\n'
     "    fi\n"
