@@ -4008,9 +4008,8 @@ def test_extract_tar_rollback_skips_reused_inode_foreign_entry_and_preserves_bac
     """Matching (st_dev, st_ino) for a foreign regular file or symlink with a different target preserves backup."""
 
     class _ReusedInodeStat:
-        def __init__(self, base: os.stat_result, *, st_mode: int, st_dev: int, st_ino: int, st_ctime_ns: int) -> None:
+        def __init__(self, base: os.stat_result, *, st_dev: int, st_ino: int, st_ctime_ns: int) -> None:
             self._base = base
-            self.st_mode = st_mode
             self.st_dev = st_dev
             self.st_ino = st_ino
             self.st_ctime_ns = st_ctime_ns
@@ -4042,15 +4041,21 @@ def test_extract_tar_rollback_skips_reused_inode_foreign_entry_and_preserves_bac
 
     real_symlink = os.symlink
     real_lstat = os.lstat
+    real_readlink = os.readlink
     symlink_calls = 0
     created_stats: dict[str, os.stat_result] = {}
     foreign_replaced = False
+    rollback_readlink_calls: list[str] = []
+    tracked_links = {str(link1_path), str(link2_path)}
 
     def racing_symlink(src: str, dst: str) -> None:
         nonlocal symlink_calls, foreign_replaced
         symlink_calls += 1
         if symlink_calls <= 2:
             real_symlink(src, dst)
+            dst_path = os.fspath(dst)
+            if dst_path in tracked_links:
+                created_stats[dst_path] = real_lstat(dst_path)
             return
         # Simulate another process replacing link1 with a regular file and link2 with a symlink to a different target.
         link1_path.unlink()
@@ -4063,30 +4068,39 @@ def test_extract_tar_rollback_skips_reused_inode_foreign_entry_and_preserves_bac
     def reused_inode_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
         st = real_lstat(path, *args, **kwargs)
         p = os.fspath(path)
-        if p in (str(link1_path), str(link2_path)):
-            if not foreign_replaced and p not in created_stats and symlink_calls >= 1:
-                created_stats[p] = st
-            elif foreign_replaced and p in created_stats:
-                orig = created_stats[p]
-                return _ReusedInodeStat(
-                    st,
-                    st_mode=orig.st_mode,
-                    st_dev=orig.st_dev,
-                    st_ino=orig.st_ino,
-                    st_ctime_ns=orig.st_ctime_ns,
-                )
+        if foreign_replaced and p in created_stats:
+            orig = created_stats[p]
+            return _ReusedInodeStat(
+                st,
+                st_dev=orig.st_dev,
+                st_ino=orig.st_ino,
+                st_ctime_ns=orig.st_ctime_ns,
+            )
         return st
+
+    def tracking_readlink(path: Any, *args: Any, **kwargs: Any) -> Any:
+        p = os.fspath(path)
+        if foreign_replaced:
+            rollback_readlink_calls.append(p)
+        return real_readlink(path, *args, **kwargs)
 
     monkeypatch.setattr(os, "symlink", racing_symlink)
     monkeypatch.setattr(os, "lstat", reused_inode_lstat)
+    monkeypatch.setattr(os, "readlink", tracking_readlink)
     with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.stream"):
         with pytest.raises(OSError, match="No space left on device"):
             _extract_tar(_make_queue_reader(archive_bytes), str(dest), "pkg", "pkg", umask=0o022)
     monkeypatch.setattr(os, "symlink", real_symlink)
     monkeypatch.setattr(os, "lstat", real_lstat)
+    monkeypatch.setattr(os, "readlink", real_readlink)
 
     assert str(link1_path) in created_stats
     assert str(link2_path) in created_stats
+    assert stat.S_ISLNK(created_stats[str(link1_path)].st_mode)
+    assert stat.S_ISLNK(created_stats[str(link2_path)].st_mode)
+    # Rollback rejects link1 at S_ISLNK without calling os.readlink, and reaches os.readlink for link2.
+    assert str(link1_path) not in rollback_readlink_calls
+    assert str(link2_path) in rollback_readlink_calls
     # Foreign regular file at link1 was NOT overwritten or unlinked.
     assert not link1_path.is_symlink()
     assert link1_path.read_bytes() == b"foreign-process-file"
