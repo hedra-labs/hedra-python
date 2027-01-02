@@ -3,8 +3,9 @@ name: Autoland regeneration PRs
 # Lands fern-api[bot] "SDK regeneration" PRs without a human.
 #
 # Responsibility split, mirroring hedra-labs/deployments:
-#   - This workflow closes superseded PRs, rebases the newest onto main,
-#     enables auto-merge, and approves. It never merges.
+#   - This workflow closes superseded PRs, merges main into the newest when
+#     it is behind, enables auto-merge, and approves. It merges directly only
+#     when GitHub reports nothing left to wait for.
 #   - GitHub's auto-merge does the landing, once the required checks
 #     (regen-shape + this repo's own CI) are green.
 #
@@ -12,8 +13,12 @@ name: Autoland regeneration PRs
 # executes the workflow definition from main, not from the PR. It never checks
 # out or runs PR code -- commits are replayed as data. The job is gated on the
 # bot's immutable numeric account ID, and nothing is approved unless every
-# commit on the PR is provably Fern's or this workflow's own (see "Commit
-# provenance" below): the opener ID alone says nothing about who pushed since.
+# commit on the PR is provably Fern's or this App's (see "Commit provenance"
+# below): the opener ID alone says nothing about who pushed since. That check
+# runs per workflow run, not per push, so it relies on repo settings to close
+# the gap between a push and the next run: a `fern-bot/*` ruleset letting only
+# Fern and this App push, and, on main, dismiss-stale-reviews-on-push plus
+# require-last-push-approval.
 #
 # Deliberately absent: any comparison of the PR's version against main's. Since
 # fern-config#44 a regeneration stamps a computed X.Y.Z-dev that differs from
@@ -37,6 +42,7 @@ concurrency:
 jobs:
   autoland:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     # Always run on push to main and manual dispatch; on PR events only for
     # fern-api[bot] regeneration branches targeting main.
     if: >-
@@ -188,6 +194,9 @@ jobs:
           #   - Fern's: authored by fern-api[bot], committed by GitHub
           #     (web-flow) with a valid GitHub signature. A `git push` with a
           #     forged author email cannot produce that signature.
+          #   - this App's, signed: authored by this App and committed by
+          #     GitHub with a valid signature, i.e. made through the API with
+          #     the App token (hedra-cli's refresh-lockfile.yml).
           #   - this workflow's own merge of main (below): authored and
           #     committed by this App, second parent already on main, and a
           #     tree identical to `merge -X ours` of its two parents. The App's
@@ -195,27 +204,32 @@ jobs:
           #     check is what proves the merge smuggled nothing in.
           # The commit list comes from local history (what would actually
           # land); the API only supplies identities and signatures for it.
+          # Returns 1 for a commit of unknown provenance, 2 when the PR's
+          # commits could not be read (an API error or a mid-run force-push),
+          # which is retried by the next run rather than disarmed.
           check_provenance() {  # $1 = PR, $2 = head sha; echoes a reason on failure
             local meta c line aid cid ver mt
             local -a parents
             meta="$(gh api "repos/${REPO}/pulls/$1/commits?per_page=100" --paginate \
               --jq '.[] | "\(.sha) \(.author.id // 0) \(.committer.id // 0) \(.commit.verification.verified)"')" || {
-              echo "could not list its commits"; return 1; }
+              echo "could not list its commits"; return 2; }
             while read -r c; do
               [[ -n "$c" ]] || continue
-              line="$(grep -m1 "^${c} " <<<"$meta")" || { echo "commit ${c} is not in the PR's commit list"; return 1; }
+              line="$(grep -m1 "^${c} " <<<"$meta")" || { echo "commit ${c} is not in the PR's commit list"; return 2; }
               read -r _ aid cid ver <<<"$line"
               read -r -a parents <<<"$(git rev-list --parents -n1 "$c")"
-              if [[ "$aid" == "$FERN_BOT_ID" && "$cid" == "$WEB_FLOW_ID" && "$ver" == "true" && "${#parents[@]}" -eq 2 ]]; then
+              parents=("${parents[@]:1}")
+              if [[ "$cid" == "$WEB_FLOW_ID" && "$ver" == "true" && "${#parents[@]}" -eq 1 ]] &&
+                 [[ "$aid" == "$FERN_BOT_ID" || "$aid" == "$app_bot_id" ]]; then
                 continue
               fi
-              if [[ "$aid" == "$app_bot_id" && "$cid" == "$app_bot_id" && "${#parents[@]}" -eq 3 ]] &&
-                 git merge-base --is-ancestor "${parents[2]}" origin/main &&
-                 mt="$(git merge-tree --write-tree -X ours "${parents[1]}" "${parents[2]}")" &&
+              if [[ "$aid" == "$app_bot_id" && "$cid" == "$app_bot_id" && "${#parents[@]}" -eq 2 ]] &&
+                 git merge-base --is-ancestor "${parents[1]}" origin/main &&
+                 mt="$(git merge-tree --write-tree -X ours "${parents[0]}" "${parents[1]}")" &&
                  [[ "$mt" == "$(git rev-parse "${c}^{tree}")" ]]; then
                 continue
               fi
-              echo "commit ${c} is not a signed Fern commit or this workflow's own merge of main (author id ${aid}, committer id ${cid}, verified ${ver})"
+              echo "commit ${c} is not a signed Fern or App commit, nor this workflow's own merge of main (author id ${aid}, committer id ${cid}, verified ${ver})"
               return 1
             done < <(git rev-list "origin/main..$2")
           }
@@ -223,28 +237,36 @@ jobs:
           # Withdraw anything an earlier run granted: auto-merge and this App's
           # approvals survive a later push, so merely skipping is not enough.
           disarm() {  # $1 = PR, $2 = reason
-            local marker="<!-- autoland-untrusted-commits -->" ids id comments
+            local marker="<!-- autoland-untrusted-commits -->" enabled_by reviews id comments
             echo "::error::PR #$1: $2 -- refusing to autoland; withdrawing auto-merge and approval."
-            # Only this App's auto-merge: a maintainer may have reviewed the PR
-            # and enabled it themselves.
-            if [[ "$(gh pr view "$1" --repo "$REPO" --json autoMergeRequest --jq '.autoMergeRequest.enabledBy.login // ""')" =~ ^${APP_SLUG}(\[bot\])?$ ]]; then
+            # Read into variables, not inside [[ ]] or < <(), so an API error
+            # stops the run under set -e instead of reading as "nothing to undo".
+            enabled_by="$(gh pr view "$1" --repo "$REPO" --json autoMergeRequest --jq '.autoMergeRequest.enabledBy.login // ""')"
+            reviews="$(gh api "repos/${REPO}/pulls/$1/reviews" --paginate \
+              --jq ".[] | select(.user.id == ${app_bot_id} and .state == \"APPROVED\") | .id")"
+            # Only this App's auto-merge (gh prints a bot as app/<slug>): a
+            # maintainer may have reviewed the PR and enabled it themselves.
+            if [[ "$enabled_by" =~ ^(app/)?${APP_SLUG}(\[bot\])?$ ]]; then
               gh pr merge --disable-auto "$1" --repo "$REPO"
             fi
-            mapfile -t ids < <(gh api "repos/${REPO}/pulls/$1/reviews" --paginate \
-              --jq ".[] | select(.user.id == ${app_bot_id} and .state == \"APPROVED\") | .id")
-            for id in ${ids[@]+"${ids[@]}"}; do
+            for id in $reviews; do
               gh api -X PUT "repos/${REPO}/pulls/$1/reviews/${id}/dismissals" \
-                -f event=DISMISS -f message="Autoland: this PR carries commits not written by Fern; a human must review it." >/dev/null
+                -f event=DISMISS -f message="Autoland: this PR carries commits not written by Fern or this App; a human must review it." >/dev/null
             done
             comments="$(gh pr view "$1" --repo "$REPO" --json comments --jq '.comments[].body')"
             if ! grep -qF "$marker" <<<"$comments"; then
               gh pr comment "$1" --repo "$REPO" --body "${marker}
-          Autoland: $2. Only Fern-signed commits and this workflow's own merges of \`main\` are autolanded, so this PR needs a human review."
+          Autoland: $2. Only GitHub-signed Fern or App commits and this workflow's own merges of \`main\` are autolanded, so this PR needs a human review."
             fi
           }
 
           verified_head="$(git rev-parse "origin/${head_ref}")"
-          if ! reason="$(check_provenance "$pr" "$verified_head")"; then
+          rc=0
+          reason="$(check_provenance "$pr" "$verified_head")" || rc=$?
+          if [[ $rc -eq 2 ]]; then
+            echo "::error::PR #${pr}: ${reason}; not autolanding this run."
+            exit 1
+          elif [[ $rc -ne 0 ]]; then
             disarm "$pr" "${reason:-commit provenance check failed}"
             exit 1
           fi
@@ -280,8 +302,10 @@ jobs:
             fi
             git push --force-with-lease="${head_ref}:${verified_head}" \
               origin "HEAD:${head_ref}"
-            verified_head="$(git rev-parse HEAD)"
-            echo "#${pr} has main merged in and was pushed; fresh checks will run."
+            # Arm nothing here: GitHub may still report the old head, and the
+            # synchronize run this push starts re-checks and arms the new one.
+            echo "#${pr} has main merged in and was pushed; the next run arms it."
+            exit 0
           fi
 
           # Land regeneration PRs with a MERGE COMMIT, not a squash (ENG-10280).
