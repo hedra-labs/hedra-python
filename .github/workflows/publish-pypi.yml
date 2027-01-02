@@ -201,6 +201,11 @@ jobs:
       # Ordered BEFORE the publish deliberately. An upload failure here leaves a
       # fully recoverable state: nothing is on PyPI yet, so re-running the
       # job fixes it.
+      #
+      # A file already on the Release came from an earlier run for this tag,
+      # which may also have uploaded it to PyPI. A rebuild's sdist differs byte
+      # for byte (file mtimes), so that copy is kept and published instead of
+      # the rebuild: the Release and PyPI then always hold the same archives.
       - name: Attach artifacts to the GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -212,8 +217,17 @@ jobs:
             echo "::notice::No GitHub Release ${TAG} exists; skipping asset upload."
             exit 0
           fi
-          gh release upload "$TAG" dist/* --repo "$REPO" --clobber
-          echo "::notice::Attached $(ls dist/ | tr '\n' ' ')to ${TAG}."
+          existing="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')"
+          for f in dist/*; do
+            name="$(basename "$f")"
+            if grep -qxF -- "$name" <<<"$existing"; then
+              gh release download "$TAG" --repo "$REPO" --pattern "$name" --dir dist --clobber
+              echo "::notice::Reusing ${name} already attached to ${TAG}."
+            else
+              gh release upload "$TAG" "$f" --repo "$REPO"
+              echo "::notice::Attached ${name} to ${TAG}."
+            fi
+          done
 
       # With no token secret set, `password` is empty and the action uses
       # Trusted Publishing (OIDC) and uploads PEP 740 attestations.
