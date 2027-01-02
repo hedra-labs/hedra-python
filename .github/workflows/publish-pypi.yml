@@ -3,14 +3,16 @@ name: publish-pypi
 # at the version of the release that triggered it (NOT the version in pyproject.toml,
 # which Fern cannot write because the file is .fernignore'd).
 #
-# Authenticates to PyPI with the PYPI_TOKEN / HEDRA_PYPI_TOKEN secret when one is
-# set, and with PyPI Trusted Publishing (OIDC) when neither is -- so migrating to
-# Trusted Publishing is: register this workflow + the `pypi` environment as a
-# trusted publisher for hedra-sdk on PyPI, then delete the token secret.
+# Authenticates with the PYPI_TOKEN / HEDRA_PYPI_TOKEN secret when set, else with
+# PyPI Trusted Publishing (OIDC).
 #
-# Manual runs must be dispatched FROM the release tag (Use workflow from -> Tags
-# -> vX.Y.Z), and the tag must match the `version` input; dispatches from a
-# branch are refused before the `pypi` environment is ever entered.
+# Runs only on a `v<version>` tag: a manual run must be dispatched from the tag
+# (`gh workflow run publish-pypi.yml --ref vX.Y.Z -f version=X.Y.Z`). The tag
+# therefore supplies this workflow file too, so a publish that fails because of
+# a bug in this file cannot be fixed by a re-run: delete the GitHub Release and
+# tag, land the fix on main, then re-tag and re-release. If the upload stopped
+# part-way (wheel on PyPI, sdist not), re-running the failed jobs finishes it
+# (`skip-existing`).
 on:
   release:
     types: [published]
@@ -45,8 +47,9 @@ permissions: {}
 jobs:
   # Runs without the `pypi` environment or any secret, so a run that is not
   # building a release tag fails here instead of reaching the approval gate.
-  resolve:
+  require-release-tag:
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     outputs:
       version: ${{ steps.resolve.outputs.version }}
       tag: ${{ steps.resolve.outputs.tag }}
@@ -77,10 +80,10 @@ jobs:
             echo "::error::Refusing to publish '${VERSION}': not a PEP 440 release version."
             exit 1
           fi
-          # The checkout below builds github.ref, so it must be the release tag
+          # The build checks out github.ref, so it must be the release tag
           # itself -- never a branch a dispatcher picked.
-          if [ "${GITHUB_REF_TYPE}" != "tag" ] || { [ "${GITHUB_REF_NAME}" != "v${VERSION}" ] && [ "${GITHUB_REF_NAME}" != "${VERSION}" ]; }; then
-            echo "::error::Refusing to publish ${VERSION} from ${GITHUB_REF}: runs must be on the release tag v${VERSION} (for a manual run, pick the tag under 'Use workflow from')."
+          if [ "${GITHUB_REF_TYPE}" != "tag" ] || [ "${GITHUB_REF_NAME}" != "v${VERSION}" ]; then
+            echo "::error::Refusing to publish ${VERSION} from ${GITHUB_REF}: runs must be on the release tag v${VERSION} (for a manual run, pass --ref v${VERSION} or pick the tag under 'Use workflow from')."
             exit 1
           fi
           {
@@ -88,55 +91,45 @@ jobs:
             echo "tag=${GITHUB_REF_NAME}"
           } >> "$GITHUB_OUTPUT"
 
-  publish:
-    needs: resolve
+  # Everything that runs repository or third-party Python code happens here,
+  # with no environment, no secret and no `id-token`.
+  build:
+    needs: require-release-tag
     runs-on: ubuntu-24.04
-    # `contents: write` is for attaching the built artifacts to the GitHub
-    # Release (see the upload step). `id-token: write` lets the publish step use
-    # PyPI Trusted Publishing when no token secret is configured.
+    timeout-minutes: 15
     permissions:
-      contents: write
-      id-token: write
-    # Gates every publish -- release-triggered and manual alike -- behind an
-    # explicit human approval.
-    #
-    # NOTE: this key alone protects nothing. GitHub creates the environment
-    # implicitly on first run with no rules attached. It only becomes a gate
-    # once `pypi` carries required reviewers:
-    #   Settings -> Environments -> pypi -> Required reviewers
-    # Also restrict it to tags (Deployment branches and tags -> Selected ->
-    # tag pattern `v*`), so a workflow edited on a branch cannot enter it.
-    # Moving the token to be an environment secret there (or dropping it for
-    # Trusted Publishing) is the stronger form: the credential then does not
-    # exist outside an approved run.
-    environment: pypi
+      contents: read
     # Actions are pinned to full commit SHAs: a moved tag must not change what
-    # runs in the job that can publish to PyPI.
+    # runs in the release pipeline.
     steps:
       - name: Checkout release tag
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Set up python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.10"
 
-      # Hash-verified install of Poetry 1.5.1 and every dependency, into its own
-      # venv, instead of piping the live install.python-poetry.org script.
+      # Hash-verified install of Poetry and every dependency, into its own venv,
+      # instead of piping the live install.python-poetry.org script. Only the
+      # `poetry` entry point goes on PATH, so later steps keep setup-python's
+      # interpreter.
       - name: Install poetry
         run: |
           set -euo pipefail
           python -m venv "${RUNNER_TEMP}/poetry"
           "${RUNNER_TEMP}/poetry/bin/python" -m pip install --require-hashes --no-deps \
             -r .github/requirements/poetry.txt
-          echo "${RUNNER_TEMP}/poetry/bin" >> "$GITHUB_PATH"
+          mkdir -p "${RUNNER_TEMP}/bin"
+          ln -s "${RUNNER_TEMP}/poetry/bin/poetry" "${RUNNER_TEMP}/bin/poetry"
+          echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
 
       # Not committed; the checkout is discarded.
-      - name: Set version from release tag
+      - name: Set version
         env:
-          VERSION: ${{ needs.resolve.outputs.version }}
+          VERSION: ${{ needs.require-release-tag.outputs.version }}
         run: poetry version "${VERSION}"
 
       - name: Build
@@ -156,47 +149,78 @@ jobs:
             exit 1
           fi
 
-      # Attach the built artifacts to the GitHub Release. PyPI remains the
-      # package's home -- this is for provenance, attestation checks, and
-      # air-gapped installs that cannot reach the registry.
-      #
-      # Ordered BEFORE the publish deliberately. An upload failure here leaves a
-      # fully recoverable state: nothing is on PyPI yet, so re-running the whole
-      # job fixes it. Failing *after* the publish would leave a split state that
-      # a re-run cannot repair, because PyPI rejects a re-upload of a version
-      # that already exists.
-      - name: Attach artifacts to the GitHub Release
-        if: ${{ inputs.dry_run != true }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          tag: ${{ needs.resolve.outputs.tag }}
-        run: |
-          set -euo pipefail
-          if ! gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            echo "::notice::No GitHub Release ${tag} exists; skipping asset upload."
-            exit 0
-          fi
-          gh release upload "$tag" dist/* --repo "${{ github.repository }}" --clobber
-          echo "::notice::Attached $(ls dist/ | tr '\n' ' ')to ${tag}."
-
-      # `poetry publish --dry-run` performs every step of a real publish except
-      # the upload, and needs no credential, so a dry run still proves the
-      # built artifacts are publishable without the token ever being exposed.
-      # A `release: published` run supplies no inputs, so dry_run is unset and
-      # the real publish is what happens -- the default must stay false.
+      # `poetry publish --dry-run` checks that Poetry can package and stage the
+      # built files for upload; it needs no credential. It does not exercise the
+      # real upload path (pypa/gh-action-pypi-publish: `twine check`, then
+      # `twine upload`), which only the `publish` job runs.
       - name: Dry-run publish
         if: ${{ inputs.dry_run == true }}
         run: |
           echo "::notice::Dry run - building and packaging only; nothing is uploaded to PyPI."
           poetry publish --dry-run
 
-      # Only this pinned action ever sees the token. With no token secret set,
-      # `password` is empty and the action uses Trusted Publishing (OIDC) and
-      # uploads PEP 740 attestations.
+      - name: Upload dist
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  # Holds the PyPI credential (token secret or `id-token`), so it runs no
+  # repository code: it only attaches the built files to the Release and hands
+  # them to the pinned publish action.
+  publish:
+    needs: [require-release-tag, build]
+    if: ${{ inputs.dry_run != true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # `contents: write` attaches the built artifacts to the GitHub Release.
+    # `id-token: write` is for Trusted Publishing when no token secret is set.
+    permissions:
+      contents: write
+      id-token: write
+    # Gates every publish -- release-triggered and manual alike -- behind an
+    # explicit human approval.
+    #
+    # NOTE: this key alone protects nothing. GitHub creates the environment
+    # implicitly on first run with no rules attached. It only becomes a gate
+    # once `pypi` carries required reviewers and is limited to `v*` tags
+    # (Settings -> Environments -> pypi).
+    environment: pypi
+    steps:
+      - name: Download dist
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      # Attach the built artifacts to the GitHub Release. PyPI remains the
+      # package's home -- this is for provenance, attestation checks, and
+      # air-gapped installs that cannot reach the registry.
+      #
+      # Ordered BEFORE the publish deliberately. An upload failure here leaves a
+      # fully recoverable state: nothing is on PyPI yet, so re-running the
+      # job fixes it.
+      - name: Attach artifacts to the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.require-release-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "::notice::No GitHub Release ${TAG} exists; skipping asset upload."
+            exit 0
+          fi
+          gh release upload "$TAG" dist/* --repo "$REPO" --clobber
+          echo "::notice::Attached $(ls dist/ | tr '\n' ' ')to ${TAG}."
+
+      # With no token secret set, `password` is empty and the action uses
+      # Trusted Publishing (OIDC) and uploads PEP 740 attestations.
       - name: Publish to PyPI
-        if: ${{ inputs.dry_run != true }}
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           # Accept either secret name (the Stainless workflow used HEDRA_PYPI_TOKEN).
           password: ${{ secrets.PYPI_TOKEN || secrets.HEDRA_PYPI_TOKEN }}
           packages-dir: dist/
+          skip-existing: true

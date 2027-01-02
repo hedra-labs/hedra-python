@@ -1,0 +1,3 @@
+# Input for .github/requirements/poetry.txt (hash-pinned Poetry for publish-pypi.yml).
+# Keep in step with the Poetry version ci.yml installs.
+poetry==1.5.1
