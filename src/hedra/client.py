@@ -530,6 +530,7 @@ class AsyncHedra(AsyncBaseHedra):
 
         from .sandbox_stream import SandboxStreamError, SandboxUnreachableError
         from .sandbox_stream._http import _generated_sandboxes_client
+        from .sandbox_stream.sync import _warn_caller
 
         scope_list = list(scopes) if scopes else None
         sandboxes_client = _generated_sandboxes_client(self)
@@ -546,11 +547,10 @@ class AsyncHedra(AsyncBaseHedra):
                 if accepts_scopes:
                     session_obj = await create_session(sandbox, replica=replica, scopes=scope_list)
                 else:
-                    warnings.warn(
+                    _warn_caller(
                         "injected sandboxes.create_session does not accept 'scopes'; "
                         "minting an unscoped session may resume a paused sandbox",
                         UserWarning,
-                        stacklevel=_user_stacklevel(),
                     )
                     session_obj = await create_session(sandbox, replica=replica)
             else:

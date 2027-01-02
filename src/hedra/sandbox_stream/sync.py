@@ -21,6 +21,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
@@ -83,6 +84,58 @@ def _user_stacklevel() -> int:
         return 2
     finally:
         del frame
+
+
+# The source line a synchronous call came from: (filename, line, module globals). The call's coroutine
+# runs on the runner's thread, whose stack doesn't show it, but it inherits this context.
+_sync_caller: ContextVar[tuple[str, int, dict[str, Any]] | None] = ContextVar("_hedra_sync_caller", default=None)
+
+
+def _caller_site() -> tuple[str, int, dict[str, Any]] | None:
+    """The first caller frame outside the ``hedra`` package.
+
+    Every synchronous call runs this, so it goes by module name: making paths
+    absolute fails once the working directory is deleted.
+    """
+    frame = inspect.currentframe()
+    while frame is not None:
+        if str(frame.f_globals.get("__name__")).partition(".")[0] != "hedra":
+            return frame.f_code.co_filename, frame.f_lineno, frame.f_globals
+        frame = frame.f_back
+    return None
+
+
+def _warn_caller(message: str, category: type[Warning]) -> None:
+    """Warn at the user's own line, also from a coroutine running for a synchronous call."""
+    site = _sync_caller.get()
+    if site is None:
+        warnings.warn(message, category, stacklevel=_user_stacklevel())
+        return
+    filename, lineno, module_globals = site
+    warnings.warn_explicit(
+        message,
+        category,
+        filename,
+        lineno,
+        module=module_globals.get("__name__"),
+        registry=module_globals.setdefault("__warningregistry__", {}),
+    )
+
+
+def _run_on_exit(runner: _SyncLoopRunner, coro: Coroutine[Any, Any, None], body_exc: BaseException | None) -> bool:
+    """Run a ``with`` block's clean-up. Returns ``False`` if the runner is closed and the block raised.
+
+    The block's own error is then the one to report, not that the client is closed.
+    """
+    try:
+        runner.run(coro)
+    except (RuntimeError, SandboxStreamError) as exc:
+        # close() on another thread cancels a clean-up that is already running.
+        by_close = isinstance(exc, RuntimeError) or exc.code == "cancelled"
+        if body_exc is None or not runner._closed or not by_close:
+            raise
+        return False
+    return True
 
 
 def _attach_create_meta(
@@ -273,6 +326,7 @@ class _SyncLoopRunner:
                 coro.close()
                 raise RuntimeError("cannot call synchronous sandbox method from inside its own event loop")
 
+            caller = _caller_site()
             finished = threading.Event()
             create_meta: dict[str, Any] = {}
             inner_exc_holder: list[BaseException] = []
@@ -293,7 +347,11 @@ class _SyncLoopRunner:
                 if self._closed or self._loop is not loop:
                     coro.close()
                     raise RuntimeError("sandbox sync runner has been closed")
-                future = asyncio.run_coroutine_threadsafe(_tracked(), loop)
+                caller_token = _sync_caller.set(caller)
+                try:
+                    future = asyncio.run_coroutine_threadsafe(_tracked(), loop)
+                finally:
+                    _sync_caller.reset(caller_token)
                 self._pending_futures[future] = (create_meta, inner_exc_holder)
             try:
                 return future.result()
@@ -560,7 +618,7 @@ class SyncPortForward:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        self.close()
+        _run_on_exit(self._runner, self._inner.aclose(), exc_val)
 
 
 class SyncSandboxFile:
@@ -604,7 +662,11 @@ class SyncSandboxFile:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        self._runner.run(self._inner.__aexit__(exc_type, exc_val, exc_tb))
+        sent = _run_on_exit(self._runner, self._inner.__aexit__(exc_type, exc_val, exc_tb), exc_val)
+        # An append cut off after it sent data leaves the buffer empty and records the error instead.
+        unsure = bool(self._inner._write_buf) or self._inner._append_error is not None
+        if not sent and exc_val is not None and unsure:
+            _add_note(exc_val, f"buffered writes to {self.path!r} may be lost: the client is closed")
 
 
 class SyncSandboxFilesystem:

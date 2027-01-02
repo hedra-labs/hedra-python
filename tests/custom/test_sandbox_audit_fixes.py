@@ -48,7 +48,7 @@ from hedra.sandbox_stream import session as session_mod
 from hedra.sandbox_stream._proto import session_pb2, session_pb2_grpc
 from hedra.sandbox_stream.filesystem import AsyncSandboxFilesystem
 from hedra.sandbox_stream.session import AsyncSandboxSessionManager
-from hedra.sandbox_stream.sync import _SyncLoopRunner
+from hedra.sandbox_stream.sync import SyncPortForward, SyncSandboxFile, SyncSandboxFilesystem, _SyncLoopRunner
 
 _HANG_LIMIT_S = 120.0
 
@@ -508,6 +508,9 @@ class _PortForwardAuthAndErrorBroker(session_pb2_grpc.SessionServiceServicer):
             yield session_pb2.PortServerFrame(data=b"partial-data")
             await asyncio.sleep(0.05)
             await context.abort(grpc.StatusCode.UNAVAILABLE, "broker restarted mid-stream")
+        elif self.mode == "stall_mid_response":
+            yield session_pb2.PortServerFrame(data=b"partial-data")
+            await asyncio.Event().wait()
 
 
 async def test_port_forward_client_first_auth_retries_and_mid_transfer_error_aborts() -> None:
@@ -4556,3 +4559,173 @@ async def test_blob_cp_from_cancelled_after_the_last_byte_writes_no_more_files(
     finally:
         release_copy.set()
         task.cancel()
+
+
+# ------------------------------------------------------------------ 34. Port-forward close, exits on a closed client, warning lines
+
+
+async def test_closing_port_forward_mid_response_resets_the_client() -> None:
+    servicer = _PortForwardAuthAndErrorBroker()
+    servicer.mode = "stall_mid_response"
+    server = grpc.aio.server()
+    session_pb2_grpc.add_SessionServiceServicer_to_server(servicer, server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+
+    async def mint(_sb: str, _rep: int) -> SessionCredentials:
+        return SessionCredentials(
+            token="jwt", broker_url=f"127.0.0.1:{port}", expires_at=datetime.now(timezone.utc) + timedelta(minutes=5)
+        )
+
+    manager = AsyncSandboxSessionManager(mint, insecure=True)
+    writer: asyncio.StreamWriter | None = None
+    try:
+        async with AsyncSandboxStream(manager, "sb_pf_close").port_forward(8080) as pf:
+            reader, writer = await asyncio.open_connection(*pf.address)
+            assert await asyncio.wait_for(reader.readexactly(12), timeout=5.0) == b"partial-data"
+        with pytest.raises(ConnectionResetError):
+            await asyncio.wait_for(reader.read(), timeout=5.0)
+    finally:
+        if writer is not None:
+            writer.close()
+        await manager.aclose()
+        await server.stop(grace=0)
+
+
+@pytest.mark.parametrize("when", ["already_closed", "before_the_bridge_starts"])
+async def test_connection_accepted_as_the_port_forward_closes_is_reset(when: str) -> None:
+    async def mint(_sb: str, _rep: int) -> SessionCredentials:
+        raise AssertionError("no session is needed")
+
+    pf = AsyncSandboxStream(AsyncSandboxSessionManager(mint, insecure=True), "sb_pf_race").port_forward(8080)
+    pf._closed = when == "already_closed"
+
+    def accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        pf._accept_client(reader, writer)
+        for task in pf._tasks:
+            task.cancel()
+
+    server = await asyncio.start_server(accept, "127.0.0.1", 0)
+    try:
+        reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname())
+        with pytest.raises(ConnectionResetError):
+            await asyncio.wait_for(reader.read(), timeout=5.0)
+        writer.close()
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("handle", ["file", "port_forward"])
+def test_with_block_error_wins_over_a_closed_client(handle: str) -> None:
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(404, json={})))
+    client = Hedra(
+        api_key="sk_exit",
+        base_url="https://api.hedra.test/v3",
+        sandbox_async_client=AsyncHedra(
+            api_key="sk_exit", base_url="https://api.hedra.test/v3", httpx_client=http_client
+        ),
+    )
+    runner, async_client = client._get_sandbox_sync_bridge()
+    stream = async_client.sandbox_stream("sb_exit")
+
+    def open_handle() -> Any:
+        if handle == "file":
+            return SyncSandboxFilesystem(runner, AsyncSandboxFilesystem(stream._manager, "sb_exit")).open("/x", "wb")
+        return SyncPortForward(runner, stream.port_forward(8080))
+
+    try:
+        idle = open_handle()
+        with pytest.raises(ValueError, match="from the body") as raised, open_handle() as opened:
+            if handle == "file":
+                opened.write(b"unsent")
+            client.close_sandbox_streams()
+            raise ValueError("from the body")
+        notes = getattr(raised.value, "__notes__", [])
+        assert [("'/x'" in n and "may be lost" in n) for n in notes] == ([True] if handle == "file" else [])
+        # With no error of its own to report, the block still says that the client is closed.
+        with pytest.raises(RuntimeError, match="closed"):
+            idle.__exit__(None, None, None)
+    finally:
+        client.close_sandbox_streams()
+
+
+@pytest.mark.parametrize("append_cut_off", [False, True])
+def test_with_block_error_wins_when_the_client_closes_during_the_exit(append_cut_off: bool) -> None:
+    runner = _SyncLoopRunner()
+    flushing = threading.Event()
+
+    class _SlowFile:
+        path = "/x"
+        _write_buf = bytearray(b"unsent")
+        _append_error: BaseException | None = None
+
+        async def __aexit__(self, *exc_info: Any) -> None:
+            flushing.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError as exc:
+                if append_cut_off:
+                    self._write_buf = bytearray()
+                    self._append_error = exc
+                raise
+
+    def close_while_flushing() -> None:
+        flushing.wait(timeout=5.0)
+        runner.close()
+
+    closer = threading.Thread(target=close_while_flushing)
+    closer.start()
+    try:
+        with pytest.raises(ValueError, match="from the body") as raised:
+            with SyncSandboxFile(runner, _SlowFile()):  # type: ignore[arg-type]
+                raise ValueError("from the body")
+        assert [n for n in getattr(raised.value, "__notes__", []) if "'/x' may be lost" in n]
+    finally:
+        flushing.set()
+        closer.join(timeout=10.0)
+
+
+def test_sync_calls_work_from_a_deleted_directory(tmp_path: Path) -> None:
+    script = """
+import asyncio, os, sys
+from hedra.sandbox_stream.sync import _SyncLoopRunner
+os.mkdir("gone"); os.chdir("gone"); os.rmdir("../gone")
+runner = _SyncLoopRunner()
+assert runner.run(asyncio.sleep(0, "ok")) == "ok"
+runner.close()
+"""
+    src_dir = str(Path(__file__).resolve().parents[2] / "src")
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": src_dir},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_unscoped_mint_warning_points_at_the_sync_callers_line() -> None:
+    class _LegacySandboxes:
+        async def create_session(self, sandbox: str, *, replica: int = 0) -> dict[str, Any]:
+            return {
+                "token": "tok-legacy",
+                "broker_url": "127.0.0.1:59991",
+                "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
+            }
+
+    async_client = AsyncHedra(api_key="sk_warn", base_url="https://api.hedra.test/v3")
+    async_client.sandboxes = _LegacySandboxes()  # type: ignore[assignment]
+    client = Hedra(api_key="sk_warn", base_url="https://api.hedra.test/v3", sandbox_async_client=async_client)
+    runner, _ = client._get_sandbox_sync_bridge()
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            line = sys._getframe().f_lineno + 1
+            runner.run(async_client._mint_sandbox_session("sb_warn", 0, scopes=["sandbox:read"]))
+        found = [(w.filename, w.lineno) for w in caught if "does not accept 'scopes'" in str(w.message)]
+        assert found == [(__file__, line)]
+    finally:
+        client.close_sandbox_streams()

@@ -632,6 +632,22 @@ class _PortForwardAttemptState:
     local_eof: bool = False
     replay_overflow: bool = False
     remote_transferred: bool = False
+    remote_ended: bool = False
+
+
+def _reset_connection(writer: asyncio.StreamWriter) -> None:
+    """Close with a TCP RST, so the peer can't take it for the end of the data."""
+    sock = writer.get_extra_info("socket")
+    if sock is not None:
+        with contextlib.suppress(OSError):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    transport = getattr(writer, "transport", None)
+    abort_fn = getattr(transport, "abort", None)
+    if callable(abort_fn):
+        with contextlib.suppress(Exception):
+            abort_fn()
+    elif not writer.is_closing():
+        writer.close()
 
 
 class AsyncPortForward:
@@ -701,11 +717,18 @@ class AsyncPortForward:
         writer: asyncio.StreamWriter,
     ) -> None:
         if self._closed:
-            writer.close()
+            _reset_connection(writer)
             return
         task = asyncio.create_task(self._bridge_connection(reader, writer))
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+
+        def on_done(done: asyncio.Task[None]) -> None:
+            self._tasks.discard(done)
+            # A bridge cancelled before its first step never ran its own clean-up.
+            if not writer.is_closing():
+                _reset_connection(writer)
+
+        task.add_done_callback(on_done)
 
     async def _bridge_connection(
         self,
@@ -769,6 +792,8 @@ class AsyncPortForward:
                     abort_transport = True
                     return
         except asyncio.CancelledError:
+            # Closing the forward mid-response must not look like the response's end.
+            abort_transport = not state.remote_ended
             if call is not None:
                 with contextlib.suppress(Exception):
                     call.cancel()
@@ -783,17 +808,7 @@ class AsyncPortForward:
                 with contextlib.suppress(Exception):
                     call.cancel()
             if abort_transport:
-                sock = writer.get_extra_info("socket")
-                if sock is not None:
-                    with contextlib.suppress(OSError):
-                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-                transport = getattr(writer, "transport", None)
-                abort_fn = getattr(transport, "abort", None)
-                if callable(abort_fn):
-                    with contextlib.suppress(Exception):
-                        abort_fn()
-                elif not writer.is_closing():
-                    writer.close()
+                _reset_connection(writer)
             else:
                 if not writer.is_closing():
                     writer.close()
@@ -856,18 +871,19 @@ class AsyncPortForward:
                     elif which == "eof":
                         state.remote_transferred = True
                         break
-            except asyncio.CancelledError:
-                raise
+                state.remote_ended = True
             except grpc_aio.AioRpcError as exc:
                 unmasked = _unmask_rpc_error(exc, first_status)
                 if unmasked.code() != grpc.StatusCode.OK:
                     grpc_error = unmasked
+                else:
+                    state.remote_ended = True
             except OSError:
                 return
             finally:
-                # Only send clean TCP FIN on clean remote EOF; broker errors abort with RST
+                # Only send clean TCP FIN on clean remote EOF; broker errors and cancels abort with RST
                 # so the local client sees ConnectionResetError rather than mistaking truncated data for EOF.
-                if grpc_error is None and writer.can_write_eof() and not writer.is_closing():
+                if state.remote_ended and writer.can_write_eof() and not writer.is_closing():
                     with contextlib.suppress(OSError, RuntimeError):
                         writer.write_eof()
 
@@ -888,7 +904,11 @@ class AsyncPortForward:
             raise grpc_error
 
     async def aclose(self) -> None:
-        """Stop accepting new connections and cancel all active forwarded streams."""
+        """Stop accepting new connections and cancel all active forwarded streams.
+
+        A connection whose remote side has not ended is reset, so a response cut
+        off here is not mistaken for a complete one.
+        """
         self._closed = True
         server = self._server
         self._server = None
