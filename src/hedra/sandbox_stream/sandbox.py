@@ -2937,10 +2937,11 @@ class AsyncSandbox:
         if download_headers:
             pull_env["_HEDRA_TRANSFER_HEADERS"] = json.dumps(download_headers)
 
+        capture_mode_out = _resolved_mode_out if stat.S_ISDIR(st.st_mode) else None
         mode_buf = bytearray()
 
         def _capture_mode(chunk: bytes) -> None:
-            if _resolved_mode_out is None or _resolved_mode_out:
+            if capture_mode_out is None or capture_mode_out:
                 return
             remaining = 64 - len(mode_buf)
             if remaining > 0:
@@ -2949,10 +2950,10 @@ class AsyncSandbox:
             if nl >= 0:
                 line = mode_buf[:nl].decode("utf-8", "replace").strip()
                 if line in ("__hedra_cp_mode:dir", "__hedra_cp_mode:new"):
-                    _resolved_mode_out.append(line.split(":", 1)[1])
+                    capture_mode_out.append(line.split(":", 1)[1])
 
         exec_kwargs: dict[str, Any] = {"env": pull_env}
-        if _resolved_mode_out is not None:
+        if capture_mode_out is not None:
             exec_kwargs["on_stdout"] = _capture_mode
 
         try:
@@ -2971,7 +2972,7 @@ class AsyncSandbox:
             )
         except SandboxStreamError:
             return False
-        if _resolved_mode_out is not None and not _resolved_mode_out and res.stdout:
+        if capture_mode_out is not None and not capture_mode_out and res.stdout:
             _capture_mode(res.stdout)
         return res.exit_code == 0
 
@@ -4180,7 +4181,7 @@ _BLOB_PULL_SCRIPT = (
     'echo "__hedra_cp_mode:$mode"\n'
     'errf=$(mktemp "${TMPDIR:-/tmp}/.hedra-xfer-err.XXXXXX") || exit 1\n'
     "tmp=\n"
-    'cleanup() { rm -f "$errf"; [ -n "$tmp" ] && rm -rf "$tmp"; }\n'
+    'cleanup() { rm -f "$errf"; if [ -n "$tmp" ]; then rm -rf "$tmp" 2>/dev/null || { chmod -R u+rwx "$tmp" 2>/dev/null; rm -rf "$tmp"; }; fi; }\n'
     "trap cleanup EXIT\n"
     "trap 'cleanup; trap - HUP EXIT; kill -HUP $$' HUP\n"
     "trap 'cleanup; trap - INT EXIT; kill -INT $$' INT\n"
@@ -4227,8 +4228,14 @@ _BLOB_PULL_SCRIPT = (
     '    if [ -L "$1" ] || [ -e "$1" ]; then rm -f -- "$1" 2>/dev/null; fi\n'
     '    mv -T -- "$staged" "$1" 2>/dev/null && exit 0\n'
     '    if [ -d "$staged" ]; then\n'
-    '      if mkdir -- "$1" 2>/dev/null; then fresh=1\n'
-    '      elif [ ! -d "$1" ]; then mkdir -p -- "$1" || exit $?; fi\n'
+    '      smode=$(stat -L -c %a -- "$staged" 2>/dev/null)\n'
+    '      if [ -n "$smode" ]; then\n'
+    '        if mkdir -m "$smode" -- "$1" 2>/dev/null; then fresh=1\n'
+    '        elif [ ! -d "$1" ]; then mkdir -p -m "$smode" -- "$1" || exit $?; fi\n'
+    "      else\n"
+    '        if mkdir -- "$1" 2>/dev/null; then fresh=1\n'
+    '        elif [ ! -d "$1" ]; then mkdir -p -- "$1" || exit $?; fi\n'
+    "      fi\n"
     '    elif [ ! -d "$1" ]; then mv -- "$staged" "$1"; exit $?; fi\n'
     "  fi\n"
     "  tar_x_opts=\n"
@@ -4237,12 +4244,13 @@ _BLOB_PULL_SCRIPT = (
     '    if [ -n "$tar_x_opts" ]; then\n'
     '      (tar -cf - -C "$staged" -- . || echo $? > "$errf") | tar $tar_x_opts -xf - -C "$1"\n'
     "    else\n"
-    "      perm=\n"
-    '      if [ -z "$fresh" ]; then perm=$(stat -L -c %a -- "$1" 2>/dev/null); fi\n'
+    '      if [ -z "$fresh" ]; then\n'
+    "        owner=$(stat -L -c '%u:%g' -- \"$1\" 2>/dev/null)\n"
+    '        perm=$(stat -L -c %a -- "$1" 2>/dev/null)\n'
+    '        if [ -n "$owner" ]; then chown "$owner" -- "$staged" 2>/dev/null; fi\n'
+    '        if [ -n "$perm" ]; then chmod "$perm" -- "$staged" 2>/dev/null; fi\n'
+    "      fi\n"
     '      (tar -cf - -C "$staged" . || echo $? > "$errf") | tar -xf - -C "$1"\n'
-    "      merge_rc=$?\n"
-    '      if [ -n "$perm" ]; then chmod "$perm" -- "$1"; fi\n'
-    '      (exit "$merge_rc")\n'
     "    fi\n"
     "  else\n"
     '    (tar -cf - -C "$tmp" -- "$3" || echo $? > "$errf") | tar $tar_x_opts -xf - -C "$1"\n'

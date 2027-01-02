@@ -72,12 +72,12 @@ _TTY_CHUNK_OVERHEAD = 64
 
 # Tar streaming helper scripts for cp_to / cp_from.
 _UPLOAD_SCRIPT = (
-    'if [ -n "${3:-}" ]; then mode="$3"; elif [ -d "$1" ]; then mode=dir; else mode=new; fi && '
+    'if [ "${3:-}" = new ]; then mode=new; elif [ -d "$1" ]; then mode=dir; else mode=new; fi && '
     'if [ "$mode" = dir ]; then cd -- "$1"; else cd -- "$2"; fi && '
     'echo "$mode" && exec tar -xf -'
 )
 _UPLOAD_SCRIPT_GZ = (
-    'if [ -n "${3:-}" ]; then mode="$3"; elif [ -d "$1" ]; then mode=dir; else mode=new; fi && '
+    'if [ "${3:-}" = new ]; then mode=new; elif [ -d "$1" ]; then mode=dir; else mode=new; fi && '
     'if [ "$mode" = dir ]; then cd -- "$1"; else cd -- "$2"; fi && '
     'if command -v gzip >/dev/null 2>&1; then echo "${mode}:gz" && exec tar -xzf -; '
     'else echo "${mode}:raw" && exec tar -xf -; fi'
@@ -634,39 +634,51 @@ class AsyncTTYSession:
         assert self._manager is not None
         new_first_status: _FirstRpcStatus | None = None
         try:
-            get_session_coro = self._manager.get_session(
+            get_session_awaitable: Awaitable[tuple[Any, Any]] = self._manager.get_session(
                 self._sandbox,
                 self._replica,
                 force_refresh=force_refresh,
                 stale_token=stale_token,
             )
+            caller_owned_future = isinstance(get_session_awaitable, asyncio.Future)
             if self._client_deadline is not None:
                 mint_remaining = self._client_deadline - time.monotonic()
                 if mint_remaining <= 0:
-                    if inspect.iscoroutine(get_session_coro):
-                        get_session_coro.close()
-                    elif isinstance(get_session_coro, asyncio.Future) and not get_session_coro.done():
-                        get_session_coro.cancel()
+                    if inspect.iscoroutine(get_session_awaitable):
+                        get_session_awaitable.close()
                     self._timed_out = True
                     self._exit_code = 124
                     return False
-                mint_task: asyncio.Future[tuple[Any, Any]] = asyncio.ensure_future(get_session_coro)
-                try:
-                    done, _ = await asyncio.wait({mint_task}, timeout=mint_remaining)
-                except BaseException:
-                    if not mint_task.done():
+                if caller_owned_future:
+                    try:
+                        channel, creds = await asyncio.wait_for(
+                            asyncio.shield(get_session_awaitable),
+                            timeout=mint_remaining,
+                        )
+                    except asyncio.TimeoutError:
+                        self._timed_out = True
+                        self._exit_code = 124
+                        return False
+                else:
+                    mint_task: asyncio.Future[tuple[Any, Any]] = asyncio.ensure_future(get_session_awaitable)
+                    try:
+                        done, _ = await asyncio.wait({mint_task}, timeout=mint_remaining)
+                    except BaseException:
+                        if not mint_task.done():
+                            mint_task.cancel()
+                        await asyncio.gather(mint_task, return_exceptions=True)
+                        raise
+                    if not done:
                         mint_task.cancel()
-                    await asyncio.gather(mint_task, return_exceptions=True)
-                    raise
-                if not done:
-                    mint_task.cancel()
-                    await asyncio.gather(mint_task, return_exceptions=True)
-                    self._timed_out = True
-                    self._exit_code = 124
-                    return False
-                channel, creds = mint_task.result()
+                        await asyncio.gather(mint_task, return_exceptions=True)
+                        self._timed_out = True
+                        self._exit_code = 124
+                        return False
+                    channel, creds = mint_task.result()
+            elif caller_owned_future:
+                channel, creds = await asyncio.shield(get_session_awaitable)
             else:
-                channel, creds = await get_session_coro
+                channel, creds = await get_session_awaitable
             if self._closed or self._any_input_sent:
                 return False
             effective_timeout = fallback_timeout
@@ -1545,20 +1557,44 @@ def _stash_existing_non_dir(path: str) -> str | None:
     return backup_path
 
 
-def _rollback_symlink(link_target: str, created_stat: os.stat_result, backup_path: str | None) -> None:
-    """Remove a newly-created symlink (if still the same inode) and restore any stashed entry."""
-    restored = False
-    with contextlib.suppress(OSError):
+def _rollback_symlink(link_target: str, created_stat: os.stat_result, backup_path: str | None) -> bool:
+    """Remove a newly-created symlink (if still the same inode) and restore any stashed entry.
+
+    Returns True if any stashed backup was restored or is no longer needed, and False if
+    restoring the backup failed and the backup file was preserved on disk.
+    """
+    try:
         cur_stat = os.lstat(link_target)
-        if cur_stat.st_dev == created_stat.st_dev and cur_stat.st_ino == created_stat.st_ino:
-            if backup_path is not None:
+    except OSError as exc:
+        if backup_path is not None:
+            _logger.warning(
+                "failed to stat %r during rollback (%s); preserving backup file %r",
+                link_target,
+                exc,
+                backup_path,
+            )
+            return False
+        return True
+    if cur_stat.st_dev == created_stat.st_dev and cur_stat.st_ino == created_stat.st_ino:
+        if backup_path is not None:
+            try:
                 os.replace(backup_path, link_target)
-                restored = True
-            else:
-                os.unlink(link_target)
-    if backup_path is not None and not restored:
+            except OSError as exc:
+                _logger.warning(
+                    "failed to restore %r from backup %r during rollback (%s); preserving backup file",
+                    link_target,
+                    backup_path,
+                    exc,
+                )
+                return False
+            return True
+        with contextlib.suppress(OSError):
+            os.unlink(link_target)
+        return True
+    if backup_path is not None:
         with contextlib.suppress(OSError):
             os.unlink(backup_path)
+    return True
 
 
 def _is_within_root(root_real: str, candidate_real: str) -> bool:
@@ -1957,6 +1993,7 @@ def _extract_tar(
 
         created_links: list[tuple[str, os.stat_result, str | None, str, str]] = []
         stashed_backups: set[str] = set()
+        preserved_backups: set[str] = set()
         try:
             for link_target, linkname, member_name in safe_links:
                 _check_cancelled()
@@ -1965,13 +2002,21 @@ def _extract_tar(
                     stashed_backups.add(backup_path)
                 try:
                     os.symlink(linkname, link_target)
+                    created_stat = os.lstat(link_target)
                 except BaseException:
                     if backup_path is not None:
-                        with contextlib.suppress(OSError):
+                        try:
                             os.replace(backup_path, link_target)
                             stashed_backups.discard(backup_path)
+                        except OSError as restore_exc:
+                            preserved_backups.add(backup_path)
+                            _logger.warning(
+                                "failed to restore %r from backup %r after symlink failure (%s); preserving backup file",
+                                link_target,
+                                backup_path,
+                                restore_exc,
+                            )
                     raise
-                created_stat = os.lstat(link_target)
                 created_links.append((link_target, created_stat, backup_path, member_name, linkname))
 
             unsafe_created: list[tuple[str, os.stat_result, str | None, str, str]] = []
@@ -1989,17 +2034,21 @@ def _extract_tar(
                         member_name,
                         _truncate_for_log(linkname),
                     )
-                _rollback_symlink(link_target, created_stat, backup_path)
+                if not _rollback_symlink(link_target, created_stat, backup_path) and backup_path is not None:
+                    preserved_backups.add(backup_path)
                 if backup_path is not None:
                     stashed_backups.discard(backup_path)
         except BaseException:
             for link_target, created_stat, backup_path, _member_name, _linkname in reversed(created_links):
-                _rollback_symlink(link_target, created_stat, backup_path)
+                if not _rollback_symlink(link_target, created_stat, backup_path) and backup_path is not None:
+                    preserved_backups.add(backup_path)
                 if backup_path is not None:
                     stashed_backups.discard(backup_path)
             raise
         finally:
             for backup_path in list(stashed_backups):
+                if backup_path in preserved_backups:
+                    continue
                 with contextlib.suppress(OSError):
                     os.unlink(backup_path)
             stashed_backups.clear()
@@ -2628,7 +2677,7 @@ class AsyncSandboxStream:
         exec_err: SandboxStreamError | None = None
         upload_script = _UPLOAD_SCRIPT_GZ if compress else _UPLOAD_SCRIPT
         upload_argv = ["sh", "-c", upload_script, "cp", remote_path, parent_remote]
-        if _resolved_mode is not None:
+        if _resolved_mode is not None and not (_resolved_mode == "new" and not stat.S_ISDIR(st.st_mode)):
             upload_argv.append(_resolved_mode)
         try:
             result = await self.exec(

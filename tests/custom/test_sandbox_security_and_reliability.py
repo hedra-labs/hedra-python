@@ -2648,11 +2648,19 @@ async def test_list_tunnels_request_callable_override_uses_request_options_timeo
 
 
 def test_blob_pull_script_non_gnu_tar_streams_dot_and_preserves_dir_mode(tmp_path: Path) -> None:
-    """Non-GNU tar merge streams '.' without per-entry argv, restores existing dir mode, and skips chmod when fresh."""
+    """Non-GNU tar merge copies target owner/mode onto staged dir before packing '.' and creates fresh dir with staged mode."""
     real_tar = shutil.which("tar")
     real_mv = shutil.which("mv")
     real_chmod = shutil.which("chmod")
-    assert real_tar is not None and real_mv is not None and real_chmod is not None
+    real_chown = shutil.which("chown")
+    real_mkdir = shutil.which("mkdir")
+    assert (
+        real_tar is not None
+        and real_mv is not None
+        and real_chmod is not None
+        and real_chown is not None
+        and real_mkdir is not None
+    )
 
     def build_tar_with_mode(dir_mode: int) -> bytes:
         def _add(tf: tarfile.TarFile) -> None:
@@ -2698,6 +2706,9 @@ def test_blob_pull_script_non_gnu_tar_streams_dot_and_preserves_dir_mode(tmp_pat
 
     tar_log = tmp_path / "tar_argv.log"
     chmod_log = tmp_path / "chmod_argv.log"
+    chown_log = tmp_path / "chown_argv.log"
+    mkdir_log = tmp_path / "mkdir_argv.log"
+    op_log = tmp_path / "op_order.log"
     fake_bin = tmp_path / "fake_bin"
     fake_bin.mkdir()
 
@@ -2705,6 +2716,7 @@ def test_blob_pull_script_non_gnu_tar_streams_dot_and_preserves_dir_mode(tmp_pat
     tar_wrap.write_text(
         "#!/bin/sh\n"
         f'printf "%s\\n" "$*" >> "{tar_log}"\n'
+        f'printf "tar %s\\n" "$*" >> "{op_log}"\n'
         'for arg in "$@"; do\n'
         '  if [ "$arg" = "--no-overwrite-dir" ]; then exit 1; fi\n'
         "done\n"
@@ -2722,10 +2734,24 @@ def test_blob_pull_script_non_gnu_tar_streams_dot_and_preserves_dir_mode(tmp_pat
 
     chmod_wrap = fake_bin / "chmod"
     chmod_wrap.write_text(
-        f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{chmod_log}"\nexec "{real_chmod}" "$@"\n',
+        f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{chmod_log}"\nprintf "chmod %s\\n" "$*" >> "{op_log}"\nexec "{real_chmod}" "$@"\n',
         encoding="utf-8",
     )
     chmod_wrap.chmod(0o755)
+
+    chown_wrap = fake_bin / "chown"
+    chown_wrap.write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{chown_log}"\nprintf "chown %s\\n" "$*" >> "{op_log}"\nexec "{real_chown}" "$@"\n',
+        encoding="utf-8",
+    )
+    chown_wrap.chmod(0o755)
+
+    mkdir_wrap = fake_bin / "mkdir"
+    mkdir_wrap.write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{mkdir_log}"\nexec "{real_mkdir}" "$@"\n',
+        encoding="utf-8",
+    )
+    mkdir_wrap.chmod(0o755)
 
     env_base = {
         **os.environ,
@@ -2735,7 +2761,7 @@ def test_blob_pull_script_non_gnu_tar_streams_dot_and_preserves_dir_mode(tmp_pat
     try:
         base_url = f"http://127.0.0.1:{port}"
 
-        # Case 1: Target directory appears concurrently with mode 0700 -> streams '.' and restores 0700 via chmod.
+        # Case 1: Target directory appears concurrently with mode 0700 -> copies owner/mode onto $staged before tar -cf '.'.
         parent1 = tmp_path / "existing_case"
         parent1.mkdir()
         target1 = parent1 / "dest"
@@ -2767,12 +2793,28 @@ def test_blob_pull_script_non_gnu_tar_streams_dot_and_preserves_dir_mode(tmp_pat
         assert pack_calls[0].endswith(" .")
         assert "alpha.txt" not in pack_calls[0]
         assert ".hidden" not in pack_calls[0]
-        chmod_calls_1 = chmod_log.read_text(encoding="utf-8").splitlines()
-        assert any("700" in line and str(target1) in line for line in chmod_calls_1)
 
-        # Case 2: Target directory is freshly created (mv -T unsupported) -> skips chmod and keeps archive mode 0750.
+        chmod_calls_1 = chmod_log.read_text(encoding="utf-8").splitlines()
+        assert any("700" in line and ".hedra-cp." in line for line in chmod_calls_1)
+        assert not any(str(target1) in line for line in chmod_calls_1)
+
+        expected_owner = f"{os.getuid()}:{os.getgid()}"
+        chown_calls_1 = chown_log.read_text(encoding="utf-8").splitlines()
+        assert any(expected_owner in line and ".hedra-cp." in line for line in chown_calls_1)
+        assert not any(str(target1) in line for line in chown_calls_1)
+
+        ops_1 = op_log.read_text(encoding="utf-8").splitlines()
+        chown_idx = next(i for i, line in enumerate(ops_1) if line.startswith("chown "))
+        chmod_idx = next(i for i, line in enumerate(ops_1) if line.startswith("chmod "))
+        pack_idx = next(i for i, line in enumerate(ops_1) if line.startswith("tar -cf - -C "))
+        assert chown_idx < chmod_idx < pack_idx
+
+        # Case 2: Target directory is freshly created (mv -T unsupported) -> mkdir -m uses archive mode 0750, no chmod/chown.
         tar_log.write_text("", encoding="utf-8")
         chmod_log.write_text("", encoding="utf-8")
+        chown_log.write_text("", encoding="utf-8")
+        mkdir_log.write_text("", encoding="utf-8")
+        op_log.write_text("", encoding="utf-8")
         parent2 = tmp_path / "fresh_case"
         parent2.mkdir()
         target2 = parent2 / "dest"
@@ -2789,7 +2831,10 @@ def test_blob_pull_script_non_gnu_tar_streams_dot_and_preserves_dir_mode(tmp_pat
         assert stat.S_IMODE(target2.stat().st_mode) == 0o750
         assert (target2 / "alpha.txt").read_bytes() == b"a"
         assert (target2 / ".hidden").read_bytes() == b"h"
+        mkdir_calls_2 = mkdir_log.read_text(encoding="utf-8").splitlines()
+        assert any("-m 750" in line and str(target2) in line for line in mkdir_calls_2)
         assert chmod_log.read_text(encoding="utf-8").strip() == ""
+        assert chown_log.read_text(encoding="utf-8").strip() == ""
         pack_calls_2 = [
             line for line in tar_log.read_text(encoding="utf-8").splitlines() if line.startswith("-cf - -C ")
         ]
@@ -2879,6 +2924,19 @@ async def test_stream_never_retries_after_first_frame_arrives() -> None:
         assert seen_exec == [b"partial"]
         assert exec_calls == 1
         assert mints == 1
+
+        # 4. Non-TTY exec receiving UNIMPLEMENTED with timeout after first data frame does not retry.
+        abort_code = grpc.StatusCode.UNIMPLEMENTED
+        exec_calls = 0
+        mints = 0
+        seen_exec_unimpl: list[bytes] = []
+        with pytest.raises(SandboxStreamError) as exc_exec_unimpl:
+            await stream.exec(["sh"], timeout=5.0, on_stdout=seen_exec_unimpl.append)
+        assert exc_exec_unimpl.value.code == "unsupported"
+        assert seen_exec_unimpl == [b"partial"]
+        assert exec_calls == 1
+        assert mints == 1
+        assert not manager.is_exec_timeout_unsupported("sb_no_retry", 0)
     finally:
         await manager.aclose()
         await server.stop(grace=0.5)
@@ -3042,7 +3100,7 @@ async def test_tty_reconnect_supports_future_returning_session_minter() -> None:
         assert mgr.calls == 2
         assert mgr.invalidated == ["fut-tok-1"]
 
-        # 2. Already-expired deadline cancels a pending Future cleanly without AttributeError.
+        # 2. Already-expired deadline leaves a caller-owned pending Future uncancelled without AttributeError.
         mgr.return_pending = True
         stub = session_pb2_grpc.SessionServiceStub(channel)
         call = stub.Exec(metadata=(("authorization", "Bearer fut-tok-2"),))
@@ -3068,7 +3126,7 @@ async def test_tty_reconnect_supports_future_returning_session_minter() -> None:
             assert ok is False
             assert tty_expired.timed_out is True
             assert tty_expired.exit_code == 124
-            assert mgr.pending_future is not None and mgr.pending_future.cancelled()
+            assert mgr.pending_future is not None and not mgr.pending_future.cancelled()
         finally:
             await tty_expired.aclose()
     finally:
@@ -3240,3 +3298,348 @@ async def test_blob_cp_to_grpc_fallback_does_not_nest_after_target_dir_appears(
         httpd.shutdown()
         httpd.server_close()
         await grpc_server.stop(grace=0.5)
+
+
+async def test_blob_cp_to_grpc_fallback_handles_vanished_dir_and_single_file_dir_race(
+    tmp_path: Path,
+) -> None:
+    """gRPC fallback creates target if saved 'dir' vanished, and single-file fallback does not pass 'new' over a dir."""
+    src_dir = tmp_path / "pkg"
+    src_dir.mkdir()
+    (src_dir / "one.txt").write_bytes(b"one-" * 16)
+
+    src_file = tmp_path / "note.txt"
+    src_file.write_bytes(b"file-body-" * 10)
+
+    work = tmp_path / "work"
+    work.mkdir()
+    vanished_target = work / "vanished"
+    vanished_target.mkdir()
+    empty_dir_target = work / "empty_dir"
+    nonempty_dir_target = work / "nonempty_dir"
+
+    blob_storage: dict[str, bytes] = {}
+    on_get_action: list[str] = ["vanish"]
+
+    class _StoreHandler(http.server.BaseHTTPRequestHandler):
+        def do_PUT(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            blob_storage[self.path] = self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            action = on_get_action[0]
+            if action == "vanish" and vanished_target.exists():
+                vanished_target.rmdir()
+            elif action == "make_empty_dir":
+                empty_dir_target.mkdir(exist_ok=True)
+            elif action == "make_nonempty_dir":
+                nonempty_dir_target.mkdir(exist_ok=True)
+                (nonempty_dir_target / "existing.txt").write_bytes(b"stay")
+            self.send_response(500)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StoreHandler)
+    store_url = f"http://127.0.0.1:{httpd.server_address[1]}"
+    http_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    http_thread.start()
+
+    exec_argvs: list[list[str]] = []
+
+    class _RealShServicer(session_pb2_grpc.SessionServiceServicer):
+        async def Exec(self, request_iterator: Any, context: Any) -> AsyncIterator[Any]:
+            first = await request_iterator.__anext__()
+            argv = list(first.start.argv)
+            exec_argvs.append(argv)
+            env = {**os.environ, **dict(first.start.env)}
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+            out_q: asyncio.Queue[Any] = asyncio.Queue()
+
+            async def pump_stdin() -> None:
+                assert proc.stdin is not None
+                try:
+                    async for req in request_iterator:
+                        which = req.WhichOneof("frame")
+                        if which == "stdin":
+                            proc.stdin.write(req.stdin)
+                            await proc.stdin.drain()
+                        elif which == "stdin_eof":
+                            break
+                except Exception:
+                    pass
+                finally:
+                    with contextlib.suppress(Exception):
+                        proc.stdin.close()
+
+            async def pump_stream(sr: asyncio.StreamReader, kind: int) -> None:
+                while True:
+                    chunk = await sr.read(16384)
+                    if not chunk:
+                        return
+                    await out_q.put(session_pb2.ExecServerFrame(data=session_pb2.ExecData(stream=kind, chunk=chunk)))
+
+            assert proc.stdout is not None and proc.stderr is not None
+            t_in = asyncio.create_task(pump_stdin())
+            t_out = asyncio.create_task(pump_stream(proc.stdout, session_pb2.STREAM_STDOUT))
+            t_err = asyncio.create_task(pump_stream(proc.stderr, session_pb2.STREAM_STDERR))
+
+            async def waiter() -> None:
+                await asyncio.gather(t_out, t_err)
+                rc = await proc.wait()
+                await out_q.put(session_pb2.ExecServerFrame(exit_code=rc))
+                await out_q.put(None)
+
+            t_wait = asyncio.create_task(waiter())
+            try:
+                while True:
+                    item = await out_q.get()
+                    if item is None:
+                        break
+                    yield item
+            finally:
+                for t in (t_in, t_out, t_err, t_wait):
+                    if not t.done():
+                        t.cancel()
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+                await asyncio.gather(t_in, t_out, t_err, t_wait, return_exceptions=True)
+
+    grpc_server = grpc.aio.server()
+    session_pb2_grpc.add_SessionServiceServicer_to_server(_RealShServicer(), grpc_server)
+    grpc_port = grpc_server.add_insecure_port("127.0.0.1:0")
+    await grpc_server.start()
+    broker_url = f"127.0.0.1:{grpc_port}"
+
+    def api_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/session"):
+            return httpx.Response(
+                200,
+                json={
+                    "token": "jwt",
+                    "broker_url": f"http://{broker_url}",
+                    "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
+                },
+            )
+        if request.url.path.endswith("/transfers"):
+            body = json.loads(request.content.decode())
+            key = f"/b/{body['sha256']}"
+            return httpx.Response(
+                200,
+                json={
+                    "reused": False,
+                    "upload_url": f"{store_url}{key}",
+                    "download_url": f"{store_url}{key}",
+                },
+            )
+        raise AssertionError(request.url)
+
+    client = AsyncHedra(
+        api_key="test-key",
+        sandbox_broker_insecure=True,
+        httpx_client=httpx.AsyncClient(transport=httpx.MockTransport(api_handler)),
+    )
+    sb = AsyncSandbox(client, {"id": "sb_cp_to_edges", "name": "edges", "status": "active"})
+    try:
+        # (a) Saved mode is 'dir', but target directory disappeared before fallback -> creates target cleanly.
+        on_get_action[0] = "vanish"
+        await sb.cp_to(src_dir, str(vanished_target), use_blob_transfer=True, blob_threshold_bytes=16)
+        assert exec_argvs[-1][-1] == "dir"
+        assert vanished_target.is_dir()
+        assert (vanished_target / "one.txt").read_bytes() == b"one-" * 16
+
+        # (b1) Single-file upload where an empty directory appears at destination -> does not replace dir.
+        on_get_action[0] = "make_empty_dir"
+        await sb.cp_to(src_file, str(empty_dir_target), use_blob_transfer=True, blob_threshold_bytes=16)
+        assert exec_argvs[-1][-1] != "new"
+        assert empty_dir_target.is_dir()
+        assert (empty_dir_target / "note.txt").read_bytes() == b"file-body-" * 10
+
+        # (b2) Single-file upload where a non-empty directory appears at destination -> places file inside dir.
+        on_get_action[0] = "make_nonempty_dir"
+        await sb.cp_to(src_file, str(nonempty_dir_target), use_blob_transfer=True, blob_threshold_bytes=16)
+        assert exec_argvs[-1][-1] != "new"
+        assert nonempty_dir_target.is_dir()
+        assert (nonempty_dir_target / "existing.txt").read_bytes() == b"stay"
+        assert (nonempty_dir_target / "note.txt").read_bytes() == b"file-body-" * 10
+
+        # (b3) Direct stream.cp_to with single file and _resolved_mode="new" also omits 'new' over a dir.
+        direct_empty_dir = work / "direct_empty_dir"
+        direct_empty_dir.mkdir()
+        await sb.stream.cp_to(src_file, str(direct_empty_dir), _resolved_mode="new")
+        assert exec_argvs[-1][-1] != "new"
+        assert direct_empty_dir.is_dir()
+        assert (direct_empty_dir / "note.txt").read_bytes() == b"file-body-" * 10
+    finally:
+        await client.aclose_sandbox_streams()
+        httpd.shutdown()
+        httpd.server_close()
+        await grpc_server.stop(grace=0.5)
+
+
+def test_extract_tar_preserves_backup_and_warns_when_rollback_restore_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When restoring a stashed backup raises OSError during rollback, the backup remains on disk and is warned."""
+
+    def build_links_tar(tf: tarfile.TarFile) -> None:
+        target = tarfile.TarInfo("pkg/target.txt")
+        data = b"target-data"
+        target.size = len(data)
+        tf.addfile(target, io.BytesIO(data))
+        for link_name in ("pkg/link1", "pkg/link2"):
+            sym = tarfile.TarInfo(link_name)
+            sym.type = tarfile.SYMTYPE
+            sym.linkname = "target.txt"
+            tf.addfile(sym)
+
+    archive_bytes = _make_tar_bytes(build_links_tar)
+    dest = tmp_path / "rollback_restore_fail"
+    pkg_dir = dest / "pkg"
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / "link1").write_bytes(b"original-1")
+    (pkg_dir / "link2").write_bytes(b"original-2")
+
+    real_symlink = os.symlink
+    real_replace = os.replace
+    symlink_calls = 0
+
+    def failing_symlink(src: str, dst: str) -> None:
+        nonlocal symlink_calls
+        symlink_calls += 1
+        if symlink_calls == 1:
+            real_symlink(src, dst)
+            return
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    def failing_restore_replace(src: str, dst: str) -> None:
+        if os.path.basename(src).startswith(".hedra-link-bak."):
+            raise OSError(errno.EIO, "Simulated restore failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "symlink", failing_symlink)
+    monkeypatch.setattr(os, "replace", failing_restore_replace)
+    with caplog.at_level(logging.WARNING, logger="hedra.sandbox_stream.stream"):
+        with pytest.raises(OSError, match="No space left on device"):
+            _extract_tar(_make_queue_reader(archive_bytes), str(dest), "pkg", "pkg", umask=0o022)
+    monkeypatch.setattr(os, "symlink", real_symlink)
+    monkeypatch.setattr(os, "replace", real_replace)
+
+    backups = sorted(p for p in pkg_dir.iterdir() if p.name.startswith(".hedra-link-bak."))
+    assert len(backups) == 2
+    assert sorted(p.read_bytes() for p in backups) == [b"original-1", b"original-2"]
+    warning_messages = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING]
+    for backup in backups:
+        assert any(str(backup) in msg for msg in warning_messages), (
+            f"expected warning naming preserved backup {backup}, got {warning_messages}"
+        )
+
+
+async def test_tty_reconnect_shields_shared_caller_future_on_timeout() -> None:
+    """When two sessions share one custom-minter Future, a timeout in one does not cancel the Future for the other."""
+    received_tokens: list[str] = []
+
+    class _Servicer(session_pb2_grpc.SessionServiceServicer):
+        async def Exec(self, request_iterator: Any, context: Any) -> AsyncIterator[Any]:
+            await request_iterator.__anext__()
+            auth = dict(context.invocation_metadata()).get("authorization", "")
+            received_tokens.append(auth)
+            if auth == "Bearer stale-tok":
+                await context.abort(grpc.StatusCode.UNAUTHENTICATED, "expired")
+            yield session_pb2.ExecServerFrame(
+                data=session_pb2.ExecData(stream=session_pb2.STREAM_STDOUT, chunk=b"resolved-ok")
+            )
+            yield session_pb2.ExecServerFrame(exit_code=0)
+
+    server = grpc.aio.server()
+    session_pb2_grpc.add_SessionServiceServicer_to_server(_Servicer(), server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+
+    channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
+    loop = asyncio.get_running_loop()
+    shared_fut: asyncio.Future[tuple[Any, SessionCredentials]] = loop.create_future()
+    both_waiting = asyncio.Event()
+
+    class _SharedFutureManager:
+        def __init__(self) -> None:
+            self.refresh_calls = 0
+
+        def get_session(
+            self,
+            sandbox_id: str,
+            replica: int = 0,
+            *,
+            force_refresh: bool = False,
+            stale_token: str | None = None,
+            scopes: Any = None,
+        ) -> asyncio.Future[tuple[Any, SessionCredentials]]:
+            if force_refresh:
+                self.refresh_calls += 1
+                if self.refresh_calls >= 2:
+                    both_waiting.set()
+                return shared_fut
+            fut: asyncio.Future[tuple[Any, SessionCredentials]] = loop.create_future()
+            creds = SessionCredentials(
+                token="stale-tok",
+                broker_url=f"127.0.0.1:{port}",
+                expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            )
+            fut.set_result((channel, creds))
+            return fut
+
+        def invalidate(self, sandbox_id: str, replica: int = 0, *, token: str | None = None) -> None:
+            return
+
+    mgr = _SharedFutureManager()
+    stream = AsyncSandboxStream(mgr, "sb_shared_fut")  # type: ignore[arg-type]
+
+    async def run_session(timeout_s: float) -> tuple[bytes, int | None, bool]:
+        async with stream.exec_tty(["sh"], timeout=timeout_s) as tty:
+            tty._client_deadline = time.monotonic() + timeout_s
+            chunks = [c async for c in tty.read_output()]
+            return b"".join(chunks), tty.exit_code, tty.timed_out
+
+    try:
+        task_a = asyncio.create_task(run_session(0.15))
+        task_b = asyncio.create_task(run_session(5.0))
+
+        await asyncio.wait_for(both_waiting.wait(), timeout=2.0)
+
+        out_a, code_a, timed_out_a = await task_a
+        assert out_a == b""
+        assert code_a == 124
+        assert timed_out_a is True
+        assert not shared_fut.cancelled()
+        assert not shared_fut.done()
+
+        fresh_creds = SessionCredentials(
+            token="shared-minted-tok",
+            broker_url=f"127.0.0.1:{port}",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+        shared_fut.set_result((channel, fresh_creds))
+
+        out_b, code_b, timed_out_b = await task_b
+        assert out_b == b"resolved-ok"
+        assert code_b == 0
+        assert timed_out_b is False
+        assert mgr.refresh_calls == 2
+        assert "Bearer shared-minted-tok" in received_tokens
+    finally:
+        await channel.close()
+        await server.stop(grace=0.5)
