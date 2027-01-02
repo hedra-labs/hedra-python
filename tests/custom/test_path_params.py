@@ -7,9 +7,11 @@ regeneration that drops the encoding fails CI.
 
 import ast
 import json
-from pathlib import Path
-from typing import Optional
+from enum import Enum
+from pathlib import Path, PurePath
+from typing import Any, Optional
 from urllib.parse import unquote
+from uuid import UUID
 
 import httpx
 import pytest
@@ -36,15 +38,42 @@ REROUTING_IDS = [
 ]
 
 
-@pytest.mark.parametrize("value", [None, *REROUTING_IDS])
-def test_quote_rejects_invalid_segments(value: Optional[str]) -> None:
-    with pytest.raises(ValueError):
+class _TestEnum(Enum):
+    NONE = None
+    PARENT = ".."
+    TRUE = True
+    FALSE = False
+
+
+@pytest.mark.parametrize("value", [None, ..., _TestEnum.NONE])
+def test_quote_rejects_none_values(value: Any) -> None:
+    with pytest.raises(ValueError, match="None"):
         quote_path_param(value)
 
 
-def test_quote_encodes_raw_values_once() -> None:
-    assert quote_path_param("org/café%?#") == "org%2Fcaf%C3%A9%25%3F%23"
-    assert quote_path_param(False) == "false"
+@pytest.mark.parametrize("value", [*REROUTING_IDS, _TestEnum.PARENT, PurePath("..")])
+def test_quote_rejects_invalid_segments(value: Any) -> None:
+    with pytest.raises(ValueError, match="segments are not allowed"):
+        quote_path_param(value)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("org/café%?#", "org%2Fcaf%C3%A9%25%3F%23"),
+        (True, "true"),
+        (False, "false"),
+        (_TestEnum.TRUE, "true"),
+        (_TestEnum.FALSE, "false"),
+        (42, "42"),
+        (UUID("12345678-1234-5678-1234-567812345678"), "12345678-1234-5678-1234-567812345678"),
+        (".a", ".a"),
+        ("a.", "a."),
+        ("a..b", "a..b"),
+    ],
+)
+def test_quote_encodes_valid_values(value: Any, expected: str) -> None:
+    assert quote_path_param(value) == expected
 
 
 # Land the guard before fern-config#148 regenerates the callers. Only the
@@ -52,7 +81,7 @@ def test_quote_encodes_raw_values_once() -> None:
 _metadata = json.loads((SRC_DIR.parents[1] / ".fern/metadata.json").read_text())
 requires_regeneration = pytest.mark.skipif(
     _metadata.get("originGitCommit") == "0c3ef64433c1a9b1cd18a44414acadc934e06b56"
-    and not _metadata["generatorConfig"].get("encode_path_params"),
+    and not (_metadata.get("generatorConfig") or {}).get("encode_path_params"),
     reason="Existing clients predate fern-config#148",
 )
 
@@ -140,7 +169,32 @@ def _path_argument(call: ast.Call) -> Optional[ast.expr]:
     receiver = func.value
     if not (isinstance(receiver, ast.Attribute) and receiver.attr == "httpx_client"):
         return None
-    return call.args[0] if call.args else None
+    if call.args:
+        return call.args[0]
+    for kw in call.keywords:
+        if kw.arg == "path":
+            return kw.value
+    return None
+
+
+def test_path_argument_extracts_positional_and_keyword_paths() -> None:
+    def parse_call(source: str) -> ast.Call:
+        expr = ast.parse(source, mode="eval").body
+        assert isinstance(expr, ast.Call)
+        return expr
+
+    pos = _path_argument(parse_call('self._client_wrapper.httpx_client.request(f"jobs/{id}", method="GET")'))
+    assert isinstance(pos, ast.JoinedStr)
+
+    kw_req = _path_argument(parse_call('self._client_wrapper.httpx_client.request(method="GET", path=f"jobs/{id}")'))
+    assert isinstance(kw_req, ast.JoinedStr)
+
+    kw_stream = _path_argument(parse_call('self._client_wrapper.httpx_client.stream(path=f"jobs/{id}", method="GET")'))
+    assert isinstance(kw_stream, ast.JoinedStr)
+
+    assert _path_argument(parse_call('self._client_wrapper.httpx_client.request(method="GET")')) is None
+    assert _path_argument(parse_call('other.request(f"jobs/{id}")')) is None
+    assert _path_argument(parse_call('self._client_wrapper.httpx_client.get(f"jobs/{id}")')) is None
 
 
 @requires_regeneration
